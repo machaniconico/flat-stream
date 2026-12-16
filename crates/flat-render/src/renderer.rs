@@ -1,0 +1,694 @@
+use crate::font::text_width;
+use crate::frame::{canvas_size_supported, parse_color, Frame};
+use crate::{DualFrames, RenderError, RenderStyle};
+use flat_core::{finite_or, Layer, LayerKind, Project, Slide};
+use std::collections::HashMap;
+
+pub trait Renderer {
+    fn render_slide(&self, slide: &Slide, width: u32, height: u32) -> Result<Frame, RenderError>;
+    fn render_project(&self, project: &Project, slide_index: usize) -> Result<Frame, RenderError>;
+    fn render_dual(&self, project: &Project, slide_index: usize) -> Result<DualFrames, RenderError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct SoftwareRenderer {
+    pub style: RenderStyle,
+}
+
+impl Default for SoftwareRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoftwareRenderer {
+    pub fn new() -> Self {
+        Self {
+            style: RenderStyle::default(),
+        }
+    }
+
+    pub fn with_style(style: RenderStyle) -> Self {
+        Self { style }
+    }
+
+    /// Renders a slide at the target canvas size, substituting captured frames
+    /// for the matching screen, window and camera layers.
+    pub fn render_canvas(
+        &self,
+        slide: &Slide,
+        source_size: (u32, u32),
+        target_size: (u32, u32),
+        cover: bool,
+        video_frames: &HashMap<String, Frame>,
+    ) -> Result<Frame, RenderError> {
+        let (width, height) = target_size;
+        let mapping = Self::mapping(source_size.0, source_size.1, width, height, cover);
+        self.render_internal(slide, width, height, mapping, Some(video_frames))
+    }
+
+    fn identity_mapping() -> Mapping {
+        Mapping {
+            scale: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }
+    }
+
+    fn mapping(source_w: u32, source_h: u32, target_w: u32, target_h: u32, cover: bool) -> Mapping {
+        let sw = source_w.max(1) as f32;
+        let sh = source_h.max(1) as f32;
+        let tw = target_w.max(1) as f32;
+        let th = target_h.max(1) as f32;
+        let scale = if cover {
+            (tw / sw).max(th / sh)
+        } else {
+            (tw / sw).min(th / sh)
+        };
+        Mapping {
+            scale,
+            offset_x: (tw - sw * scale) * 0.5,
+            offset_y: (th - sh * scale) * 0.5,
+        }
+    }
+
+    fn render_internal(
+        &self,
+        slide: &Slide,
+        target_w: u32,
+        target_h: u32,
+        mapping: Mapping,
+        video_frames: Option<&HashMap<String, Frame>>,
+    ) -> Result<Frame, RenderError> {
+        // 出力キャンバスは 8K(7680x4320、縦向きは 4320x7680)まで。超える要求は確保前に拒否する
+        if !canvas_size_supported(target_w, target_h) {
+            return Err(RenderError::InvalidDimensions {
+                width: target_w,
+                height: target_h,
+            });
+        }
+        let background = parse_color(&slide.background);
+        let mut frame = Frame::filled(target_w, target_h, background);
+
+        let mut layers: Vec<&Layer> = slide
+            .layers
+            .iter()
+            .filter(|l| l.transform.visible)
+            .collect();
+        flat_core::sort_layers_for_draw(&mut layers);
+
+        for layer in layers {
+            let source_id = match &layer.kind {
+                LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => source_id,
+                LayerKind::Camera { device_id } => device_id,
+                _ => "",
+            };
+            let captured = video_frames.and_then(|frames| frames.get(source_id));
+            self.draw_layer(&mut frame, layer, mapping, captured);
+        }
+        Ok(frame)
+    }
+
+    fn draw_layer(
+        &self,
+        frame: &mut Frame,
+        layer: &Layer,
+        mapping: Mapping,
+        captured: Option<&Frame>,
+    ) {
+        let mut t = layer.transform;
+        // 幅・高さは MAGIC_UNION_EXTENT_LIMIT まで保つ(目隠し union の右端・下端を切り詰めない)
+        t.sanitize_for_draw();
+        if !t.visible || t.opacity <= 0.0 || t.width <= 0.0 || t.height <= 0.0 {
+            return;
+        }
+        // 端点 (x0, x1) / (y0, y1) を f64 のまま出力座標系へ写像する。
+        // 先に幅を上限クランプすると、左端が遠くにある巨大レイヤー(目隠し)の右端がずれて可視領域から外れる
+        let scale = mapping.scale as f64;
+        let width_f = t.width as f64 * scale;
+        let height_f = t.height as f64 * scale;
+        let x0 = mapping.offset_x as f64 + t.x as f64 * scale;
+        let y0 = mapping.offset_y as f64 + t.y as f64 * scale;
+        let x1 = x0 + width_f;
+        let y1 = y0 + height_f;
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return;
+        }
+        // ぼかし半径の上限は元(クリップ前)のレイヤーサイズ基準(クリップで結果が変わらないように)
+        let blur = if t.blur_radius > 0.0 {
+            let radius = (t.blur_radius * mapping.scale * 0.5).round().clamp(1.0, 256.0) as u32;
+            let min_side = width_f.round().min(height_f.round()).max(1.0);
+            radius.min((min_side / 2.0).floor().clamp(1.0, 256.0) as u32)
+        } else {
+            0
+        };
+        // Leave enough transparent space for the Gaussian kernel on all sides.
+        let pad = blur as i64 * 2;
+        let canvas_w = frame.width as i64;
+        let canvas_h = frame.height as i64;
+        let shadow = self.style.drop_shadow && layer_has_shadow(&layer.kind);
+        // margin はガウスカーネル到達範囲(<= pad)と影の到達範囲の和
+        let margin = pad + if shadow { self.shadow_pad() } else { 0 };
+        // 可視領域(margin 込み)の外側 LAYER_GUARD より遠い部分を f64 のまま切り落としてから整数化する。
+        // 可視領域の近傍(余白込み)はクリップされないので結果は変わらず、内容の配置(中央寄せ・crop 等)も
+        // 通常の大きさのレイヤーでは元の矩形基準のまま保たれる
+        let cx0 = x0.max(-(margin as f64) - LAYER_GUARD);
+        let cy0 = y0.max(-(margin as f64) - LAYER_GUARD);
+        let cx1 = x1.min((canvas_w + margin) as f64 + LAYER_GUARD);
+        let cy1 = y1.min((canvas_h + margin) as f64 + LAYER_GUARD);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        let origin_x = cx0.round() as i64;
+        let origin_y = cy0.round() as i64;
+        let full_w = if cx0 == x0 && cx1 == x1 { width_f } else { cx1 - cx0 };
+        let full_h = if cy0 == y0 && cy1 == y1 { height_f } else { cy1 - cy0 };
+        let full_w = full_w.round().max(1.0) as i64;
+        let full_h = full_h.round().max(1.0) as i64;
+        // ぼかし余白込みのレイヤー矩形
+        let padded = (
+            origin_x - pad,
+            origin_y - pad,
+            origin_x + full_w + pad,
+            origin_y + full_h + pad,
+        );
+        if padded.0 >= canvas_w || padded.1 >= canvas_h || padded.2 <= 0 || padded.3 <= 0 {
+            return;
+        }
+
+        // 作業領域 = 余白込みレイヤー矩形 ∩ (キャンバスを margin だけ広げた範囲)。
+        // 作業領域の内側の切れ目はキャンバス内の画素に影響せず、クリップ無しの描画と一致する
+        let work = (
+            padded.0.max(-margin),
+            padded.1.max(-margin),
+            padded.2.min(canvas_w + margin),
+            padded.3.min(canvas_h + margin),
+        );
+        // 作業領域のうちレイヤー本体(余白を除く)にかかる部分
+        let content = (
+            work.0.max(origin_x),
+            work.1.max(origin_y),
+            work.2.min(origin_x + full_w),
+            work.3.min(origin_y + full_h),
+        );
+        if content.0 >= content.2 || content.1 >= content.3 {
+            return;
+        }
+        let region = LayerRegion {
+            full_w: full_w as u32,
+            full_h: full_h as u32,
+            x0: (content.0 - origin_x) as u32,
+            y0: (content.1 - origin_y) as u32,
+        };
+        let content_w = (content.2 - content.0) as u32;
+        let content_h = (content.3 - content.1) as u32;
+
+        let mut temp = if let Some(captured) = captured {
+            captured.cover_resize_region(
+                region.full_w,
+                region.full_h,
+                region.x0,
+                region.y0,
+                content_w,
+                content_h,
+            )
+        } else {
+            let mut temp = Frame::new(content_w, content_h);
+            draw_layer_content(&mut temp, layer, mapping.scale, region);
+            temp
+        };
+        // crop はクリップ前の元の矩形 (x0, y0)-(x1, y1) に f64 で適用してから、レイヤー局所座標
+        // (origin 基準)へ移して可視範囲にクランプする。クリップ後の幅に掛けると、巨大レイヤーで
+        // crop の位置が元の矩形とずれる
+        let mut crop = t.crop;
+        crop.sanitize();
+        if crop.left > 0.0 || crop.top > 0.0 || crop.right > 0.0 || crop.bottom > 0.0 {
+            let local = |edge: f64, origin: i64, full: i64| {
+                (edge - origin as f64).round().clamp(-1.0, full as f64 + 1.0) as i64
+            };
+            let bounds = (
+                local(x0 + width_f * crop.left as f64, origin_x, full_w),
+                local(y0 + height_f * crop.top as f64, origin_y, full_h),
+                local(x1 - width_f * crop.right as f64, origin_x, full_w),
+                local(y1 - height_f * crop.bottom as f64, origin_y, full_h),
+            );
+            apply_crop_mask(&mut temp, bounds, region);
+        }
+        let radius = t.corner_radius * mapping.scale;
+        if radius > 0.0 {
+            temp.apply_rounded_mask_region(
+                radius,
+                region.full_w,
+                region.full_h,
+                region.x0,
+                region.y0,
+            );
+        }
+        let (dest_x, dest_y) = if blur > 0 {
+            let mut padded =
+                Frame::new((work.2 - work.0) as u32, (work.3 - work.1) as u32);
+            padded.composite(
+                &temp,
+                (content.0 - work.0) as i32,
+                (content.1 - work.1) as i32,
+                1.0,
+            );
+            padded.gaussian_blur(blur);
+            temp = padded;
+            (work.0 as i32, work.1 as i32)
+        } else {
+            (content.0 as i32, content.1 as i32)
+        };
+
+        if shadow {
+            self.composite_shadow(frame, &temp, dest_x, dest_y, t.opacity);
+        }
+        frame.composite(&temp, dest_x, dest_y, t.opacity);
+    }
+
+    /// 影フレームの余白(ぼかしとオフセットの到達範囲を含む)
+    fn shadow_pad(&self) -> i64 {
+        (self.style.shadow_blur as i64 * 2)
+            + self.style.shadow_offset_x.abs().ceil() as i64
+            + self.style.shadow_offset_y.abs().ceil() as i64
+            + 2
+    }
+
+    fn composite_shadow(
+        &self,
+        frame: &mut Frame,
+        source: &Frame,
+        dest_x: i32,
+        dest_y: i32,
+        opacity: f32,
+    ) {
+        let blur = self.style.shadow_blur;
+        let pad = self.shadow_pad().clamp(0, i32::MAX as i64) as i32;
+        let pad_u = pad.max(0) as u32;
+        let sw = source.width + pad_u * 2;
+        let sh = source.height + pad_u * 2;
+        if sw > 8192 || sh > 8192 {
+            return;
+        }
+        let mut shadow = Frame::new(sw, sh);
+        let shadow_alpha = (self.style.shadow_color[3] as f32 / 255.0) * opacity * 0.65;
+        for y in 0..source.height {
+            for x in 0..source.width {
+                let idx = ((y * source.width + x) * 4) as usize;
+                let a = source.data[idx + 3] as f32 / 255.0;
+                if a <= 0.0 {
+                    continue;
+                }
+                let color = [
+                    self.style.shadow_color[0],
+                    self.style.shadow_color[1],
+                    self.style.shadow_color[2],
+                    (a * shadow_alpha * 255.0).clamp(0.0, 255.0).round() as u8,
+                ];
+                shadow.set_pixel(x as i32 + pad, y as i32 + pad, color);
+            }
+        }
+        if blur > 0 {
+            shadow.box_blur(blur);
+        }
+        let offset_x = self.style.shadow_offset_x.round() as i32;
+        let offset_y = self.style.shadow_offset_y.round() as i32;
+        frame.composite(
+            &shadow,
+            dest_x - pad + offset_x,
+            dest_y - pad + offset_y,
+            1.0,
+        );
+    }
+}
+
+impl Renderer for SoftwareRenderer {
+    fn render_slide(&self, slide: &Slide, width: u32, height: u32) -> Result<Frame, RenderError> {
+        self.render_internal(slide, width, height, Self::identity_mapping(), None)
+    }
+
+    fn render_project(&self, project: &Project, slide_index: usize) -> Result<Frame, RenderError> {
+        let slide = project
+            .slides
+            .get(slide_index)
+            .ok_or(RenderError::SlideOutOfRange {
+                index: slide_index,
+                len: project.slides.len(),
+            })?;
+        let width = if project.canvas_width == 0 {
+            1
+        } else {
+            project.canvas_width
+        };
+        let height = if project.canvas_height == 0 {
+            1
+        } else {
+            project.canvas_height
+        };
+        self.render_internal(slide, width, height, Self::identity_mapping(), None)
+    }
+
+    fn render_dual(&self, project: &Project, slide_index: usize) -> Result<DualFrames, RenderError> {
+        let slide = project
+            .slides
+            .get(slide_index)
+            .ok_or(RenderError::SlideOutOfRange {
+                index: slide_index,
+                len: project.slides.len(),
+            })?;
+        let source_w = project.canvas_width.max(1);
+        let source_h = project.canvas_height.max(1);
+        let landscape_spec = &project.dual_canvas.landscape;
+        let portrait_spec = &project.dual_canvas.portrait;
+        let auto_reframe = project.dual_canvas.auto_reframe;
+        let landscape_map = Self::mapping(
+            source_w,
+            source_h,
+            landscape_spec.width,
+            landscape_spec.height,
+            auto_reframe,
+        );
+        let portrait_map = Self::mapping(
+            source_w,
+            source_h,
+            portrait_spec.width,
+            portrait_spec.height,
+            auto_reframe,
+        );
+        let landscape = self.render_internal(
+            slide,
+            landscape_spec.width,
+            landscape_spec.height,
+            landscape_map,
+            None,
+        )?;
+        let portrait = self.render_internal(
+            slide,
+            portrait_spec.width,
+            portrait_spec.height,
+            portrait_map,
+            None,
+        )?;
+        Ok(DualFrames {
+            landscape,
+            portrait,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Mapping {
+    pub scale: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+/// 可視領域(余白込み)からこれ以上離れたレイヤーの部分は描画前に切り落とす。
+/// クリップ後のレイヤー全体の大きさ・オフセットが u32 に収まるようにするための上限(実際のバッファはさらに可視領域近傍だけ)
+const LAYER_GUARD: f64 = (1u64 << 29) as f64;
+
+/// レイヤー全体 `full_w x full_h` のうち、描画バッファ(フレーム)が受け持つ部分矩形。
+/// バッファの画素 (0, 0) はレイヤー座標 (x0, y0) に対応する。
+#[derive(Debug, Clone, Copy)]
+struct LayerRegion {
+    full_w: u32,
+    full_h: u32,
+    x0: u32,
+    y0: u32,
+}
+
+impl LayerRegion {
+    /// レイヤー座標の矩形をバッファに塗る(バッファ外は切り捨て)
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rect(
+        self,
+        frame: &mut Frame,
+        x: i64,
+        y: i64,
+        width: i64,
+        height: i64,
+        color: [u8; 4],
+        opacity: f32,
+    ) {
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let x0 = (x - self.x0 as i64).max(0);
+        let y0 = (y - self.y0 as i64).max(0);
+        let x1 = (x + width - self.x0 as i64).min(frame.width as i64);
+        let y1 = (y + height - self.y0 as i64).min(frame.height as i64);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        frame.fill_rect(
+            x0 as i32,
+            y0 as i32,
+            (x1 - x0) as i32,
+            (y1 - y0) as i32,
+            color,
+            opacity,
+        );
+    }
+
+    /// レイヤー座標 → バッファ座標(遠すぎる値は画面外のまま i32 に収める)
+    fn local_x(self, x: i64) -> i32 {
+        (x - self.x0 as i64).clamp(-(1 << 28), 1 << 28) as i32
+    }
+
+    fn local_y(self, y: i64) -> i32 {
+        (y - self.y0 as i64).clamp(-(1 << 28), 1 << 28) as i32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        self,
+        frame: &mut Frame,
+        text: &str,
+        x: i64,
+        y: i64,
+        scale: u32,
+        color: [u8; 4],
+        opacity: f32,
+    ) {
+        frame.draw_text(text, self.local_x(x), self.local_y(y), scale, color, opacity);
+    }
+}
+
+/// `bounds` (レイヤー局所座標の [x0, x1) x [y0, y1))の外側を透明にする
+fn apply_crop_mask(frame: &mut Frame, bounds: (i64, i64, i64, i64), region: LayerRegion) {
+    let (x0, y0, x1, y1) = bounds;
+    for py in 0..frame.height {
+        let gy = region.y0 as i64 + py as i64;
+        for px in 0..frame.width {
+            let gx = region.x0 as i64 + px as i64;
+            if gx < x0 || gx >= x1 || gy < y0 || gy >= y1 {
+                let idx = ((py * frame.width + px) * 4) as usize;
+                frame.data[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+}
+
+fn layer_has_shadow(kind: &LayerKind) -> bool {
+    matches!(
+        kind,
+        LayerKind::CommentPin { .. }
+            | LayerKind::Text { .. }
+            | LayerKind::SubtitleOverlay { .. }
+            | LayerKind::Camera { .. }
+    )
+}
+
+/// `step` 間隔の格子位置のうち、バッファの範囲 [start, end) にかかり得る最初の位置
+fn first_step_at_or_before(start: i64, origin: i64, step: i64) -> i64 {
+    if start <= origin {
+        return origin;
+    }
+    origin + (start - origin).div_euclid(step) * step
+}
+
+/// レイヤー全体の内容のうち `region` の部分だけを `frame` に描く
+fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, region: LayerRegion) {
+    let w = region.full_w as i64;
+    let h = region.full_h as i64;
+    let wf = region.full_w as f32;
+    let hf = region.full_h as f32;
+    // バッファが受け持つレイヤー座標の範囲
+    let view_x1 = region.x0 as i64 + frame.width as i64;
+    let view_y0 = region.y0 as i64;
+    let view_y1 = view_y0 + frame.height as i64;
+    match &layer.kind {
+        LayerKind::ColorCard { color } => {
+            let c = parse_color(color);
+            region.fill_rect(frame, 0, 0, w, h, c, 1.0);
+        }
+        LayerKind::Screen { source_id } => {
+            draw_placeholder(frame, [24, 34, 54, 255], [36, 52, 84, 255], true, region);
+            if hf >= 24.0 {
+                let label = if source_id.is_empty() {
+                    "SCREEN".to_string()
+                } else {
+                    format!("SCREEN {source_id}")
+                };
+                let s = (scale_factor * 2.0).round().clamp(1.0, 4.0) as u32;
+                let ty = (hf - 10.0 * s as f32).max(4.0) as i64;
+                region.draw_text(frame, &label, 8, ty, s, [210, 225, 255, 255], 0.9);
+            }
+        }
+        LayerKind::Window { title, .. } => {
+            // バッファは全面がレイヤー本体なので、全体の塗りつぶしは fill と同じ
+            frame.fill([30, 32, 40, 255]);
+            let bar = (hf * 0.16).clamp(6.0, 48.0) as i64;
+            region.fill_rect(frame, 0, 0, w, bar, [58, 62, 74, 255], 1.0);
+            for i in 0..3 {
+                region.fill_rect(frame, 8 + i * 14, (bar / 2 - 3).max(2), 6, 6, [220, 90, 80, 255], 1.0);
+            }
+            let title_text = if title.is_empty() { "WINDOW" } else { title.as_str() };
+            let s = ((hf / 24.0).round() as u32).clamp(1, 3);
+            region.draw_text(
+                frame,
+                title_text,
+                56,
+                (bar / 2 - 4 * s as i64).max(2),
+                s,
+                [230, 232, 240, 255],
+                1.0,
+            );
+            let first = bar + 8;
+            let mut y = first_step_at_or_before(view_y0 - 2, first, 14);
+            while y < h && y < view_y1 {
+                region.fill_rect(frame, 8, y, (w - 16).max(0), 2, [48, 52, 64, 255], 0.7);
+                y += 14;
+            }
+        }
+        LayerKind::Camera { device_id } => {
+            draw_placeholder(frame, [24, 44, 38, 255], [38, 76, 62, 255], false, region);
+            let cx = region.local_x((wf * 0.5) as i64);
+            let cy = region.local_y((hf * 0.44) as i64);
+            let r = (wf.min(hf) * 0.22).max(4.0);
+            frame.fill_rounded_rect(
+                cx as f32 - r,
+                cy as f32 - r,
+                r * 2.0,
+                r * 2.0,
+                r,
+                [150, 200, 170, 200],
+                1.0,
+            );
+            let label = if device_id.is_empty() {
+                "CAMERA".to_string()
+            } else {
+                format!("CAMERA {device_id}")
+            };
+            let s = (scale_factor * 1.5).round().clamp(1.0, 3.0) as u32;
+            let ty = (hf - 10.0 * s as f32).max(4.0) as i64;
+            region.draw_text(frame, &label, 8, ty, s, [220, 255, 230, 255], 0.9);
+        }
+        LayerKind::Image { path } => {
+            frame.fill([50, 44, 62, 255]);
+            let cell = 12.max(8 * scale_factor as u32) as i64;
+            let step = cell * 2;
+            let view_x0 = region.x0 as i64;
+            let mut y = first_step_at_or_before(view_y0, 0, step);
+            while y < h && y < view_y1 {
+                let mut x = first_step_at_or_before(view_x0, 0, step);
+                while x < w && x < view_x1 {
+                    region.fill_rect(frame, x, y, cell, cell, [70, 62, 86, 255], 1.0);
+                    x += step;
+                }
+                y += step;
+            }
+            let s = (scale_factor * 1.5).round().clamp(1.0, 3.0) as u32;
+            let label = if path.is_empty() { "IMAGE" } else { path.as_str() };
+            region.draw_text(frame, label, 6, 6, s, [240, 236, 250, 255], 0.9);
+        }
+        LayerKind::Text {
+            text,
+            font_size,
+            color,
+        } => {
+            let c = parse_color(color);
+            let fs = finite_or(*font_size, 32.0).max(1.0) * scale_factor;
+            let s = (fs / 8.0).round().clamp(1.0, 32.0) as u32;
+            let pad = 2;
+            region.draw_text(frame, text, pad, pad, s, c, 1.0);
+        }
+        LayerKind::CommentPin {
+            author, message, ..
+        } => {
+            let bg = [24, 24, 30, 240];
+            region.fill_rect(frame, 0, 0, w, h, bg, 1.0);
+            let accent_w = (wf * 0.02).clamp(3.0, 10.0) as i64;
+            region.fill_rect(frame, 0, 0, accent_w, h, [47, 111, 237, 255], 1.0);
+            let pad = ((hf * 0.12) as i64).max(4);
+            let author_scale = (hf / 42.0).round().clamp(1.0, 4.0) as u32;
+            let msg_scale = (hf / 24.0).round().clamp(1.0, 5.0) as u32;
+            let tx = accent_w + pad;
+            region.draw_text(frame, author, tx, pad, author_scale, [130, 180, 255, 255], 1.0);
+            let my = pad + (author_scale as i64) * 10 + 2;
+            region.draw_text(frame, message, tx, my, msg_scale, [245, 245, 250, 255], 1.0);
+        }
+        LayerKind::SubtitleOverlay { text, .. } => {
+            region.fill_rect(frame, 0, 0, w, h, [12, 12, 16, 190], 1.0);
+            let s = (hf / 28.0).round().clamp(1.0, 5.0) as u32;
+            let (tw, th) = frame.text_size(text, s);
+            let tx = ((w - tw as i64) / 2).max(4);
+            let ty = ((h - th as i64) / 2).max(2);
+            region.draw_text(frame, text, tx, ty, s, [255, 255, 255, 255], 1.0);
+        }
+    }
+}
+
+/// グラデーション(+格子)の下地。レイヤー全体を基準に、`region` の部分だけを描く
+fn draw_placeholder(
+    frame: &mut Frame,
+    top: [u8; 4],
+    bottom: [u8; 4],
+    grid: bool,
+    region: LayerRegion,
+) {
+    let w = frame.width;
+    let h = frame.height;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let full_w = region.full_w as i64;
+    let full_h = region.full_h as i64;
+    for y in 0..h {
+        let t = (region.y0 as u64 + y as u64) as f32 / region.full_h.max(1) as f32;
+        let color = [
+            (top[0] as f32 + (bottom[0] as f32 - top[0] as f32) * t).round() as u8,
+            (top[1] as f32 + (bottom[1] as f32 - top[1] as f32) * t).round() as u8,
+            (top[2] as f32 + (bottom[2] as f32 - top[2] as f32) * t).round() as u8,
+            255,
+        ];
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            frame.data[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+    if grid {
+        let step = (full_w / 12).max(8);
+        let line = [70, 95, 140, 120];
+        let view_x1 = region.x0 as i64 + w as i64;
+        let view_y1 = region.y0 as i64 + h as i64;
+        let mut x = first_step_at_or_before(region.x0 as i64, 0, step);
+        while x < full_w && x < view_x1 {
+            region.fill_rect(frame, x, 0, 1, full_h, line, 0.5);
+            x += step;
+        }
+        let mut y = first_step_at_or_before(region.y0 as i64, 0, step);
+        while y < full_h && y < view_y1 {
+            region.fill_rect(frame, 0, y, full_w, 1, line, 0.5);
+            y += step;
+        }
+    }
+}
+
+pub fn fit_text_scale(text: &str, max_width: u32, initial: u32) -> u32 {
+    let mut scale = initial.max(1);
+    while scale > 1 && text_width(text, scale) > max_width {
+        scale -= 1;
+    }
+    scale
+}

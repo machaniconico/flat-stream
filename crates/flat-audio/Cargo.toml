@@ -1,0 +1,13 @@
+[package]
+name = "flat-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "3-Bus audio matrix mixer, DSP presets, meters and virtual/ffmpeg audio capture for flat-stream"
+
+[dependencies]
+flat-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true

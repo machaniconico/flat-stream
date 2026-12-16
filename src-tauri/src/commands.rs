@@ -1,0 +1,248 @@
+use crate::{
+    engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioResult},
+    output::{OutputStatus, SystemCapabilities},
+};
+use flat_core::{
+    AudioSourceConfig, CommentItem, DualCanvasConfig, HighlightMarker, Layer, MagicMoveTransition,
+    OutputConfig, PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem,
+};
+use flat_output::{ExportInfo, OutputStats};
+use std::{path::PathBuf, sync::Arc};
+use tauri::{async_runtime::spawn_blocking, State};
+
+type Studio<'a> = State<'a, Arc<StudioEngine>>;
+
+async fn blocking<T: Send + 'static>(
+    studio: Studio<'_>,
+    call: impl FnOnce(&StudioEngine) -> StudioResult<T> + Send + 'static,
+) -> StudioResult<T> {
+    let engine = Arc::clone(studio.inner());
+    spawn_blocking(move || call(&engine)).await.map_err(err)?
+}
+
+#[tauri::command]
+pub fn get_project(studio: Studio<'_>) -> Project {
+    studio.get_project()
+}
+
+#[tauri::command]
+pub fn apply_preset(studio: Studio<'_>, preset: PresetKind) -> StudioResult<Project> {
+    studio.apply_preset(preset)
+}
+
+#[tauri::command]
+pub fn export_project_json(studio: Studio<'_>) -> StudioResult<String> {
+    studio.export_project_json()
+}
+
+#[tauri::command]
+pub fn import_project_json(studio: Studio<'_>, json: String) -> StudioResult<Project> {
+    studio.import_project_json(&json)
+}
+
+#[tauri::command]
+pub fn select_slide(studio: Studio<'_>, slide_id: String) -> StudioResult<Slide> {
+    studio.select_slide(&slide_id)
+}
+
+#[tauri::command]
+pub fn add_slide(studio: Studio<'_>, slide: Slide) -> StudioResult<Slide> {
+    studio.add_slide(slide)
+}
+
+#[tauri::command]
+pub fn delete_slide(studio: Studio<'_>, slide_id: String) -> StudioResult<()> {
+    studio.delete_slide(&slide_id)
+}
+
+#[tauri::command]
+pub fn update_transition(
+    studio: Studio<'_>,
+    slide_id: String,
+    transition: MagicMoveTransition,
+) -> StudioResult<Slide> {
+    studio.update_transition(&slide_id, transition)
+}
+
+#[tauri::command]
+pub fn add_layer(studio: Studio<'_>, slide_id: String, layer: Layer) -> StudioResult<Layer> {
+    studio.add_layer(&slide_id, layer)
+}
+
+#[tauri::command]
+pub fn update_layer(studio: Studio<'_>, slide_id: String, layer: Layer) -> StudioResult<Layer> {
+    studio.update_layer(&slide_id, layer)
+}
+
+#[tauri::command]
+pub fn delete_layer(studio: Studio<'_>, slide_id: String, layer_id: String) -> StudioResult<()> {
+    studio.delete_layer(&slide_id, &layer_id)
+}
+
+#[tauri::command]
+pub fn snap_layer_rect(
+    studio: Studio<'_>,
+    rect: Rect,
+    vertical: bool,
+    threshold: f32,
+) -> SnapResult {
+    studio.snap_layer_rect(rect, vertical, threshold)
+}
+
+#[tauri::command]
+pub async fn render_preview_frame(
+    studio: Studio<'_>,
+    vertical: bool,
+) -> StudioResult<PreviewFrame> {
+    blocking(studio, move |engine| engine.render_preview_frame(vertical)).await
+}
+
+#[tauri::command]
+pub fn get_audio_state(studio: Studio<'_>) -> Vec<AudioSourceConfig> {
+    studio.get_audio_state()
+}
+
+#[tauri::command]
+pub fn update_audio_source(
+    studio: Studio<'_>,
+    source: AudioSourceConfig,
+) -> StudioResult<AudioSourceConfig> {
+    studio.update_audio_source(source)
+}
+
+#[tauri::command]
+pub fn add_audio_source(
+    studio: Studio<'_>,
+    source: AudioSourceConfig,
+) -> StudioResult<AudioSourceConfig> {
+    studio.add_audio_source(source)
+}
+
+#[tauri::command]
+pub fn remove_audio_source(studio: Studio<'_>, source_id: String) -> StudioResult<()> {
+    studio.remove_audio_source(&source_id)
+}
+
+#[tauri::command]
+pub fn poll_audio_meters(studio: Studio<'_>) -> StudioResult<AudioMeters> {
+    studio.poll_audio_meters()
+}
+
+#[tauri::command]
+pub fn add_comment(studio: Studio<'_>, comment: CommentItem) -> StudioResult<CommentItem> {
+    studio.add_comment(comment)
+}
+
+#[tauri::command]
+pub fn simulate_comment(studio: Studio<'_>) -> CommentItem {
+    studio.simulate_comment()
+}
+
+#[tauri::command]
+pub fn pin_comment(
+    studio: Studio<'_>,
+    comment_id: String,
+    pinned: bool,
+) -> StudioResult<CommentItem> {
+    studio.pin_comment(&comment_id, pinned)
+}
+
+#[tauri::command]
+pub fn add_topic(studio: Studio<'_>, topic: TopicItem) -> StudioResult<TopicItem> {
+    studio.add_topic(topic)
+}
+
+#[tauri::command]
+pub fn toggle_topic(studio: Studio<'_>, topic_id: String) -> StudioResult<Option<String>> {
+    studio.toggle_topic(&topic_id)
+}
+
+#[tauri::command]
+pub fn set_active_topic(
+    studio: Studio<'_>,
+    topic_id: Option<String>,
+) -> StudioResult<Option<String>> {
+    studio.set_active_topic(topic_id.as_deref())
+}
+
+#[tauri::command]
+pub fn add_highlight_marker(
+    studio: Studio<'_>,
+    marker: HighlightMarker,
+) -> StudioResult<HighlightMarker> {
+    studio.add_highlight_marker(marker)
+}
+
+#[tauri::command]
+pub async fn export_highlight_clip(
+    studio: Studio<'_>,
+    path: PathBuf,
+    vertical: bool,
+    marker_id: Option<String>,
+) -> StudioResult<ExportInfo> {
+    blocking(studio, move |engine| {
+        engine.export_highlight_clip(path, vertical, marker_id.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn push_subtitle(studio: Studio<'_>, subtitle: SubtitleEntry) -> SubtitleEntry {
+    studio.push_subtitle(subtitle)
+}
+
+#[tauri::command]
+pub fn clear_subtitle(studio: Studio<'_>) {
+    studio.clear_subtitle()
+}
+
+#[tauri::command]
+pub fn toggle_subtitle_overlay(studio: Studio<'_>, enabled: Option<bool>) -> bool {
+    studio.toggle_subtitle_overlay(enabled)
+}
+
+#[tauri::command]
+pub fn update_dual_canvas(studio: Studio<'_>, config: DualCanvasConfig) -> DualCanvasConfig {
+    studio.update_dual_canvas(config)
+}
+
+#[tauri::command]
+pub fn update_output_config(
+    studio: Studio<'_>,
+    config: OutputConfig,
+) -> StudioResult<OutputConfig> {
+    studio.update_output_config(config)
+}
+
+#[tauri::command]
+pub async fn start_recording(
+    studio: Studio<'_>,
+    path: Option<PathBuf>,
+) -> StudioResult<OutputStats> {
+    blocking(studio, move |engine| engine.start_recording(path)).await
+}
+
+#[tauri::command]
+pub async fn stop_recording(studio: Studio<'_>) -> StudioResult<OutputStats> {
+    blocking(studio, StudioEngine::stop_recording).await
+}
+
+#[tauri::command]
+pub async fn start_streaming(studio: Studio<'_>, url: Option<String>) -> StudioResult<OutputStats> {
+    blocking(studio, move |engine| engine.start_streaming(url)).await
+}
+
+#[tauri::command]
+pub async fn stop_streaming(studio: Studio<'_>) -> StudioResult<OutputStats> {
+    blocking(studio, StudioEngine::stop_streaming).await
+}
+
+#[tauri::command]
+pub fn get_output_stats(studio: Studio<'_>) -> OutputStatus {
+    studio.get_output_stats()
+}
+
+#[tauri::command]
+pub async fn get_system_capabilities(studio: Studio<'_>) -> StudioResult<SystemCapabilities> {
+    blocking(studio, |engine| Ok(engine.get_system_capabilities())).await
+}

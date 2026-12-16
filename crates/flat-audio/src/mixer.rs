@@ -1,0 +1,564 @@
+use crate::dsp::{
+    db_to_linear, soft_limit_sample, DspChain, Meter, MeterReading, SILENCE_DB,
+};
+use flat_core::{AudioSourceConfig, BusRouting, DspPreset};
+use std::collections::HashMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AudioError {
+    #[error("audio source not found: {0}")]
+    SourceNotFound(String),
+    #[error("duplicate audio source id: {0}")]
+    DuplicateSource(String),
+    #[error("invalid audio source: {0}")]
+    InvalidSource(String),
+    #[error("audio capture failed: {0}")]
+    CaptureRead(String),
+    #[error("ffmpeg binary not found: {0}")]
+    FfmpegNotFound(String),
+    #[error("failed to spawn ffmpeg `{bin}`: {source}")]
+    FfmpegSpawn {
+        bin: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("invalid audio capture configuration: {0}")]
+    InvalidConfig(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioBus {
+    Monitor,
+    Stream,
+    Record,
+}
+
+impl AudioBus {
+    pub const ALL: [AudioBus; 3] = [AudioBus::Monitor, AudioBus::Stream, AudioBus::Record];
+
+    pub fn index(self) -> usize {
+        match self {
+            AudioBus::Monitor => 0,
+            AudioBus::Stream => 1,
+            AudioBus::Record => 2,
+        }
+    }
+
+    pub fn enabled_in(self, routing: BusRouting) -> bool {
+        match self {
+            AudioBus::Monitor => routing.monitor,
+            AudioBus::Stream => routing.stream,
+            AudioBus::Record => routing.record,
+        }
+    }
+
+    pub fn set_enabled(self, routing: &mut BusRouting, enabled: bool) {
+        match self {
+            AudioBus::Monitor => routing.monitor = enabled,
+            AudioBus::Stream => routing.stream = enabled,
+            AudioBus::Record => routing.record = enabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BusOutputs {
+    pub monitor: Vec<f32>,
+    pub stream: Vec<f32>,
+    pub record: Vec<f32>,
+}
+
+impl BusOutputs {
+    pub fn bus(&self, bus: AudioBus) -> &[f32] {
+        match bus {
+            AudioBus::Monitor => &self.monitor,
+            AudioBus::Stream => &self.stream,
+            AudioBus::Record => &self.record,
+        }
+    }
+
+    pub fn bus_mut(&mut self, bus: AudioBus) -> &mut Vec<f32> {
+        match bus {
+            AudioBus::Monitor => &mut self.monitor,
+            AudioBus::Stream => &mut self.stream,
+            AudioBus::Record => &mut self.record,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MixerSource {
+    pub config: AudioSourceConfig,
+    pub bus_mutes: [bool; 3],
+    pub dsp: DspChain,
+    pub meter: Meter,
+}
+
+impl MixerSource {
+    fn new(config: AudioSourceConfig, sample_rate: u32) -> Self {
+        Self {
+            config,
+            bus_mutes: [false; 3],
+            dsp: DspChain::new(sample_rate),
+            meter: Meter::new(),
+        }
+    }
+
+    fn is_active_on(&self, bus: AudioBus) -> bool {
+        !self.config.muted && !self.bus_mutes[bus.index()] && bus.enabled_in(self.config.buses)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioMixer {
+    sample_rate: u32,
+    channels: u16,
+    sources: Vec<MixerSource>,
+    bus_meters: [Meter; 3],
+}
+
+impl AudioMixer {
+    pub fn new(sample_rate: u32, channels: u16) -> Self {
+        let sample_rate = if sample_rate == 0 {
+            48_000
+        } else {
+            sample_rate.clamp(8_000, 192_000)
+        };
+        let channels = if channels == 0 { 2 } else { channels.min(8) };
+        Self {
+            sample_rate,
+            channels,
+            sources: Vec::new(),
+            bus_meters: [Meter::new(); 3],
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    pub fn add_source(&mut self, mut config: AudioSourceConfig) -> Result<(), AudioError> {
+        if config.id.trim().is_empty() {
+            return Err(AudioError::InvalidSource(
+                "audio source id must not be empty".to_string(),
+            ));
+        }
+        if self.sources.iter().any(|s| s.config.id == config.id) {
+            return Err(AudioError::DuplicateSource(config.id));
+        }
+        config.sanitize();
+        self.sources
+            .push(MixerSource::new(config, self.sample_rate));
+        Ok(())
+    }
+
+    pub fn remove_source(&mut self, id: &str) -> bool {
+        let before = self.sources.len();
+        self.sources.retain(|s| s.config.id != id);
+        self.sources.len() != before
+    }
+
+    pub fn source(&self, id: &str) -> Option<&MixerSource> {
+        self.sources.iter().find(|s| s.config.id == id)
+    }
+
+    pub fn source_mut(&mut self, id: &str) -> Option<&mut MixerSource> {
+        self.sources.iter_mut().find(|s| s.config.id == id)
+    }
+
+    pub fn source_ids(&self) -> Vec<String> {
+        self.sources.iter().map(|s| s.config.id.clone()).collect()
+    }
+
+    fn find_source_mut(&mut self, id: &str) -> Result<&mut MixerSource, AudioError> {
+        self.sources
+            .iter_mut()
+            .find(|s| s.config.id == id)
+            .ok_or_else(|| AudioError::SourceNotFound(id.to_string()))
+    }
+
+    pub fn set_gain_db(&mut self, id: &str, gain_db: f32) -> Result<(), AudioError> {
+        let source = self.find_source_mut(id)?;
+        source.config.gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-96.0, 24.0)
+        } else {
+            0.0
+        };
+        Ok(())
+    }
+
+    pub fn set_muted(&mut self, id: &str, muted: bool) -> Result<(), AudioError> {
+        self.find_source_mut(id)?.config.muted = muted;
+        Ok(())
+    }
+
+    pub fn set_routing(&mut self, id: &str, routing: BusRouting) -> Result<(), AudioError> {
+        self.find_source_mut(id)?.config.buses = routing;
+        Ok(())
+    }
+
+    pub fn set_bus_enabled(
+        &mut self,
+        id: &str,
+        bus: AudioBus,
+        enabled: bool,
+    ) -> Result<(), AudioError> {
+        let source = self.find_source_mut(id)?;
+        bus.set_enabled(&mut source.config.buses, enabled);
+        Ok(())
+    }
+
+    pub fn set_bus_mute(&mut self, id: &str, bus: AudioBus, muted: bool) -> Result<(), AudioError> {
+        let source = self.find_source_mut(id)?;
+        source.bus_mutes[bus.index()] = muted;
+        Ok(())
+    }
+
+    pub fn set_dsp_preset(&mut self, id: &str, preset: DspPreset) -> Result<(), AudioError> {
+        self.find_source_mut(id)?.config.dsp_preset = preset;
+        Ok(())
+    }
+
+    pub fn set_noise_gate_db(&mut self, id: &str, db: f32) -> Result<(), AudioError> {
+        let source = self.find_source_mut(id)?;
+        source.config.noise_gate_db = if db.is_finite() {
+            db.clamp(-120.0, -1.0)
+        } else {
+            -50.0
+        };
+        Ok(())
+    }
+
+    pub fn set_limiter_enabled(&mut self, id: &str, enabled: bool) -> Result<(), AudioError> {
+        self.find_source_mut(id)?.config.limiter_enabled = enabled;
+        Ok(())
+    }
+
+    fn process_source_internal(&mut self, id: &str, input: &[f32]) -> Result<Vec<f32>, AudioError> {
+        let sample_rate = self.sample_rate;
+        let source = self
+            .sources
+            .iter_mut()
+            .find(|s| s.config.id == id)
+            .ok_or_else(|| AudioError::SourceNotFound(id.to_string()))?;
+        if source.dsp.sample_rate() != sample_rate {
+            source.dsp = DspChain::new(sample_rate);
+        }
+        let gain = db_to_linear(source.config.gain_db);
+        let gained: Vec<f32> = input
+            .iter()
+            .map(|s| {
+                if s.is_finite() {
+                    (*s * gain).clamp(-8.0, 8.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let processed = source.dsp.process(
+            &gained,
+            source.config.dsp_preset,
+            source.config.noise_gate_db,
+            source.config.limiter_enabled,
+        );
+        if source.config.muted {
+            source.meter.update(&[]);
+            return Ok(vec![0.0; processed.len()]);
+        }
+        source.meter.update(&processed);
+        Ok(processed)
+    }
+
+    /// Processes one source through gain, DSP and mute. Bus routing is applied by `mix`.
+    pub fn process_source(&mut self, id: &str, input: &[f32]) -> Result<Vec<f32>, AudioError> {
+        self.process_source_internal(id, input)
+    }
+
+    pub fn mix_bus(
+        &mut self,
+        bus: AudioBus,
+        inputs: &[(&str, &[f32])],
+    ) -> Result<Vec<f32>, AudioError> {
+        let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
+        let mut out = vec![0.0f32; max_len];
+        for (id, samples) in inputs {
+            let processed = self.process_source_internal(id, samples)?;
+            let active = self
+                .sources
+                .iter()
+                .find(|s| s.config.id == *id)
+                .map(|s| s.is_active_on(bus))
+                .unwrap_or(false);
+            if !active {
+                continue;
+            }
+            for (dst, src) in out.iter_mut().zip(processed.iter()) {
+                *dst += *src;
+            }
+        }
+        finalize_bus(&mut out);
+        self.bus_meters[bus.index()].update(&out);
+        Ok(out)
+    }
+
+    pub fn mix(&mut self, inputs: &[(&str, &[f32])]) -> Result<BusOutputs, AudioError> {
+        let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
+        let mut outputs = BusOutputs {
+            monitor: vec![0.0; max_len],
+            stream: vec![0.0; max_len],
+            record: vec![0.0; max_len],
+        };
+        for (id, samples) in inputs {
+            let processed = self.process_source_internal(id, samples)?;
+            let Some(index) = self.sources.iter().position(|s| s.config.id == *id) else {
+                continue;
+            };
+            let source = &self.sources[index];
+            for bus in AudioBus::ALL {
+                if source.is_active_on(bus) {
+                    let target = outputs.bus_mut(bus);
+                    for (dst, src) in target.iter_mut().zip(processed.iter()) {
+                        *dst += *src;
+                    }
+                }
+            }
+        }
+        for bus in AudioBus::ALL {
+            let target = outputs.bus_mut(bus);
+            finalize_bus(target);
+            self.bus_meters[bus.index()].update(target);
+        }
+        Ok(outputs)
+    }
+
+    /// Convenience wrapper around `mix` using owned sample buffers keyed by source id.
+    pub fn mix_named(
+        &mut self,
+        inputs: &HashMap<String, Vec<f32>>,
+    ) -> Result<BusOutputs, AudioError> {
+        let entries: Vec<(&str, &[f32])> = inputs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        self.mix(&entries)
+    }
+
+    pub fn source_meter(&self, id: &str) -> Option<MeterReading> {
+        self.source(id).map(|s| s.meter.reading)
+    }
+
+    pub fn bus_meter(&self, bus: AudioBus) -> MeterReading {
+        self.bus_meters[bus.index()].reading
+    }
+
+    pub fn reset_meters(&mut self) {
+        for source in &mut self.sources {
+            source.meter.reset();
+        }
+        for meter in &mut self.bus_meters {
+            meter.reset();
+        }
+    }
+}
+
+fn finalize_bus(samples: &mut [f32]) {
+    for sample in samples.iter_mut() {
+        let sanitized = if sample.is_finite() {
+            *sample
+        } else {
+            0.0
+        };
+        let limited = soft_limit_sample(sanitized).clamp(-1.0, 1.0);
+        *sample = limited;
+    }
+}
+
+pub fn silence_meter() -> MeterReading {
+    MeterReading {
+        rms_db: SILENCE_DB,
+        peak_db: SILENCE_DB,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(id: &str, dsp: DspPreset) -> AudioSourceConfig {
+        AudioSourceConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            dsp_preset: dsp,
+            limiter_enabled: true,
+            noise_gate_db: -60.0,
+            ..AudioSourceConfig::default()
+        }
+    }
+
+    #[test]
+    fn three_bus_independent_routing_and_mute() {
+        let mut mixer = AudioMixer::new(48_000, 2);
+        let mut source = config("mic", DspPreset::Off);
+        source.gain_db = 0.0;
+        source.buses = BusRouting {
+            monitor: false,
+            stream: true,
+            record: true,
+        };
+        mixer.add_source(source).unwrap();
+        let input = [0.5f32; 8];
+        let out = mixer.mix(&[("mic", &input[..])]).unwrap();
+        assert!(out.monitor.iter().all(|&s| s == 0.0));
+        assert!(out.stream.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+        assert!(out.record.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+
+        // Mute only the stream bus.
+        mixer.set_bus_mute("mic", AudioBus::Stream, true).unwrap();
+        let out = mixer.mix(&[("mic", &input[..])]).unwrap();
+        assert!(out.stream.iter().all(|&s| s == 0.0));
+        assert!(out.record.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+        mixer.set_bus_mute("mic", AudioBus::Stream, false).unwrap();
+
+        // Disable record routing, keep stream active.
+        mixer.set_bus_enabled("mic", AudioBus::Record, false).unwrap();
+        let out = mixer.mix(&[("mic", &input[..])]).unwrap();
+        assert!(out.record.iter().all(|&s| s == 0.0));
+        assert!(out.stream.iter().all(|&s| (s - 0.5).abs() < 1e-4));
+
+        // Enable monitor and global mute.
+        mixer.set_bus_enabled("mic", AudioBus::Monitor, true).unwrap();
+        mixer.set_muted("mic", true).unwrap();
+        let out = mixer.mix(&[("mic", &input[..])]).unwrap();
+        assert!(out.monitor.iter().all(|&s| s == 0.0));
+        assert!(out.stream.iter().all(|&s| s == 0.0));
+        assert!(source_meter_is_silent(&mixer, "mic"));
+    }
+
+    fn source_meter_is_silent(mixer: &AudioMixer, id: &str) -> bool {
+        let reading = mixer.source_meter(id).unwrap();
+        reading.rms_db <= SILENCE_DB + 1.0 && reading.peak_db <= SILENCE_DB + 1.0
+    }
+
+    #[test]
+    fn multiple_sources_mix_and_clipping_protected() {
+        let mut mixer = AudioMixer::new(48_000, 2);
+        let mut a = config("a", DspPreset::Off);
+        let mut b = config("b", DspPreset::Off);
+        a.limiter_enabled = false;
+        b.limiter_enabled = false;
+        mixer.add_source(a).unwrap();
+        mixer.add_source(b).unwrap();
+        let loud = [0.9f32; 16];
+        let out = mixer.mix(&[("a", &loud[..]), ("b", &loud[..])]).unwrap();
+        for bus in AudioBus::ALL {
+            for &sample in out.bus(bus) {
+                assert!(sample.is_finite());
+                assert!(sample.abs() <= 1.0 + 1e-6);
+            }
+        }
+        assert!(out.stream.iter().any(|&s| s > 0.9));
+
+        // NaN/Inf inputs are sanitized.
+        let dirty = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.25];
+        let out = mixer.mix(&[("a", &dirty[..])]).unwrap();
+        assert!(out.stream.iter().all(|s| s.is_finite()));
+        assert!((out.stream[3] - 0.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gain_db_and_meters_work() {
+        let mut mixer = AudioMixer::new(48_000, 2);
+        mixer.add_source(config("mic", DspPreset::Off)).unwrap();
+        mixer.set_gain_db("mic", -6.0206).unwrap();
+        let input = vec![0.5f32; 100];
+        let out = mixer.process_source("mic", &input).unwrap();
+        assert!(out.iter().all(|&s| (s - 0.25).abs() < 1e-3));
+        let reading = mixer.source_meter("mic").unwrap();
+        assert!((reading.peak_db - (-12.04)).abs() < 0.1, "{reading:?}");
+        assert!((reading.rms_db - (-12.04)).abs() < 0.1, "{reading:?}");
+
+        let out = mixer.mix(&[("mic", &input[..])]).unwrap();
+        let bus_meter = mixer.bus_meter(AudioBus::Stream);
+        assert!((bus_meter.peak_db - (-12.04)).abs() < 0.1);
+        assert!((out.stream[0] - 0.25).abs() < 1e-3);
+
+        mixer.set_gain_db("mic", f32::NAN).unwrap();
+        assert_eq!(mixer.source("mic").unwrap().config.gain_db, 0.0);
+    }
+
+    #[test]
+    fn dsp_presets_gate_and_compress() {
+        let mut off = DspChain::new(48_000);
+        let quiet = vec![0.0005f32; 512];
+        let out = off.process(&quiet, DspPreset::Off, -45.0, true);
+        assert!(out.iter().all(|&s| (s - 0.0005).abs() < 1e-6));
+
+        let mut talk = DspChain::new(48_000);
+        let out = talk.process(&quiet, DspPreset::Talk, -45.0, true);
+        assert!(out.iter().skip(4).all(|&s| s.abs() < 1e-6));
+
+        let mut loud_chain = DspChain::new(48_000);
+        let loud: Vec<f32> = (0..4800)
+            .map(|i| 0.6 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let out = loud_chain.process(&loud, DspPreset::Talk, -45.0, true);
+        let peak_in = loud.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        let peak_out = out.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!(peak_out < peak_in, "{peak_out} should be compressed below {peak_in}");
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+
+        let mut dirty_chain = DspChain::new(48_000);
+        let dirty = vec![f32::NAN, f32::INFINITY, -1e9, 1e9];
+        let out = dirty_chain.process(&dirty, DspPreset::Game, -45.0, true);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.iter().all(|s| s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn soft_limiter_bounds_extremes() {
+        assert_eq!(soft_limit_sample(0.5), 0.5);
+        assert_eq!(soft_limit_sample(f32::NAN), 0.0);
+        for x in [-100.0, -2.0, -0.95, 0.95, 2.0, 100.0, f32::INFINITY] {
+            let y = soft_limit_sample(x);
+            assert!(y.is_finite());
+            assert!(y.abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn meter_helpers() {
+        assert_eq!(crate::dsp::rms_db(&[]), SILENCE_DB);
+        assert_eq!(crate::dsp::peak_db(&[0.0, 0.0]), SILENCE_DB);
+        let reading = crate::dsp::MeterReading {
+            rms_db: crate::dsp::rms_db(&[0.5, 0.5]),
+            peak_db: crate::dsp::peak_db(&[0.5, 0.5]),
+        };
+        assert!((reading.rms_db - (-6.0206)).abs() < 0.01);
+        assert!((reading.peak_db - (-6.0206)).abs() < 0.01);
+    }
+
+    #[test]
+    fn source_registration_errors_and_removal() {
+        let mut mixer = AudioMixer::new(48_000, 2);
+        assert!(matches!(
+            mixer.add_source(config("", DspPreset::Off)),
+            Err(AudioError::InvalidSource(_))
+        ));
+        mixer.add_source(config("mic", DspPreset::Off)).unwrap();
+        assert!(matches!(
+            mixer.add_source(config("mic", DspPreset::Off)),
+            Err(AudioError::DuplicateSource(_))
+        ));
+        assert!(matches!(
+            mixer.set_muted("missing", true),
+            Err(AudioError::SourceNotFound(_))
+        ));
+        assert!(mixer.remove_source("mic"));
+        assert!(!mixer.remove_source("mic"));
+    }
+}

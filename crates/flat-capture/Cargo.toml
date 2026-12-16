@@ -1,0 +1,12 @@
+[package]
+name = "flat-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Video source abstraction, virtual sources and FFmpeg capture for flat-stream"
+
+[dependencies]
+flat-render.workspace = true
+thiserror.workspace = true

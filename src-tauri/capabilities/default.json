@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Core desktop permissions for the studio window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

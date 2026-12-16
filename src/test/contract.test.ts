@@ -1,0 +1,94 @@
+// @vitest-environment node
+// TS 側の写しが Rust 側とずれていないことを確認する。
+// fixtures/rust-core.json は flat-core の実出力(プリセット・Magic Move・スナップ)。
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { presetProject } from "../lib/presets";
+import { parseProject } from "../lib/projectJson";
+import { sampleTransition, snapRectToCanvas } from "../lib/scene";
+import { createTauriApi } from "../lib/studioApi";
+import type { PresetKind, Project, Rect, Slide, SnapResult } from "../lib/types";
+import fixture from "./fixtures/rust-core.json";
+
+const read = (path: string) => readFileSync(`${process.cwd()}/${path}`, "utf8");
+const camel = (value: string) => value.replace(/_(\w)/g, (_, c: string) => c.toUpperCase());
+const presets = fixture.presets as unknown as Record<PresetKind, Project>;
+
+const expectClose = (actual: unknown, expected: unknown, path = "$") => {
+  if (typeof expected === "number") {
+    // Rust は f32
+    expect(actual as number, path).toBeCloseTo(expected, 2);
+  } else if (expected && typeof expected === "object") {
+    expect(Object.keys(actual as object).sort(), path).toEqual(Object.keys(expected).sort());
+    for (const [key, value] of Object.entries(expected)) {
+      expectClose((actual as Record<string, unknown>)[key], value, `${path}.${key}`);
+    }
+  } else {
+    expect(actual, path).toEqual(expected);
+  }
+};
+
+describe("Tauri IPC 契約", () => {
+  const commandsSource = read("src-tauri/src/commands.rs");
+  const registered = [...read("src-tauri/src/lib.rs").matchAll(/commands::(\w+)/g)].map((m) => m[1]!);
+  const parameters = new Map<string, string[]>();
+  for (const match of commandsSource.matchAll(
+    /#\[tauri::command\]\s*pub (?:async )?fn (\w+)\(([\s\S]*?)\)\s*(?:->|\{)/g,
+  )) {
+    const names = match[2]!
+      .split(/,(?![^<]*>)/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((part) => part.split(":")[0]!.trim())
+      .filter((name) => name !== "studio")
+      .map(camel);
+    parameters.set(match[1]!, names);
+  }
+
+  it("全コマンドを正しい名前と引数名で invoke する", async () => {
+    const invoke = vi.fn().mockResolvedValue(null);
+    const api = createTauriApi(invoke) as unknown as Record<string, (...a: unknown[]) => unknown>;
+    const methods = Object.keys(api).filter((key) => key !== "backend");
+    for (const method of methods) await api[method]!(1, 2, 3);
+
+    const called = invoke.mock.calls.map((call) => call[0] as string);
+    expect([...called].sort()).toEqual([...registered].sort());
+    expect(registered.length).toBeGreaterThanOrEqual(37);
+    for (const [command, args] of invoke.mock.calls as [string, object?][]) {
+      expect(Object.keys(args ?? {}).sort(), command).toEqual([...parameters.get(command)!].sort());
+    }
+    // メソッド名はコマンド名の camelCase
+    expect(methods.sort()).toEqual(registered.map(camel).sort());
+  });
+});
+
+describe("flat-core との一致", () => {
+  it.each(Object.keys(presets) as PresetKind[])("プリセット %s", (kind) => {
+    expectClose(presetProject(kind), presets[kind]);
+  });
+
+  it("Rust の to_json をブラウザ版が読み込める", () => {
+    for (const project of Object.values(presets)) {
+      expectClose(parseProject(JSON.stringify(project)), project);
+    }
+  });
+
+  it("Magic Move の補間", () => {
+    for (const sample of fixture.samples) {
+      const [from, to] = presets[sample.preset as PresetKind].slides as [Slide, Slide];
+      const { slide } = sampleTransition(from, to, sample.elapsed, true);
+      const expected = sample.slide as unknown as Slide;
+      expect(slide.layers.map((l) => l.id)).toEqual(expected.layers.map((l) => l.id));
+      slide.layers.forEach((layer, index) => {
+        expectClose(layer.transform, expected.layers[index]!.transform, `${sample.preset}@${sample.elapsed}`);
+        expect(layer.kind).toEqual(expected.layers[index]!.kind);
+      });
+    }
+  });
+
+  it("スナップ", () => {
+    for (const { rect, result } of fixture.snaps as { rect: Rect; result: SnapResult }[]) {
+      expectClose(snapRectToCanvas(rect, 1920, 1080, 14), result);
+    }
+  });
+});

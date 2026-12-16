@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flat-core",
+    "crates/flat-render",
+    "crates/flat-capture",
+    "crates/flat-audio",
+    "crates/flat-output",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/flat-stream/flat-stream"
+authors = ["flat-stream contributors"]
+description = "Flat scene graph streaming studio core engine"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+png = "0.17"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+tempfile = "3.15"
+flat-core = { path = "crates/flat-core" }
+flat-render = { path = "crates/flat-render" }
+flat-capture = { path = "crates/flat-capture" }
+flat-audio = { path = "crates/flat-audio" }
+flat-output = { path = "crates/flat-output" }

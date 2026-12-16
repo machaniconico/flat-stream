@@ -1,0 +1,274 @@
+import { Copy, Download, Eye, EyeOff } from "lucide-react";
+import { useEffect, useState, type FormEvent } from "react";
+import { downloadBlob } from "../lib/clipBuffer";
+import { useStudio } from "../store/studio";
+import { Modal, Segmented } from "./ui";
+
+export function ExportModal({ onClose }: { onClose: () => void }) {
+  const name = useStudio((s) => s.project.name);
+  const [json, setJson] = useState<string | null>(null);
+  const [status, setStatus] = useState("");
+
+  useEffect(() => {
+    void useStudio.getState().exportJson().then(setJson);
+  }, []);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(json!);
+      setStatus("コピーしました");
+    } catch {
+      setStatus("コピーできませんでした。本文を選択してコピーしてください");
+    }
+  };
+
+  return (
+    <Modal title="プロジェクトを JSON で保存" onClose={onClose}>
+      <textarea
+        className="field num h-64 text-[11px]"
+        aria-label="書き出された JSON"
+        readOnly
+        value={json ?? "書き出し中..."}
+        onFocus={(event) => event.target.select()}
+      />
+      <div className="mt-3 flex items-center justify-end gap-2">
+        <span role="status" className="mr-auto text-[11px] text-muted">
+          {status}
+        </span>
+        <button type="button" className="btn" disabled={!json} onClick={() => void copy()}>
+          <Copy size={14} />
+          コピー
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={!json}
+          onClick={() => {
+            const file = `${name.replace(/[^\p{L}\p{N}_-]+/gu, "-") || "project"}.json`;
+            downloadBlob(new Blob([json!], { type: "application/json" }), file);
+            setStatus(`${file} をダウンロードしました`);
+          }}
+        >
+          <Download size={14} />
+          ファイルに保存
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+export function ImportModal({ onClose }: { onClose: () => void }) {
+  const [json, setJson] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const busy = useStudio((s) => s.pending.project);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const failure = await useStudio.getState().importJson(json);
+    if (failure) setError(failure);
+    else onClose();
+  };
+
+  return (
+    <Modal title="JSON プロジェクトを読み込む" onClose={onClose}>
+      <form onSubmit={(event) => void submit(event)}>
+        <label className="label" htmlFor="import-file">
+          ファイルを選ぶ
+        </label>
+        <input
+          id="import-file"
+          type="file"
+          accept=".json,application/json"
+          className="field"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            setError(null);
+            file
+              .text()
+              .then(setJson)
+              .catch((reason) => setError(String(reason)));
+          }}
+        />
+        <label className="label mt-3" htmlFor="import-text">
+          または JSON を貼り付ける
+        </label>
+        <textarea
+          id="import-text"
+          className="field num h-48 text-[11px]"
+          value={json}
+          aria-invalid={error !== null}
+          aria-describedby={error ? "import-error" : undefined}
+          onChange={(event) => {
+            setJson(event.target.value);
+            setError(null);
+          }}
+        />
+        {error && (
+          <p id="import-error" role="alert" className="mt-2 text-rec">
+            読み込めませんでした: {error}
+          </p>
+        )}
+        <p className="mt-2 text-[11px] text-muted">読み込むと現在のプロジェクトは置き換わります。</p>
+        <div className="mt-3 flex justify-end gap-2">
+          <button type="button" className="btn" onClick={onClose}>
+            やめる
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={!json.trim() || busy}>
+            読み込む
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+const SERVERS = {
+  youtube: "rtmp://a.rtmp.youtube.com/live2",
+  twitch: "rtmp://live.twitch.tv/app",
+  custom: "",
+} as const;
+
+export function StreamModal({ onClose }: { onClose: () => void }) {
+  const output = useStudio((s) => s.project.output);
+  const busy = useStudio((s) => s.pending.streaming);
+  const onAir = useStudio((s) => Boolean(s.output?.recording.live));
+  const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url ? "custom" : "youtube");
+  const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
+  const [key, setKey] = useState("");
+  const [reveal, setReveal] = useState(false);
+  const [bitrate, setBitrate] = useState(String(output.video_bitrate_kbps));
+  const [fps, setFps] = useState(output.fps);
+  const [error, setError] = useState<string | null>(null);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const base = server.trim();
+    if (!/^rtmps?:\/\/.+/i.test(base)) {
+      setError("サーバー URL は rtmp:// または rtmps:// で始めてください");
+      return;
+    }
+    if (service !== "custom" && !key.trim()) {
+      setError("ストリームキーを入力してください");
+      return;
+    }
+    const url = key.trim() ? `${base.replace(/\/+$/, "")}/${key.trim()}` : base;
+    const kbps = Math.round(Number(bitrate));
+    const failure = await useStudio.getState().startStreaming(url, {
+      fps,
+      video_bitrate_kbps: Number.isFinite(kbps) && kbps > 0 ? Math.min(200000, Math.max(100, kbps)) : 6000,
+    });
+    if (failure) setError(failure);
+    else onClose();
+  };
+
+  return (
+    <Modal title="配信を開始" onClose={onClose}>
+      <form onSubmit={(event) => void submit(event)} className="space-y-3">
+        <Segmented
+          label="配信先"
+          value={service}
+          options={[
+            { value: "youtube", label: "YouTube" },
+            { value: "twitch", label: "Twitch" },
+            { value: "custom", label: "その他の RTMP" },
+          ]}
+          onChange={(next) => {
+            setService(next);
+            setServer(SERVERS[next]);
+            setError(null);
+          }}
+        />
+        <div>
+          <label className="label" htmlFor="stream-server">
+            サーバー URL
+          </label>
+          <input
+            id="stream-server"
+            className="field num"
+            value={server}
+            placeholder="rtmp://example.com/live"
+            onChange={(event) => {
+              setServer(event.target.value);
+              setError(null);
+            }}
+          />
+        </div>
+        <div>
+          <label className="label" htmlFor="stream-key">
+            ストリームキー（プロジェクトには保存しません）
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="stream-key"
+              className="field num"
+              type={reveal ? "text" : "password"}
+              autoComplete="off"
+              data-autofocus
+              value={key}
+              onChange={(event) => {
+                setKey(event.target.value);
+                setError(null);
+              }}
+            />
+            <button
+              type="button"
+              className="btn btn-icon"
+              aria-label={reveal ? "キーを隠す" : "キーを表示"}
+              onClick={() => setReveal(!reveal)}
+            >
+              {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="label" htmlFor="stream-bitrate">
+              映像ビットレート kbps
+            </label>
+            <input
+              id="stream-bitrate"
+              className="field num"
+              inputMode="numeric"
+              value={bitrate}
+              disabled={onAir}
+              onChange={(event) => setBitrate(event.target.value)}
+            />
+          </div>
+          <div>
+            <label className="label" htmlFor="stream-fps">
+              フレームレート
+            </label>
+            <select
+              id="stream-fps"
+              className="field num"
+              value={fps}
+              disabled={onAir}
+              onChange={(event) => setFps(Number(event.target.value))}
+            >
+              {Array.from(new Set([30, 60, output.fps])).map((value) => (
+                <option key={value} value={value}>
+                  {value} fps
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        {onAir && <p className="text-[11px] text-muted">録画中は映像設定を変更できません。</p>}
+        {error && (
+          <p role="alert" className="text-rec">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <button type="button" className="btn" onClick={onClose}>
+            やめる
+          </button>
+          <button type="submit" className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
+            {busy ? "接続中..." : "配信を開始する"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}

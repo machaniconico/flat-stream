@@ -1,0 +1,141 @@
+import { Captions, CaptionsOff, Circle, FolderOpen, Radio, Save, Square } from "lucide-react";
+import { useEffect, useState } from "react";
+import { formatClock } from "../lib/format";
+import type { PresetKind } from "../lib/types";
+import { useStudio, type ViewMode } from "../store/studio";
+import { ExportModal, ImportModal, StreamModal } from "./Modals";
+import { Segmented } from "./ui";
+
+const PRESETS: { value: PresetKind; label: string; name: string }[] = [
+  { value: "game_stream", label: "ゲーム配信", name: "Game Stream" },
+  { value: "talk_camera", label: "雑談・カメラ", name: "Talk Camera" },
+  { value: "tech_presentation", label: "技術解説", name: "Tech Presentation" },
+];
+
+const VIEWS: { value: ViewMode; label: string }[] = [
+  { value: "landscape", label: "横 16:9" },
+  { value: "portrait", label: "縦 9:16" },
+  { value: "dual", label: "デュアル" },
+];
+
+export function TopBar() {
+  const name = useStudio((s) => s.project.name);
+  const viewMode = useStudio((s) => s.viewMode);
+  const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
+  const output = useStudio((s) => s.output);
+  const pending = useStudio((s) => s.pending);
+  const capabilities = useStudio((s) => s.capabilities);
+  const { applyPreset, setViewMode, toggleSubtitleOverlay, toggleRecording, stopStreaming } =
+    useStudio.getState();
+  const [modal, setModal] = useState<"export" | "import" | "stream" | null>(null);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const recording = output?.recording.live ?? false;
+  const streaming = output?.streaming.live ?? false;
+  const onAir = recording || streaming;
+
+  useEffect(() => {
+    if (!confirmStop) return;
+    const timer = setTimeout(() => setConfirmStop(false), 4000);
+    return () => clearTimeout(timer);
+  }, [confirmStop]);
+
+  const recordBlocked = !recording && capabilities?.recordingAvailable === false;
+  const streamBlocked = !streaming && capabilities?.streamingAvailable === false;
+  const blockedReason = "この環境では利用できません（ffmpeg と libx264 が必要です）";
+
+  return (
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-panel px-3 py-2">
+      <div className="mr-1 min-w-0 leading-tight">
+        <h1 className="text-[13px] font-semibold tracking-tight">
+          flat-stream <span className="font-normal text-muted">Studio</span>
+        </h1>
+        <p className="max-w-40 truncate text-[11px] text-muted" title={name}>
+          {name}
+        </p>
+      </div>
+      <span title={onAir ? "録画・配信中はプリセットを切り替えられません" : undefined}>
+        <Segmented
+          label="プリセット"
+          value={PRESETS.find((p) => p.name === name)?.value ?? null}
+          options={PRESETS}
+          onChange={(preset) => void applyPreset(preset)}
+          disabled={onAir || pending.project}
+        />
+      </span>
+      <Segmented label="プレビュー画角" value={viewMode} options={VIEWS} onChange={setViewMode} />
+      <button
+        type="button"
+        className="btn"
+        aria-pressed={subtitleEnabled}
+        onClick={() => void toggleSubtitleOverlay()}
+      >
+        {subtitleEnabled ? (
+          <Captions size={15} className="text-mon" />
+        ) : (
+          <CaptionsOff size={15} className="text-faint" />
+        )}
+        AI字幕 {subtitleEnabled ? "ON" : "OFF"}
+      </button>
+
+      <div className="ml-auto flex flex-wrap items-center gap-2">
+        <button type="button" className="btn btn-quiet" onClick={() => setModal("export")}>
+          <Save size={15} />
+          保存
+        </button>
+        <button type="button" className="btn btn-quiet" onClick={() => setModal("import")}>
+          <FolderOpen size={15} />
+          読込
+        </button>
+        <button
+          type="button"
+          className={`btn min-w-32 ${recording ? "!border-rec !bg-rec/15" : ""}`}
+          onClick={() => void toggleRecording()}
+          disabled={pending.recording || recordBlocked}
+          title={recordBlocked ? blockedReason : undefined}
+          aria-label={recording ? "録画を停止" : "録画を開始"}
+        >
+          {recording ? (
+            <Square size={12} className="fill-rec text-rec" />
+          ) : (
+            <Circle size={12} className="fill-rec text-rec" />
+          )}
+          <span className="font-semibold">REC</span>
+          <span className="num text-muted" data-testid="rec-clock">
+            {formatClock(recording ? (output?.recording.elapsed_ms ?? 0) : 0)}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`btn min-w-32 font-semibold ${
+            streaming ? "!border-live !bg-live !text-obsidian" : "!border-live/60 !text-live"
+          }`}
+          disabled={pending.streaming || streamBlocked}
+          title={streamBlocked ? blockedReason : undefined}
+          onClick={() => {
+            if (!streaming) setModal("stream");
+            else if (!confirmStop) setConfirmStop(true);
+            else {
+              setConfirmStop(false);
+              void stopStreaming();
+            }
+          }}
+        >
+          <Radio size={15} />
+          {!streaming ? (
+            "GO LIVE"
+          ) : confirmStop ? (
+            "停止を確定"
+          ) : (
+            <>
+              LIVE <span className="num">{formatClock(output?.streaming.elapsed_ms ?? 0)}</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {modal === "export" && <ExportModal onClose={() => setModal(null)} />}
+      {modal === "import" && <ImportModal onClose={() => setModal(null)} />}
+      {modal === "stream" && <StreamModal onClose={() => setModal(null)} />}
+    </header>
+  );
+}

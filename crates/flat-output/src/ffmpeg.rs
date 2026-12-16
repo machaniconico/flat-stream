@@ -1,0 +1,732 @@
+use crate::rtmp::RtmpUrl;
+use crate::stats::OutputStats;
+use crate::OutputError;
+use flat_core::OutputConfig;
+use flat_render::Frame;
+#[cfg(unix)]
+use std::fs::File;
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Child;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc::Sender,
+    Arc,
+};
+use std::thread::JoinHandle;
+#[cfg(unix)]
+use std::{sync::mpsc, thread};
+
+#[derive(Debug, Clone)]
+pub struct FfmpegConfig {
+    pub ffmpeg_bin: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub preset: String,
+    pub extra_output_args: Vec<String>,
+}
+
+impl Default for FfmpegConfig {
+    fn default() -> Self {
+        Self {
+            ffmpeg_bin: "ffmpeg".to_string(),
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            sample_rate: 48_000,
+            channels: 2,
+            video_bitrate_kbps: 6000,
+            audio_bitrate_kbps: 160,
+            preset: "veryfast".to_string(),
+            extra_output_args: Vec::new(),
+        }
+    }
+}
+
+impl FfmpegConfig {
+    pub fn new(width: u32, height: u32, fps: u32) -> Self {
+        Self {
+            width,
+            height,
+            fps,
+            ..Self::default()
+        }
+    }
+
+    pub fn from_output_config(config: &OutputConfig, ffmpeg_bin: impl Into<String>) -> Self {
+        Self {
+            ffmpeg_bin: ffmpeg_bin.into(),
+            width: config.width,
+            height: config.height,
+            fps: config.fps,
+            sample_rate: config.audio_sample_rate,
+            channels: config.audio_channels,
+            video_bitrate_kbps: config.video_bitrate_kbps,
+            audio_bitrate_kbps: config.audio_bitrate_kbps,
+            preset: "veryfast".to_string(),
+            extra_output_args: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), OutputError> {
+        if self.ffmpeg_bin.trim().is_empty() {
+            return Err(OutputError::InvalidConfig(
+                "ffmpeg binary path is empty".to_string(),
+            ));
+        }
+        // レンダラーと同じ上限(長辺 <= 7680 かつ 短辺 <= 4320)。超える設定は最初のフレームで止まるので開始前に拒否する
+        if !flat_core::canvas_size_supported(self.width, self.height) {
+            return Err(OutputError::InvalidConfig(format!(
+                "invalid output dimensions {}x{}",
+                self.width, self.height
+            )));
+        }
+        if self.width & 1 != 0 || self.height & 1 != 0 {
+            return Err(OutputError::InvalidConfig(format!(
+                "width and height must be even for yuv420p: {}x{}",
+                self.width, self.height
+            )));
+        }
+        if self.fps == 0 || self.fps > 240 {
+            return Err(OutputError::InvalidConfig(format!(
+                "invalid fps: {}",
+                self.fps
+            )));
+        }
+        if self.sample_rate < 8_000 || self.sample_rate > 192_000 {
+            return Err(OutputError::InvalidConfig(format!(
+                "invalid audio sample rate: {}",
+                self.sample_rate
+            )));
+        }
+        if self.channels == 0 || self.channels > 8 {
+            return Err(OutputError::InvalidConfig(format!(
+                "invalid audio channel count: {}",
+                self.channels
+            )));
+        }
+        if self.video_bitrate_kbps == 0 || self.audio_bitrate_kbps == 0 {
+            return Err(OutputError::InvalidConfig(
+                "bitrates must be greater than zero".to_string(),
+            ));
+        }
+        if self.preset.trim().is_empty() {
+            return Err(OutputError::InvalidConfig(
+                "x264 preset must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn encoding_args(&self, audio_input: String) -> Vec<String> {
+        vec![
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-nostdin".to_string(),
+            "-y".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgba".to_string(),
+            "-s".to_string(),
+            format!("{}x{}", self.width, self.height),
+            "-r".to_string(),
+            self.fps.to_string(),
+            "-i".to_string(),
+            "pipe:0".to_string(),
+            "-probesize".to_string(),
+            "32".to_string(),
+            "-analyzeduration".to_string(),
+            "1".to_string(),
+            "-f".to_string(),
+            "f32le".to_string(),
+            "-ar".to_string(),
+            self.sample_rate.to_string(),
+            "-ac".to_string(),
+            self.channels.to_string(),
+            "-i".to_string(),
+            audio_input,
+            "-map".to_string(),
+            "0:v:0".to_string(),
+            "-map".to_string(),
+            "1:a:0".to_string(),
+            "-c:v".to_string(),
+            "libx264".to_string(),
+            "-preset".to_string(),
+            self.preset.clone(),
+            "-pix_fmt".to_string(),
+            "yuv420p".to_string(),
+            "-b:v".to_string(),
+            format!("{}k", self.video_bitrate_kbps),
+            "-r".to_string(),
+            self.fps.to_string(),
+            "-c:a".to_string(),
+            "aac".to_string(),
+            "-b:a".to_string(),
+            format!("{}k", self.audio_bitrate_kbps),
+            "-ar".to_string(),
+            self.sample_rate.to_string(),
+            "-ac".to_string(),
+            self.channels.to_string(),
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum OutputTarget {
+    File(PathBuf),
+    Rtmp(RtmpUrl),
+}
+
+#[cfg(unix)]
+fn attach_audio_input(command: &mut Command) -> io::Result<(String, File, UnixStream)> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+
+    unsafe extern "C" {
+        fn dup2(oldfd: std::ffi::c_int, newfd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    // The socket pair is close-on-exec. Replace the child's copy of the
+    // writer with the reader so it cannot keep its own audio input alive.
+    let (reader, writer) = UnixStream::pair()?;
+    let read_fd = reader.as_raw_fd();
+    let input_fd = writer.as_raw_fd();
+    unsafe {
+        command.pre_exec(move || {
+            if dup2(read_fd, input_fd) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok((
+        format!("pipe:{input_fd}"),
+        File::from(OwnedFd::from(writer)),
+        reader,
+    ))
+}
+
+struct InputWriter {
+    stream: &'static str,
+    sender: Option<Sender<Vec<u8>>>,
+    pending_bytes: Arc<AtomicUsize>,
+    worker: JoinHandle<io::Result<()>>,
+}
+
+impl InputWriter {
+    #[cfg(unix)]
+    fn spawn(stream: &'static str, mut pipe: impl Write + Send + 'static) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::channel::<Vec<u8>>();
+        let pending_bytes = Arc::new(AtomicUsize::new(0));
+        let pending = pending_bytes.clone();
+        let worker = thread::Builder::new().spawn(move || {
+            for bytes in receiver {
+                let result = pipe.write_all(&bytes);
+                pending.fetch_sub(bytes.len(), Ordering::Relaxed);
+                result?;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            stream,
+            sender: Some(sender),
+            pending_bytes,
+            worker,
+        })
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> Result<(), OutputError> {
+        let sender = self.sender.as_ref().ok_or(OutputError::AlreadyFinished)?;
+        let len = bytes.len();
+        self.pending_bytes.fetch_add(len, Ordering::Relaxed);
+        if sender.send(bytes).is_err() {
+            self.pending_bytes.fetch_sub(len, Ordering::Relaxed);
+            Err(OutputError::Io {
+                stream: self.stream,
+                source: io::Error::new(io::ErrorKind::BrokenPipe, "ffmpeg input writer stopped"),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    fn backlogged(&self, bytes: usize, limit: usize) -> bool {
+        !self.worker.is_finished()
+            && self.pending_bytes.load(Ordering::Relaxed) > limit.saturating_sub(bytes)
+    }
+
+    fn close(&mut self) {
+        self.sender.take();
+    }
+
+    fn join(self) -> Result<(), OutputError> {
+        self.worker
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("ffmpeg input writer panicked")))
+            .map_err(|source| OutputError::Io {
+                stream: self.stream,
+                source,
+            })
+    }
+}
+
+/// Queues video frames and audio blocks for separate FFmpeg input writers.
+///
+/// Write calls report when data has been queued. Pending inputs are held in
+/// memory until FFmpeg reads them. Call [Self::finish] to flush both inputs and
+/// check the encoder's exit status.
+pub struct FfmpegOutput {
+    config: FfmpegConfig,
+    target: OutputTarget,
+    child: Child,
+    video: Option<InputWriter>,
+    audio: Option<InputWriter>,
+    stderr: Option<JoinHandle<String>>,
+    finished: bool,
+    stats: OutputStats,
+    /// `(dev, ino)` of the recording file, captured when the session starts so
+    /// later renames of the recording path cannot hide it from clip exports.
+    file_id: Option<(u64, u64)>,
+}
+
+impl FfmpegOutput {
+    #[cfg(not(unix))]
+    pub fn new(config: FfmpegConfig, _target: OutputTarget) -> Result<Self, OutputError> {
+        config.validate()?;
+        Err(OutputError::InvalidConfig(
+            "audio pipe output is currently supported on Unix only".to_string(),
+        ))
+    }
+
+    #[cfg(unix)]
+    pub fn new(config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
+        config.validate()?;
+        let mut command = Command::new(&config.ffmpeg_bin);
+        let (audio_input, audio_pipe, read_guard) =
+            attach_audio_input(&mut command).map_err(|source| OutputError::Io {
+                stream: "audio pipe",
+                source,
+            })?;
+        command
+            .args(config.encoding_args(audio_input))
+            .args(&config.extra_output_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut created_file = None;
+        let mut file_id = None;
+        match &target {
+            OutputTarget::File(path) => {
+                // Create the file before FFmpeg starts so its identity is known
+                // immediately. FFmpeg opens it with O_TRUNC under `-y` and
+                // `+faststart` rewrites in place, so the inode stays the same.
+                let (id, created) = open_output_file(path).map_err(|source| OutputError::Io {
+                    stream: "output file",
+                    source,
+                })?;
+                file_id = Some(id);
+                if created {
+                    created_file = Some(path.clone());
+                }
+                let is_mp4 = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("mp4"))
+                    .unwrap_or(false);
+                if is_mp4 {
+                    command.arg("-movflags").arg("+faststart");
+                }
+                command.arg(path);
+            }
+            OutputTarget::Rtmp(url) => {
+                command.arg("-f").arg("flv").arg(url.as_str());
+            }
+        }
+
+        let child = command.spawn().map_err(|source| {
+            if let Some(path) = &created_file {
+                let _ = std::fs::remove_file(path);
+            }
+            if source.kind() == std::io::ErrorKind::NotFound {
+                OutputError::FfmpegNotFound(config.ffmpeg_bin.clone())
+            } else {
+                OutputError::FfmpegSpawn {
+                    bin: config.ffmpeg_bin.clone(),
+                    source,
+                }
+            }
+        })?;
+        drop(read_guard);
+        let mut output = Self {
+            config,
+            target,
+            child,
+            video: None,
+            audio: None,
+            stderr: None,
+            finished: false,
+            stats: OutputStats::new(),
+            file_id,
+        };
+        let stdin = output.child.stdin.take().expect("ffmpeg stdin is piped");
+        let mut stderr = output.child.stderr.take().expect("ffmpeg stderr is piped");
+        output.stderr = Some(
+            thread::Builder::new()
+                .spawn(move || {
+                    let mut text = String::new();
+                    let _ = stderr.read_to_string(&mut text);
+                    text
+                })
+                .map_err(|source| OutputError::Io {
+                    stream: "ffmpeg stderr reader",
+                    source,
+                })?,
+        );
+        // FFmpeg probes and reads the inputs independently. Each writer must be
+        // able to make progress while the other waits for FFmpeg to read.
+        output.video =
+            Some(
+                InputWriter::spawn("video", stdin).map_err(|source| OutputError::Io {
+                    stream: "video",
+                    source,
+                })?,
+            );
+        output.audio =
+            Some(
+                InputWriter::spawn("audio", audio_pipe).map_err(|source| OutputError::Io {
+                    stream: "audio",
+                    source,
+                })?,
+            );
+        Ok(output)
+    }
+
+    pub fn record_mp4(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
+        Self::new(config, OutputTarget::File(path.as_ref().to_path_buf()))
+    }
+
+    pub fn stream_rtmp(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+        let parsed = RtmpUrl::parse(url)?;
+        Self::new(config, OutputTarget::Rtmp(parsed))
+    }
+
+    pub fn config(&self) -> &FfmpegConfig {
+        &self.config
+    }
+
+    pub fn target(&self) -> &OutputTarget {
+        &self.target
+    }
+
+    pub fn targets_file(&self, path: &Path) -> bool {
+        matches!(&self.target, OutputTarget::File(target)
+            if targets_recording(target, self.file_id, path))
+    }
+
+    pub fn stats(&self) -> &OutputStats {
+        &self.stats
+    }
+
+    pub fn write_video_frame(&mut self, frame: &Frame) -> Result<(), OutputError> {
+        if self.finished {
+            return Err(OutputError::AlreadyFinished);
+        }
+        if frame.width != self.config.width || frame.height != self.config.height {
+            return Err(OutputError::FrameSizeMismatch {
+                got_w: frame.width,
+                got_h: frame.height,
+                expected_w: self.config.width,
+                expected_h: self.config.height,
+            });
+        }
+        if !frame.is_valid() {
+            return Err(OutputError::InvalidConfig(
+                "frame buffer is empty or malformed".to_string(),
+            ));
+        }
+        self.video
+            .as_ref()
+            .ok_or(OutputError::AlreadyFinished)?
+            .send(frame.data.clone())?;
+        self.stats.record_video(frame.data.len());
+        Ok(())
+    }
+
+    pub fn write_audio(&mut self, samples: &[f32]) -> Result<(), OutputError> {
+        if self.finished {
+            return Err(OutputError::AlreadyFinished);
+        }
+        let channels = self.config.channels as usize;
+        if !samples.chunks_exact(channels).remainder().is_empty() {
+            return Err(OutputError::InvalidConfig(format!(
+                "audio sample count {} is not a multiple of {} channels",
+                samples.len(),
+                channels
+            )));
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 4);
+        for sample in samples {
+            let value = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let byte_count = bytes.len();
+        self.audio
+            .as_ref()
+            .ok_or(OutputError::AlreadyFinished)?
+            .send(bytes)?;
+        self.stats.record_audio(byte_count);
+        Ok(())
+    }
+
+    pub fn write_frame_with_audio(
+        &mut self,
+        frame: &Frame,
+        audio: &[f32],
+    ) -> Result<(), OutputError> {
+        self.write_video_frame(frame)?;
+        self.write_audio(audio)
+    }
+
+    /// Queues a complete frame and its audio or drops both if an input is backed up.
+    pub fn write_realtime_frame(
+        &mut self,
+        frame: &Frame,
+        audio: &[f32],
+    ) -> Result<(), OutputError> {
+        const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+        const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
+        let video = self.video.as_ref().ok_or(OutputError::AlreadyFinished)?;
+        let sound = self.audio.as_ref().ok_or(OutputError::AlreadyFinished)?;
+        if video.backlogged(frame.data.len(), MAX_VIDEO_BYTES)
+            || sound.backlogged(std::mem::size_of_val(audio), MAX_AUDIO_BYTES)
+        {
+            self.stats.record_drop();
+            return Ok(());
+        }
+        self.write_frame_with_audio(frame, audio)
+    }
+
+    fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
+        if let OutputTarget::Rtmp(_) = &self.target {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                if let Some(status) = self.child.try_wait()? {
+                    return Ok(status);
+                }
+                if std::time::Instant::now() >= deadline {
+                    self.child.kill()?;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        self.child.wait()
+    }
+
+    pub fn finish(mut self) -> Result<OutputStats, OutputError> {
+        // Signal both writers before waiting. They drain queued data and close
+        // their pipes so FFmpeg can flush encoders and finalize the container.
+        for writer in [&mut self.video, &mut self.audio].into_iter().flatten() {
+            writer.close();
+        }
+        let status = self.wait_for_exit().map_err(|source| OutputError::Io {
+            stream: "ffmpeg wait",
+            source,
+        })?;
+        self.finished = true;
+        let video = self.video.take().map(InputWriter::join).transpose();
+        let audio = self.audio.take().map(InputWriter::join).transpose();
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            return Err(OutputError::FfmpegFailed {
+                status: status.to_string(),
+                stderr: stderr.trim().to_string(),
+            });
+        }
+        video?;
+        audio?;
+        self.stats.finish();
+        Ok(self.stats.clone())
+    }
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        matches!((left.metadata(), right.metadata()), (Ok(left), Ok(right))
+            if (left.dev(), left.ino()) == (right.dev(), right.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((left.canonicalize(), right.canonicalize()), (Ok(left), Ok(right))
+            if left == right)
+    }
+}
+
+/// Opens `path` for writing without truncating it and returns its `(dev, ino)`
+/// and whether this call created the file.
+#[cfg(unix)]
+fn open_output_file(path: &Path) -> io::Result<((u64, u64), bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let (file, created) = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            (std::fs::OpenOptions::new().write(true).open(path)?, false)
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    Ok(((metadata.dev(), metadata.ino()), created))
+}
+
+/// Returns true when writing to `candidate` would overwrite the recording.
+///
+/// Checks both the current recording path and, on Unix, the identity cached
+/// when recording started. The cached identity still matches after the
+/// recording was renamed or when `candidate` is a hard link to it.
+fn targets_recording(recording: &Path, recording_id: Option<(u64, u64)>, candidate: &Path) -> bool {
+    if same_file(recording, candidate) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(id) = recording_id {
+        use std::os::unix::fs::MetadataExt;
+
+        return match candidate.metadata() {
+            Ok(metadata) => (metadata.dev(), metadata.ino()) == id,
+            // A missing file is created as a new inode by FFmpeg.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            // The identity is unknown, so refuse rather than risk truncation.
+            Err(_) => true,
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = recording_id;
+    false
+}
+
+impl Drop for FfmpegOutput {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.child.kill();
+            for writer in [&mut self.video, &mut self.audio].into_iter().flatten() {
+                writer.close();
+            }
+            let _ = self.child.wait();
+            for writer in [self.video.take(), self.audio.take()].into_iter().flatten() {
+                let _ = writer.join();
+            }
+            if let Some(stderr) = self.stderr.take() {
+                let _ = stderr.join();
+            }
+        }
+    }
+}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_uses_renderer_canvas_limit() {
+        let with_size = |width: u32, height: u32| FfmpegConfig {
+            width,
+            height,
+            ..FfmpegConfig::from_output_config(&flat_core::OutputConfig::default(), "ffmpeg")
+        };
+        // 長辺 <= 7680 かつ 短辺 <= 4320(向きは問わない)。8192x4320 は旧上限 16384 では通っていた
+        for (w, h) in [(8192, 4320), (4320, 8192), (7682, 2), (2, 7682), (4322, 4322), (0, 2)] {
+            assert!(with_size(w, h).validate().is_err(), "{w}x{h}");
+        }
+        for (w, h) in [(7680, 4320), (4320, 7680), (2, 2)] {
+            assert!(with_size(w, h).validate().is_ok(), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn renamed_recording_is_detected_by_cached_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("a.mp4");
+        let renamed = dir.path().join("b.mp4");
+        let (id, created) = open_output_file(&original).unwrap();
+        assert!(created);
+        std::fs::rename(&original, &renamed).unwrap();
+
+        assert!(original.metadata().is_err());
+        assert!(!same_file(&original, &renamed));
+        assert!(targets_recording(&original, Some(id), &renamed));
+    }
+
+    #[test]
+    fn hard_link_to_recording_is_detected_by_cached_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("a.mp4");
+        let alias = dir.path().join("c.mp4");
+        let (id, _) = open_output_file(&recording).unwrap();
+        std::fs::hard_link(&recording, &alias).unwrap();
+        std::fs::rename(&recording, dir.path().join("moved.mp4")).unwrap();
+
+        assert!(targets_recording(&recording, Some(id), &alias));
+    }
+
+    #[test]
+    fn unrelated_files_are_not_treated_as_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let recording = dir.path().join("a.mp4");
+        let other = dir.path().join("other.mp4");
+        let missing = dir.path().join("missing.mp4");
+        let (id, _) = open_output_file(&recording).unwrap();
+        std::fs::write(&other, b"clip").unwrap();
+
+        assert!(!targets_recording(&recording, Some(id), &other));
+        assert!(!targets_recording(&recording, Some(id), &missing));
+        assert!(targets_recording(&recording, Some(id), &recording));
+    }
+
+    #[test]
+    fn existing_recording_file_keeps_its_contents_and_identity() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4");
+        std::fs::write(&path, b"existing").unwrap();
+        let metadata = path.metadata().unwrap();
+        let (id, created) = open_output_file(&path).unwrap();
+
+        assert!(!created);
+        assert_eq!(id, (metadata.dev(), metadata.ino()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    }
+}

@@ -1,0 +1,475 @@
+// Canvas 2D コンポジタ。座標変換とレイヤー順は flat-render に合わせる。
+import {
+  canvasMapping,
+  isPrivacyLayer,
+  resolveOverlays,
+  type Overlay,
+  type StackItem,
+  type SubtitleDisplay,
+} from "./scene";
+import type { Layer, Project, Rect, Slide } from "./types";
+
+export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
+export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
+
+export interface ComposeInput {
+  project: Project;
+  slide: Slide;
+  subtitle: SubtitleDisplay;
+  subtitleEnabled: boolean;
+  vertical: boolean;
+  /** アニメーション用の経過時間(ms) */
+  time: number;
+}
+
+/** 出力 spec 座標系での配置変換。view はそこからさらに scale する */
+export function viewTransform(project: Project, vertical: boolean) {
+  const spec = project.dual_canvas[vertical ? "portrait" : "landscape"];
+  return {
+    spec,
+    ...canvasMapping(
+      project.canvas_width,
+      project.canvas_height,
+      spec.width,
+      spec.height,
+      project.dual_canvas.auto_reframe,
+    ),
+  };
+}
+
+function roundedPath(ctx: CanvasRenderingContext2D, rect: Rect, radius: number) {
+  const r = Math.max(0, Math.min(radius, rect.width / 2, rect.height / 2));
+  ctx.beginPath();
+  ctx.roundRect(rect.x, rect.y, rect.width, rect.height, r);
+}
+
+function fillText(
+  ctx: CanvasRenderingContext2D,
+  value: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+) {
+  let text = value;
+  if (ctx.measureText(text).width > maxWidth) {
+    const chars = Array.from(text);
+    while (chars.length > 1 && ctx.measureText(`${chars.join("")}…`).width > maxWidth) chars.pop();
+    text = `${chars.join("")}…`;
+  }
+  ctx.fillText(text, x, y);
+}
+
+function drawGame(ctx: CanvasRenderingContext2D, r: Rect, time: number) {
+  const t = time / 1000;
+  const horizon = r.y + r.height * 0.46;
+  const sky = ctx.createLinearGradient(0, r.y, 0, horizon);
+  sky.addColorStop(0, "#0d1726");
+  sky.addColorStop(1, "#27415c");
+  ctx.fillStyle = sky;
+  ctx.fillRect(r.x, r.y, r.width, r.height);
+  ctx.fillStyle = "#101c27";
+  ctx.fillRect(r.x, horizon, r.width, r.y + r.height - horizon);
+
+  ctx.strokeStyle = "rgba(108, 186, 214, 0.28)";
+  ctx.lineWidth = Math.max(1, r.width / 900);
+  const cx = r.x + r.width / 2 + Math.sin(t * 0.5) * r.width * 0.08;
+  ctx.beginPath();
+  for (let i = -8; i <= 8; i++) {
+    ctx.moveTo(cx, horizon);
+    ctx.lineTo(cx + i * r.width * 0.16, r.y + r.height);
+  }
+  for (let i = 0; i < 9; i++) {
+    const k = ((i + t * 0.9) % 9) / 9;
+    const y = horizon + k * k * (r.y + r.height - horizon);
+    ctx.moveTo(r.x, y);
+    ctx.lineTo(r.x + r.width, y);
+  }
+  ctx.stroke();
+
+  for (let i = 0; i < 5; i++) {
+    const x = r.x + r.width * (0.14 + i * 0.18) + Math.sin(t * 0.9 + i * 2) * r.width * 0.04;
+    const h = r.height * (0.1 + ((i * 7) % 5) * 0.025);
+    ctx.fillStyle = i % 2 ? "#3b5f7a" : "#2f4a66";
+    ctx.fillRect(x, horizon - h, r.width * 0.05, h);
+  }
+  // プレイヤーと照準
+  const px = r.x + r.width / 2 + Math.sin(t * 1.3) * r.width * 0.12;
+  const py = r.y + r.height * 0.72 + Math.cos(t * 2.1) * r.height * 0.03;
+  const s = r.height * 0.06;
+  ctx.fillStyle = "#e9b44c";
+  ctx.beginPath();
+  ctx.moveTo(px, py - s);
+  ctx.lineTo(px + s * 0.8, py + s);
+  ctx.lineTo(px - s * 0.8, py + s);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.75)";
+  ctx.beginPath();
+  ctx.arc(r.x + r.width / 2, r.y + r.height * 0.44, s * 0.55, 0, Math.PI * 2);
+  ctx.stroke();
+  // HUD
+  ctx.fillStyle = "rgba(6,10,16,0.62)";
+  ctx.fillRect(r.x + r.width * 0.76, r.y + r.height * 0.05, r.width * 0.2, r.height * 0.075);
+  ctx.fillStyle = "#35c98e";
+  ctx.fillRect(
+    r.x + r.width * 0.77,
+    r.y + r.height * 0.075,
+    r.width * 0.18 * (0.65 + Math.sin(t * 0.7) * 0.2),
+    r.height * 0.025,
+  );
+}
+
+function drawCamera(ctx: CanvasRenderingContext2D, r: Rect, time: number) {
+  const t = time / 1000;
+  const bg = ctx.createLinearGradient(r.x, r.y, r.x + r.width, r.y + r.height);
+  bg.addColorStop(0, "#2b2a2e");
+  bg.addColorStop(1, "#4a403a");
+  ctx.fillStyle = bg;
+  ctx.fillRect(r.x, r.y, r.width, r.height);
+  ctx.fillStyle = "rgba(255, 214, 160, 0.14)";
+  ctx.fillRect(r.x + r.width * 0.7, r.y + r.height * 0.08, r.width * 0.18, r.height * 0.42);
+  const unit = Math.min(r.width, r.height);
+  const cx = r.x + r.width * 0.5 + Math.sin(t * 0.8) * unit * 0.025;
+  const cy = r.y + r.height * 0.45 + Math.sin(t * 1.6) * unit * 0.008;
+  ctx.fillStyle = "#c9a58d";
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, unit * 0.15, unit * 0.18, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#1c1f27";
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - unit * 0.09, unit * 0.17, unit * 0.12, 0, Math.PI, 0);
+  ctx.fill();
+  ctx.fillStyle = "#35506b";
+  ctx.beginPath();
+  ctx.ellipse(cx, r.y + r.height * 1.02, unit * 0.38, unit * 0.34, 0, Math.PI, 0);
+  ctx.fill();
+}
+
+function drawColorBars(ctx: CanvasRenderingContext2D, r: Rect) {
+  const colors = ["#c0c0c0", "#c0c000", "#00c0c0", "#00c000", "#c000c0", "#c00000", "#0000c0"];
+  colors.forEach((color, i) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(r.x + (r.width / 7) * i, r.y, r.width / 7 + 1, r.height);
+  });
+}
+
+function sourceTag(ctx: CanvasRenderingContext2D, r: Rect, label: string, scale: number) {
+  const size = Math.max(9, 20 * scale);
+  ctx.font = `500 ${size}px ${MONO_STACK}`;
+  const w = ctx.measureText(label).width;
+  ctx.fillStyle = "rgba(6,8,12,0.66)";
+  ctx.fillRect(r.x + size * 0.6, r.y + r.height - size * 2.2, w + size, size * 1.6);
+  ctx.fillStyle = "#c4ccd8";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillText(label, r.x + size * 1.1, r.y + r.height - size * 1.4);
+}
+
+/** 目隠しの斜線の本数上限(巨大な矩形でもループを有限にする保険) */
+const MAX_HATCH_LINES = 4096;
+
+/** `bounds` は描画先キャンバスの範囲(r と同じ座標系)。巨大な矩形の斜線をこの範囲に限る */
+function drawContent(
+  ctx: CanvasRenderingContext2D,
+  layer: Layer,
+  r: Rect,
+  scale: number,
+  time: number,
+  bounds: Rect,
+) {
+  const { kind } = layer;
+  ctx.textBaseline = "top";
+  ctx.textAlign = "left";
+  switch (kind.kind) {
+    case "screen":
+      if (kind.source_id === "color-bars") drawColorBars(ctx, r);
+      else drawGame(ctx, r, time);
+      sourceTag(ctx, r, `仮想ソース ${kind.source_id}`, scale);
+      break;
+    case "camera":
+      drawCamera(ctx, r, time);
+      sourceTag(ctx, r, `仮想ソース ${kind.device_id}`, scale);
+      break;
+    case "window":
+      ctx.fillStyle = "#1c212b";
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+      ctx.fillStyle = "#2b3240";
+      ctx.fillRect(r.x, r.y, r.width, r.height * 0.14);
+      ctx.fillStyle = "#e6e9f0";
+      ctx.font = `600 ${r.height * 0.07}px ${FONT_STACK}`;
+      fillText(ctx, kind.title || "Window", r.x + r.height * 0.05, r.y + r.height * 0.035, r.width * 0.9);
+      break;
+    case "image":
+      ctx.fillStyle = "#262b36";
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+      sourceTag(ctx, r, kind.path || "画像未指定", scale);
+      break;
+    case "color_card":
+      ctx.fillStyle = kind.color;
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+      if (isPrivacyLayer(layer)) {
+        ctx.strokeStyle = "rgba(255,255,255,0.09)";
+        ctx.lineWidth = Math.max(1, 6 * scale);
+        const step = Math.max(8, 36 * scale);
+        // 斜線は x + y = origin + k * step。height = 1e20 などで x += step が進まなくならないよう、
+        // 矩形と描画範囲(上下左右にキャンバス 1 枚分の余白)の交差だけに引き、本数も上限で打ち切る。
+        // 位相は元の矩形から取るので、見える範囲の斜線の位置は従来と同じ
+        const left = Math.max(r.x, bounds.x - bounds.width);
+        const top = Math.max(r.y, bounds.y - bounds.height);
+        const right = Math.min(r.x + r.width, bounds.x + bounds.width * 2);
+        const bottom = Math.min(r.y + r.height, bounds.y + bounds.height * 2);
+        const origin = r.x + r.y;
+        const first = Math.max(0, Math.ceil((left + top - origin) / step));
+        const count = Math.min(MAX_HATCH_LINES, Math.ceil((right + bottom - origin) / step) - first);
+        ctx.beginPath();
+        if (right > left && bottom > top) {
+          for (let i = 0; i < count; i++) {
+            const c = origin + (first + i) * step;
+            ctx.moveTo(c - bottom, bottom);
+            ctx.lineTo(c - top, top);
+          }
+        }
+        ctx.stroke();
+        ctx.font = `600 ${Math.min(r.height * 0.3, 34 * scale)}px ${FONT_STACK}`;
+        ctx.fillStyle = "#c4ccd8";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("非公開", r.x + r.width / 2, r.y + r.height / 2);
+      }
+      break;
+    case "text": {
+      const size = kind.font_size * scale;
+      ctx.font = `700 ${size}px ${FONT_STACK}`;
+      ctx.fillStyle = kind.color;
+      kind.text.split("\n").forEach((line, i) => ctx.fillText(line, r.x + 2, r.y + 2 + i * size * 1.25));
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+let scratch: HTMLCanvasElement | null = null;
+
+/** 出力座標系でのぼかし半径の上限(flat-render の MAX_BLUR_RADIUS と同じ値) */
+export const MAX_BLUR_RADIUS = 256;
+
+/** 出力座標系でのぼかし半径。巨大な scale でも MAX_BLUR_RADIUS で頭打ちにする */
+export function outputBlurRadius(blurRadius: number, scale: number): number {
+  const blur = blurRadius * scale * 0.5;
+  return Number.isFinite(blur) ? Math.min(Math.max(0, blur), MAX_BLUR_RADIUS) : 0;
+}
+
+/**
+ * ぼかし用 scratch canvas の作業領域(出力座標)。
+ * 「レイヤー矩形 ∩ (キャンバスを各辺 pad 広げた領域)」で、pad = min(2*blur, MAX_BLUR_RADIUS)。
+ * 幅・高さはキャンバス + 2*MAX_BLUR_RADIUS を超えない。交差しなければ null
+ */
+export function blurWorkArea(r: Rect, canvas: Rect, blur: number) {
+  const pad = Math.min(blur * 2, MAX_BLUR_RADIUS);
+  const x = Math.max(r.x, canvas.x - pad);
+  const y = Math.max(r.y, canvas.y - pad);
+  const width = Math.min(r.x + r.width, canvas.x + canvas.width + pad) - x;
+  const height = Math.min(r.y + r.height, canvas.y + canvas.height + pad) - y;
+  if (!(width > 0 && height > 0)) return null;
+  return {
+    x,
+    y,
+    width: Math.max(1, Math.min(Math.round(width), canvas.width + 2 * MAX_BLUR_RADIUS)),
+    height: Math.max(1, Math.min(Math.round(height), canvas.height + 2 * MAX_BLUR_RADIUS)),
+  };
+}
+
+function drawLayer(
+  ctx: CanvasRenderingContext2D,
+  layer: Layer,
+  r: Rect,
+  scale: number,
+  time: number,
+  canvas: Rect,
+) {
+  const t = layer.transform;
+  const { crop } = t;
+  const visible: Rect = {
+    x: r.x + r.width * crop.left,
+    y: r.y + r.height * crop.top,
+    width: r.width * Math.max(0, 1 - crop.left - crop.right),
+    height: r.height * Math.max(0, 1 - crop.top - crop.bottom),
+  };
+  if (visible.width <= 0 || visible.height <= 0) return;
+  // ぼかし半径は出力座標系で MAX_BLUR_RADIUS に頭打ち(元キャンバスが極端に小さく scale が巨大でも膨らまない)
+  const blur = outputBlurRadius(t.blur_radius, scale);
+  ctx.save();
+  ctx.globalAlpha = t.opacity;
+  if (blur > 0) {
+    // flat-render と同じく「レイヤー自身」をぼかす(背後の映像はぼかさない)。
+    // scratch はレイヤー全体ではなく「レイヤー矩形 ∩ (キャンバスを各辺 pad 広げた領域)」だけ確保する。
+    // 巨大なレイヤーでも (キャンバス + 2*MAX_BLUR_RADIUS) 四方に収まる
+    const area = blurWorkArea(r, canvas, blur);
+    if (area) {
+      const { x: ix, y: iy } = area;
+      scratch ??= document.createElement("canvas");
+      scratch.width = area.width;
+      scratch.height = area.height;
+      const off = scratch.getContext("2d");
+      if (off) {
+        // ローカル座標の原点は交差矩形の左上(ix, iy)
+        const local = { x: r.x - ix, y: r.y - iy, width: r.width, height: r.height };
+        roundedPath(
+          off,
+          { ...visible, x: visible.x - ix, y: visible.y - iy },
+          t.corner_radius * scale,
+        );
+        off.clip();
+        drawContent(off, layer, local, scale, time, { ...canvas, x: canvas.x - ix, y: canvas.y - iy });
+        ctx.filter = `blur(${blur}px)`;
+        ctx.drawImage(scratch, ix, iy);
+      }
+    }
+  } else {
+    roundedPath(ctx, visible, t.corner_radius * scale);
+    ctx.clip();
+    drawContent(ctx, layer, r, scale, time, canvas);
+  }
+  ctx.restore();
+}
+
+const PLATFORM_COLORS: Record<string, string> = {
+  youtube: "#ff7a59",
+  twitch: "#a9a4ff",
+};
+
+/**
+ * コメントカードと字幕。Tauri の映像には内蔵フォントのカードが焼き込まれているため、
+ * 同じ矩形を不透明で覆う(radius も Rust 側の corner_radius に合わせる)。
+ */
+export function drawOverlays(
+  ctx: CanvasRenderingContext2D,
+  overlays: Overlay[],
+  project: Project,
+  vertical: boolean,
+  exactCover: boolean,
+) {
+  const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
+  for (const overlay of overlays) {
+    const t = overlay.layer.transform;
+    // 内容は flat-render と同じく画面外クランプ前の矩形に配置する
+    const r = { x: offsetX + t.x * scale, y: offsetY + t.y * scale, width: t.width * scale, height: t.height * scale };
+    if (!(r.width > 0 && r.height > 0)) continue;
+    // 通常レイヤー(drawLayer)と同じ crop 領域・blur をオーバーレイにも適用する。
+    // crop は元の矩形に適用してから画面と交差させる(先にクランプすると、画面外へ出た分だけ crop がずれて見えてしまう)
+    const { crop } = t;
+    const left = Math.max(0, r.x + r.width * crop.left);
+    const top = Math.max(0, r.y + r.height * crop.top);
+    const right = Math.min(spec.width, r.x + r.width * (1 - crop.right));
+    const bottom = Math.min(spec.height, r.y + r.height * (1 - crop.bottom));
+    const visible: Rect = { x: left, y: top, width: right - left, height: bottom - top };
+    if (!(visible.width > 0 && visible.height > 0)) continue;
+    const blur = outputBlurRadius(t.blur_radius, scale);
+    const radius = exactCover ? t.corner_radius * scale : Math.max(t.corner_radius * scale, r.height * 0.12);
+    ctx.save();
+    ctx.globalAlpha = t.opacity;
+    ctx.beginPath();
+    ctx.rect(visible.x, visible.y, visible.width, visible.height);
+    ctx.clip();
+    if (blur > 0) ctx.filter = `blur(${blur}px)`;
+    roundedPath(ctx, r, radius);
+    ctx.fillStyle = "#10141b";
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.lineWidth = Math.max(1, spec.width / 1280);
+    ctx.stroke();
+    ctx.clip();
+    ctx.textBaseline = "middle";
+    const pad = r.height * 0.18;
+    if (overlay.type === "comment") {
+      const { author, message, platform } = overlay.comment;
+      ctx.fillStyle = PLATFORM_COLORS[platform] ?? "#38c6e0";
+      ctx.fillRect(r.x, r.y, Math.max(3, r.height * 0.06), r.height);
+      ctx.textAlign = "left";
+      ctx.font = `600 ${r.height * 0.24}px ${FONT_STACK}`;
+      ctx.fillStyle = "#9aa6b8";
+      fillText(ctx, platform ? `${author}  ${platform}` : author, r.x + pad, r.y + r.height * 0.28, r.width - pad * 1.5);
+      ctx.font = `600 ${r.height * 0.34}px ${FONT_STACK}`;
+      ctx.fillStyle = "#f4f6fa";
+      fillText(ctx, message, r.x + pad, r.y + r.height * 0.68, r.width - pad * 1.5);
+    } else {
+      ctx.textAlign = "center";
+      const cx = r.x + r.width / 2;
+      const two = Boolean(overlay.translation);
+      ctx.font = `700 ${r.height * (two ? 0.34 : 0.42)}px ${FONT_STACK}`;
+      ctx.fillStyle = "#ffffff";
+      fillText(ctx, overlay.text, cx, r.y + r.height * (two ? 0.33 : 0.5), r.width - pad * 2);
+      if (overlay.translation) {
+        ctx.font = `500 ${r.height * 0.27}px ${FONT_STACK}`;
+        ctx.fillStyle = "#8fdcec";
+        fillText(ctx, overlay.translation, cx, r.y + r.height * 0.74, r.width - pad * 2);
+      }
+    }
+    ctx.restore();
+  }
+}
+
+/**
+ * Tauri の映像(Rust が合成済み)へオーバーレイを描き直す。
+ * 上に重なるレイヤー(目隠しなど)の矩形はくり抜き、Rust の映像をそのまま見せる。
+ */
+export function drawOverlaysOnRendered(
+  ctx: CanvasRenderingContext2D,
+  stack: StackItem[],
+  project: Project,
+  vertical: boolean,
+) {
+  const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
+  stack.forEach((item, index) => {
+    if (item.type === "layer") return;
+    ctx.save();
+    for (const above of stack.slice(index + 1)) {
+      const t = above.layer.transform;
+      if (above.type !== "layer" || !t.visible || t.opacity <= 0) continue;
+      // 1 枚ずつ clip すると、重なった目隠し同士でも穴が戻らない
+      ctx.beginPath();
+      ctx.rect(0, 0, spec.width, spec.height);
+      ctx.rect(offsetX + t.x * scale, offsetY + t.y * scale, t.width * scale, t.height * scale);
+      ctx.clip("evenodd");
+    }
+    drawOverlays(ctx, [item], project, vertical, true);
+    ctx.restore();
+  });
+}
+
+/** spec 座標系(例 1920x1080)へ描画する。呼び出し側で ctx.scale しておく */
+export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
+  const { project, slide, vertical, time } = input;
+  const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
+  const { base, stack } = resolveOverlays(
+    project,
+    slide,
+    input.subtitle,
+    input.subtitleEnabled,
+  );
+  ctx.fillStyle = base.background;
+  ctx.fillRect(0, 0, spec.width, spec.height);
+  for (const item of stack) {
+    if (item.type !== "layer") {
+      drawOverlays(ctx, [item], project, vertical, false);
+      continue;
+    }
+    const { layer } = item;
+    const t = layer.transform;
+    if (!t.visible || t.opacity <= 0 || t.width <= 0 || t.height <= 0) continue;
+    drawLayer(
+      ctx,
+      layer,
+      {
+        x: offsetX + t.x * scale,
+        y: offsetY + t.y * scale,
+        width: t.width * scale,
+        height: t.height * scale,
+      },
+      scale,
+      time,
+      { x: 0, y: 0, width: spec.width, height: spec.height },
+    );
+  }
+}

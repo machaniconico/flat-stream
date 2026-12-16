@@ -1,0 +1,802 @@
+use crate::output::{OutputPipeline, Worker};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flat_audio::{AudioBus, AudioMixer, BusOutputs, MeterReading};
+use flat_core::{
+    interpolate_at_elapsed, snap_rect_to_canvas, AudioSourceConfig, CommentItem,
+    DualCanvasConfig, HighlightMarker, Layer, LayerKind, MagicMoveTransition, OutputConfig,
+    PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem, Transform,
+};
+use flat_render::{Frame, SoftwareRenderer};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Instant,
+};
+
+mod capture;
+use capture::{AudioInput, CaptureDevices, VideoInput, VideoKind};
+pub use capture::{CaptureMode, CaptureStatus};
+
+pub type StudioResult<T> = Result<T, String>;
+
+pub struct StudioEngine {
+    pub(crate) scene: Arc<Mutex<StudioState>>,
+    pub(crate) worker: Mutex<Option<Worker>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewFrame {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub interpolating: bool,
+}
+
+#[derive(Serialize)]
+pub struct AudioMeters {
+    pub sources: BTreeMap<String, MeterReading>,
+    pub monitor: MeterReading,
+    pub stream: MeterReading,
+    pub record: MeterReading,
+}
+
+struct Transition {
+    from: Slide,
+    started: Instant,
+}
+
+enum SubtitleDisplay {
+    Slide,
+    Live(SubtitleEntry),
+    Cleared,
+}
+
+pub(crate) struct StudioState {
+    pub(crate) project: Project,
+    selected: Option<String>,
+    transition: Option<Transition>,
+    renderer: SoftwareRenderer,
+    capture_devices: CaptureDevices,
+    video_sources: HashMap<(VideoKind, String), VideoInput>,
+    mixer: AudioMixer,
+    audio_sources: HashMap<String, AudioInput>,
+    active_topic: Option<String>,
+    subtitle_overlay: bool,
+    subtitle: SubtitleDisplay,
+    started: Instant,
+    next_id: u64,
+    pub(crate) output: OutputPipeline,
+}
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn err(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
+
+impl Default for StudioEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StudioEngine {
+    pub fn new() -> Self {
+        Self::with_capture_devices(CaptureDevices::detect())
+    }
+
+    fn with_capture_devices(capture_devices: CaptureDevices) -> Self {
+        let mut scene = StudioState {
+            project: Project::default(),
+            selected: None,
+            transition: None,
+            renderer: SoftwareRenderer::new(),
+            capture_devices,
+            video_sources: HashMap::new(),
+            mixer: AudioMixer::new(48_000, 2),
+            audio_sources: HashMap::new(),
+            active_topic: None,
+            subtitle_overlay: true,
+            subtitle: SubtitleDisplay::Slide,
+            started: Instant::now(),
+            next_id: 0,
+            output: OutputPipeline::default(),
+        };
+        scene
+            .replace_project(Project::from_preset(PresetKind::GameStream))
+            .expect("the GameStream preset has valid audio sources");
+        Self {
+            scene: Arc::new(Mutex::new(scene)),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn get_project(&self) -> Project {
+        lock(&self.scene).project.clone()
+    }
+
+    pub fn apply_preset(&self, preset: PresetKind) -> StudioResult<Project> {
+        self.replace_project(Project::from_preset(preset))
+    }
+
+    pub fn export_project_json(&self) -> StudioResult<String> {
+        lock(&self.scene).project.to_json().map_err(err)
+    }
+
+    pub fn import_project_json(&self, json: &str) -> StudioResult<Project> {
+        self.replace_project(Project::from_json(json).map_err(err)?)
+    }
+
+    fn replace_project(&self, project: Project) -> StudioResult<Project> {
+        let _worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        scene.replace_project(project)?;
+        Ok(scene.project.clone())
+    }
+
+    pub fn select_slide(&self, slide_id: &str) -> StudioResult<Slide> {
+        let mut scene = lock(&self.scene);
+        let target = scene
+            .project
+            .slide(slide_id)
+            .cloned()
+            .ok_or_else(|| missing("slide", slide_id))?;
+        if scene.selected.as_deref() != Some(slide_id) {
+            let from = scene.sample_slide().0;
+            scene.transition = (scene.selected.is_some() && target.transition.duration_ms > 0)
+                .then(|| Transition {
+                    from,
+                    started: Instant::now(),
+                });
+            scene.selected = Some(slide_id.into());
+        }
+        Ok(target)
+    }
+
+    pub fn add_slide(&self, mut slide: Slide) -> StudioResult<Slide> {
+        let mut scene = lock(&self.scene);
+        if scene.project.slide(&slide.id).is_some() {
+            return Err(duplicate("slide", &slide.id));
+        }
+        validate_layer_ids(&slide)?;
+        slide.sanitize();
+        scene.selected.get_or_insert_with(|| slide.id.clone());
+        scene.project.slides.push(slide.clone());
+        Ok(slide)
+    }
+
+    pub fn delete_slide(&self, slide_id: &str) -> StudioResult<()> {
+        let mut scene = lock(&self.scene);
+        let index = scene
+            .project
+            .slides
+            .iter()
+            .position(|s| s.id == slide_id)
+            .ok_or_else(|| missing("slide", slide_id))?;
+        scene.project.slides.remove(index);
+        if scene.selected.as_deref() == Some(slide_id) {
+            let replacement =
+                index.saturating_sub(usize::from(index == scene.project.slides.len()));
+            scene.selected = scene
+                .project
+                .slides
+                .get(replacement)
+                .map(|slide| slide.id.clone());
+            scene.transition = None;
+        }
+        Ok(())
+    }
+
+    pub fn update_transition(
+        &self,
+        slide_id: &str,
+        mut transition: MagicMoveTransition,
+    ) -> StudioResult<Slide> {
+        let mut scene = lock(&self.scene);
+        let slide = scene.slide_mut(slide_id)?;
+        transition.sanitize();
+        slide.transition = transition;
+        Ok(slide.clone())
+    }
+
+    pub fn add_layer(&self, slide_id: &str, mut layer: Layer) -> StudioResult<Layer> {
+        let mut scene = lock(&self.scene);
+        let slide = scene.slide_mut(slide_id)?;
+        if slide.layers.iter().any(|value| value.id == layer.id) {
+            return Err(duplicate("layer", &layer.id));
+        }
+        layer.sanitize();
+        slide.layers.push(layer.clone());
+        Ok(layer)
+    }
+
+    pub fn update_layer(&self, slide_id: &str, mut layer: Layer) -> StudioResult<Layer> {
+        let mut scene = lock(&self.scene);
+        let existing = scene
+            .slide_mut(slide_id)?
+            .layers
+            .iter_mut()
+            .find(|value| value.id == layer.id)
+            .ok_or_else(|| missing("layer", &layer.id))?;
+        layer.sanitize();
+        *existing = layer.clone();
+        Ok(layer)
+    }
+
+    pub fn delete_layer(&self, slide_id: &str, layer_id: &str) -> StudioResult<()> {
+        let mut scene = lock(&self.scene);
+        let layers = &mut scene.slide_mut(slide_id)?.layers;
+        let index = layers
+            .iter()
+            .position(|layer| layer.id == layer_id)
+            .ok_or_else(|| missing("layer", layer_id))?;
+        layers.remove(index);
+        Ok(())
+    }
+
+    pub fn snap_layer_rect(&self, rect: Rect, vertical: bool, threshold: f32) -> SnapResult {
+        let scene = lock(&self.scene);
+        let canvas = scene.canvas(vertical);
+        snap_rect_to_canvas(rect, canvas.0 as f32, canvas.1 as f32, threshold)
+    }
+
+    pub fn render_preview_frame(&self, vertical: bool) -> StudioResult<PreviewFrame> {
+        let (frame, interpolating) = {
+            let mut scene = lock(&self.scene);
+            let size = scene.canvas(vertical);
+            scene.render(size)?
+        };
+        let jpeg = frame.encode_jpeg(80).map_err(err)?;
+        Ok(PreviewFrame {
+            data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
+            width: frame.width,
+            height: frame.height,
+            interpolating,
+        })
+    }
+
+    pub fn get_audio_state(&self) -> Vec<AudioSourceConfig> {
+        lock(&self.scene).project.audio_sources.clone()
+    }
+
+    pub fn update_audio_source(
+        &self,
+        mut source: AudioSourceConfig,
+    ) -> StudioResult<AudioSourceConfig> {
+        let mut scene = lock(&self.scene);
+        let index = scene
+            .project
+            .audio_sources
+            .iter()
+            .position(|existing| existing.id == source.id)
+            .ok_or_else(|| missing("audio source", &source.id))?;
+        source.sanitize();
+        let id = &source.id;
+        let mixer_source = scene
+            .mixer
+            .source_mut(id)
+            .ok_or_else(|| missing("audio source", id))?;
+        mixer_source.config = source.clone();
+        if scene.project.audio_sources[index].kind != source.kind {
+            let input = scene.audio_input(&source);
+            scene.audio_sources.insert(id.clone(), input);
+        }
+        scene.project.audio_sources[index] = source.clone();
+        Ok(source)
+    }
+
+    pub fn add_audio_source(
+        &self,
+        mut source: AudioSourceConfig,
+    ) -> StudioResult<AudioSourceConfig> {
+        let mut scene = lock(&self.scene);
+        source.sanitize();
+        scene.mixer.add_source(source.clone()).map_err(err)?;
+        let input = scene.audio_input(&source);
+        scene.audio_sources.insert(source.id.clone(), input);
+        scene.project.audio_sources.push(source.clone());
+        Ok(source)
+    }
+
+    pub fn remove_audio_source(&self, source_id: &str) -> StudioResult<()> {
+        let mut scene = lock(&self.scene);
+        if !scene.mixer.remove_source(source_id) {
+            return Err(missing("audio source", source_id));
+        }
+        scene.audio_sources.remove(source_id);
+        scene
+            .project
+            .audio_sources
+            .retain(|source| source.id != source_id);
+        Ok(())
+    }
+
+    pub fn poll_audio_meters(&self) -> StudioResult<AudioMeters> {
+        let mut scene = lock(&self.scene);
+        if !scene.output.active() {
+            let frames = scene.mixer.sample_rate() / 50;
+            scene.mix(frames as usize)?;
+        }
+        let mixer = &scene.mixer;
+        Ok(AudioMeters {
+            sources: mixer
+                .source_ids()
+                .into_iter()
+                .filter_map(|id| mixer.source_meter(&id).map(|meter| (id, meter)))
+                .collect(),
+            monitor: mixer.bus_meter(AudioBus::Monitor),
+            stream: mixer.bus_meter(AudioBus::Stream),
+            record: mixer.bus_meter(AudioBus::Record),
+        })
+    }
+
+    pub fn add_comment(&self, comment: CommentItem) -> StudioResult<CommentItem> {
+        lock(&self.scene).add_comment(comment)
+    }
+
+    pub fn simulate_comment(&self) -> CommentItem {
+        let mut scene = lock(&self.scene);
+        loop {
+            scene.next_id += 1;
+            let mut comment = CommentItem::new(
+                format!("simulated-{}", scene.next_id),
+                "Demo viewer",
+                "Hello from the studio!",
+            );
+            comment.platform = "demo".into();
+            if let Ok(comment) = scene.add_comment(comment) {
+                return comment;
+            }
+        }
+    }
+
+    pub fn pin_comment(&self, comment_id: &str, pinned: bool) -> StudioResult<CommentItem> {
+        let mut scene = lock(&self.scene);
+        let comment = scene
+            .project
+            .comments
+            .iter_mut()
+            .find(|item| item.id == comment_id)
+            .ok_or_else(|| missing("comment", comment_id))?;
+        comment.pinned = pinned;
+        Ok(comment.clone())
+    }
+
+    pub fn add_topic(&self, topic: TopicItem) -> StudioResult<TopicItem> {
+        let mut scene = lock(&self.scene);
+        if scene.project.topics.iter().any(|item| item.id == topic.id) {
+            return Err(duplicate("topic", &topic.id));
+        }
+        scene.project.topics.push(topic.clone());
+        Ok(topic)
+    }
+
+    pub fn toggle_topic(&self, topic_id: &str) -> StudioResult<Option<String>> {
+        let mut scene = lock(&self.scene);
+        let next = (scene.active_topic.as_deref() != Some(topic_id)).then_some(topic_id);
+        scene.set_topic(next)
+    }
+
+    pub fn set_active_topic(&self, topic_id: Option<&str>) -> StudioResult<Option<String>> {
+        lock(&self.scene).set_topic(topic_id)
+    }
+
+    pub fn add_highlight_marker(
+        &self,
+        mut marker: HighlightMarker,
+    ) -> StudioResult<HighlightMarker> {
+        let mut scene = lock(&self.scene);
+        if scene
+            .project
+            .highlights
+            .iter()
+            .any(|item| item.id == marker.id)
+        {
+            return Err(duplicate("highlight", &marker.id));
+        }
+        if marker.timestamp_ms == 0 {
+            marker.timestamp_ms = scene.started.elapsed().as_millis() as u64;
+        }
+        scene.output.mark(&marker.id);
+        scene.project.highlights.push(marker.clone());
+        Ok(marker)
+    }
+
+    pub fn push_subtitle(&self, mut subtitle: SubtitleEntry) -> SubtitleEntry {
+        let mut scene = lock(&self.scene);
+        subtitle.sanitize();
+        if let Some(existing) = scene
+            .project
+            .subtitles
+            .iter_mut()
+            .find(|item| item.id == subtitle.id)
+        {
+            *existing = subtitle.clone();
+        } else {
+            scene.project.subtitles.push(subtitle.clone());
+        }
+        scene.subtitle = SubtitleDisplay::Live(subtitle.clone());
+        subtitle
+    }
+
+    pub fn clear_subtitle(&self) {
+        lock(&self.scene).subtitle = SubtitleDisplay::Cleared;
+    }
+
+    pub fn toggle_subtitle_overlay(&self, enabled: Option<bool>) -> bool {
+        let mut scene = lock(&self.scene);
+        scene.subtitle_overlay = enabled.unwrap_or(!scene.subtitle_overlay);
+        scene.subtitle_overlay
+    }
+
+    pub fn update_dual_canvas(&self, mut config: DualCanvasConfig) -> DualCanvasConfig {
+        config.sanitize();
+        lock(&self.scene).project.dual_canvas = config.clone();
+        config
+    }
+
+    pub fn update_output_config(&self, mut config: OutputConfig) -> StudioResult<OutputConfig> {
+        let _worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        scene.require_idle()?;
+        config.sanitize();
+        OutputPipeline::config(&config)?;
+        config.record_enabled = false;
+        config.stream_enabled = false;
+        let sources = scene.project.audio_sources.clone();
+        scene.configure_audio(&config, &sources)?;
+        scene.project.output = config.clone();
+        Ok(config)
+    }
+}
+
+impl StudioState {
+    fn replace_project(&mut self, mut project: Project) -> StudioResult<()> {
+        self.require_idle()?;
+        let mut slides = std::collections::HashSet::new();
+        for slide in &project.slides {
+            if !slides.insert(&slide.id) {
+                return Err(duplicate("slide", &slide.id));
+            }
+            validate_layer_ids(slide)?;
+        }
+        self.configure_audio(&project.output, &project.audio_sources)?;
+        self.selected = project.slides.first().map(|slide| slide.id.clone());
+        self.transition = None;
+        self.video_sources.clear();
+        self.active_topic = None;
+        self.subtitle_overlay = true;
+        self.subtitle = project
+            .subtitles
+            .last()
+            .cloned()
+            .map_or(SubtitleDisplay::Slide, SubtitleDisplay::Live);
+        project.output.record_enabled = false;
+        project.output.stream_enabled = false;
+        self.output = OutputPipeline::default();
+        self.project = project;
+        Ok(())
+    }
+
+    fn require_idle(&self) -> StudioResult<()> {
+        if self.output.active() {
+            return Err(
+                "Stop recording and streaming before changing the project or output format".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn configure_audio(
+        &mut self,
+        output: &OutputConfig,
+        sources: &[AudioSourceConfig],
+    ) -> StudioResult<()> {
+        let mut mixer = AudioMixer::new(output.audio_sample_rate, output.audio_channels);
+        let mut inputs = HashMap::new();
+        for source in sources {
+            mixer.add_source(source.clone()).map_err(err)?;
+            inputs.insert(
+                source.id.clone(),
+                AudioInput::new(&self.capture_devices, source, mixer.sample_rate(), mixer.channels()),
+            );
+        }
+        self.mixer = mixer;
+        self.audio_sources = inputs;
+        Ok(())
+    }
+
+    fn audio_input(&self, source: &AudioSourceConfig) -> AudioInput {
+        AudioInput::new(
+            &self.capture_devices,
+            source,
+            self.mixer.sample_rate(),
+            self.mixer.channels(),
+        )
+    }
+
+    pub(crate) fn capture_status(&self) -> CaptureStatus {
+        let mut status = CaptureStatus {
+            audio: self.audio_sources.iter().map(|(id, input)| (id.clone(), input.mode())).collect(),
+            ..CaptureStatus::default()
+        };
+        for ((kind, id), input) in &self.video_sources {
+            match kind {
+                VideoKind::Screen => status.screen.insert(id.clone(), input.mode()),
+                VideoKind::Camera => status.camera.insert(id.clone(), input.mode()),
+                VideoKind::Window => continue,
+            };
+        }
+        status
+    }
+
+    fn canvas(&self, vertical: bool) -> (u32, u32) {
+        let dual = &self.project.dual_canvas;
+        let spec = if vertical {
+            &dual.portrait
+        } else {
+            &dual.landscape
+        };
+        (spec.width, spec.height)
+    }
+
+    fn slide_mut(&mut self, id: &str) -> StudioResult<&mut Slide> {
+        self.project
+            .slide_mut(id)
+            .ok_or_else(|| missing("slide", id))
+    }
+
+    fn sample_slide(&mut self) -> (Slide, bool) {
+        let slide = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.project.slide(id));
+        let Some(slide) = slide else {
+            return (Slide::new("", ""), false);
+        };
+        if let Some(transition) = &self.transition {
+            let elapsed = transition.started.elapsed().as_millis() as u64;
+            if elapsed < slide.transition.duration_ms {
+                return (
+                    interpolate_at_elapsed(&transition.from, slide, elapsed),
+                    true,
+                );
+            }
+            self.transition = None;
+        }
+        (slide.clone(), false)
+    }
+
+    pub(crate) fn render(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
+        let (mut slide, interpolating) = self.sample_slide();
+        self.add_overlays(&mut slide);
+        let mut bindings = Vec::new();
+        for layer in slide.layers.iter_mut().filter(|layer| layer.transform.visible) {
+            let (kind, source_id) = match &mut layer.kind {
+                LayerKind::Screen { source_id } => (VideoKind::Screen, source_id),
+                LayerKind::Camera { device_id } => (VideoKind::Camera, device_id),
+                LayerKind::Window { source_id, .. } => (VideoKind::Window, source_id),
+                _ => continue,
+            };
+            // The renderer indexes frames by string. Namespace the IDs in this sampled slide
+            // so a screen and a camera can use the same project source ID independently.
+            let frame_id = format!("{kind:?}:{source_id}");
+            let id = std::mem::replace(source_id, frame_id.clone());
+            if kind == VideoKind::Window
+                && !matches!(id.as_str(), "screen-0" | "camera-0" | "color-bars")
+            {
+                continue;
+            }
+            bindings.push(((kind, id), frame_id));
+        }
+        // Keep the process and its latest frame while any project layer references it.
+        // Include sampled bindings for sources still drawing from a transition snapshot.
+        let mut referenced: HashSet<_> = bindings
+            .iter()
+            .map(|((kind, id), _)| (*kind, id.as_str()))
+            .collect();
+        referenced.extend(self.project.slides.iter().flat_map(|slide| {
+            slide.layers.iter().filter_map(|layer| match &layer.kind {
+                LayerKind::Screen { source_id } => Some((VideoKind::Screen, source_id.as_str())),
+                LayerKind::Camera { device_id } => Some((VideoKind::Camera, device_id.as_str())),
+                LayerKind::Window { source_id, .. } => Some((VideoKind::Window, source_id.as_str())),
+                _ => None,
+            })
+        }));
+        self.video_sources
+            .retain(|(kind, id), _| referenced.contains(&(*kind, id.as_str())));
+        let mut frames = HashMap::new();
+        for (key, frame_id) in bindings {
+            if let std::collections::hash_map::Entry::Vacant(frame) = frames.entry(frame_id) {
+                let input = self.video_sources.entry(key).or_insert_with_key(|(kind, id)| {
+                    VideoInput::new(&self.capture_devices, *kind, id)
+                });
+                frame.insert(input.frame().map_err(err)?);
+            }
+        }
+        let project = &self.project;
+        let frame = self
+            .renderer
+            .render_canvas(
+                &slide,
+                (project.canvas_width, project.canvas_height),
+                size,
+                project.dual_canvas.auto_reframe,
+                &frames,
+            )
+            .map_err(err)?;
+        Ok((frame, interpolating))
+    }
+
+    fn add_overlays(&self, slide: &mut Slide) {
+        let (width, height) = (
+            self.project.canvas_width as f32,
+            self.project.canvas_height as f32,
+        );
+        let overlay_z = slide
+            .layers
+            .iter()
+            .filter(|layer| {
+                layer.transform.visible
+                    && (layer.transform.blur_radius > 0.0
+                        || layer.group_id.as_deref() == Some("privacy"))
+            })
+            .map(|layer| layer.transform.z_index.saturating_sub(1))
+            .fold(1_000, i32::min);
+        let mut overlays = Vec::new();
+        let mut placed_comments = std::collections::HashSet::new();
+        for layer in &mut slide.layers {
+            if let LayerKind::CommentPin {
+                comment_id,
+                author,
+                message,
+            } = &mut layer.kind
+            {
+                placed_comments.insert(comment_id.as_str());
+                if let Some(comment) = self
+                    .project
+                    .comments
+                    .iter()
+                    .find(|item| item.id == *comment_id)
+                {
+                    layer.transform.visible &= comment.pinned;
+                    author.clone_from(&comment.author);
+                    message.clone_from(&comment.message);
+                }
+            }
+        }
+        let unplaced = self
+            .project
+            .comments
+            .iter()
+            .filter(|item| item.pinned && !placed_comments.contains(item.id.as_str()));
+        for (index, comment) in unplaced.enumerate() {
+            let kind = LayerKind::CommentPin {
+                comment_id: comment.id.clone(),
+                author: comment.author.clone(),
+                message: comment.message.clone(),
+            };
+            let y = height * (0.72 - index as f32 * 0.09);
+            if y < 0.0 {
+                break;
+            }
+            overlays.push(overlay_layer(
+                &comment.id,
+                kind,
+                (width * 0.30, y, width * 0.40, height * 0.08),
+                overlay_z,
+            ));
+        }
+
+        let mut has_subtitle_layer = false;
+        let live = match &self.subtitle {
+            SubtitleDisplay::Live(subtitle) => {
+                let text = subtitle.translation.as_ref().unwrap_or(&subtitle.text);
+                Some((subtitle.id.as_str(), text, &subtitle.language))
+            }
+            _ => None,
+        };
+        for layer in &mut slide.layers {
+            if let LayerKind::SubtitleOverlay { text, language } = &mut layer.kind {
+                layer.transform.visible &=
+                    self.subtitle_overlay && !matches!(self.subtitle, SubtitleDisplay::Cleared);
+                if let Some((_, live_text, live_language)) = live {
+                    text.clone_from(live_text);
+                    language.clone_from(live_language);
+                    layer.transform.visible &= !text.trim().is_empty();
+                }
+                // 非表示・空テキスト・cleared でも「配置済み」。しないとフォールバックが SECRET を出す
+                has_subtitle_layer = true;
+            }
+        }
+        if let Some((id, text, language)) = live.filter(|(_, text, _)| {
+            self.subtitle_overlay && !has_subtitle_layer && !text.trim().is_empty()
+        }) {
+            let kind = LayerKind::SubtitleOverlay {
+                text: text.clone(),
+                language: language.clone(),
+            };
+            overlays.push(overlay_layer(
+                id,
+                kind,
+                (width * 0.27, height * 0.84, width * 0.46, height * 0.10),
+                overlay_z,
+            ));
+        }
+        // With a stable z sort, even a mask at i32::MIN draws over the overlays.
+        slide.layers.splice(..0, overlays);
+    }
+
+    pub(crate) fn mix(&mut self, frames: usize) -> StudioResult<BusOutputs> {
+        let inputs = self
+            .audio_sources
+            .iter_mut()
+            .map(|(id, source)| Ok((id.clone(), source.samples(&self.capture_devices, frames).map_err(err)?)))
+            .collect::<StudioResult<HashMap<_, _>>>()?;
+        let mut buses = self.mixer.mix_named(&inputs).map_err(err)?;
+        let samples = frames * self.mixer.channels() as usize;
+        for bus in AudioBus::ALL {
+            buses.bus_mut(bus).resize(samples, 0.0);
+        }
+        Ok(buses)
+    }
+
+    fn add_comment(&mut self, mut comment: CommentItem) -> StudioResult<CommentItem> {
+        if self
+            .project
+            .comments
+            .iter()
+            .any(|item| item.id == comment.id)
+        {
+            return Err(duplicate("comment", &comment.id));
+        }
+        if comment.timestamp_ms == 0 {
+            comment.timestamp_ms = self.started.elapsed().as_millis() as u64;
+        }
+        self.project.comments.push(comment.clone());
+        Ok(comment)
+    }
+
+    fn set_topic(&mut self, topic_id: Option<&str>) -> StudioResult<Option<String>> {
+        if let Some(id) = topic_id {
+            if !self.project.topics.iter().any(|item| item.id == id) {
+                return Err(missing("topic", id));
+            }
+        }
+        self.active_topic = topic_id.map(str::to_owned);
+        Ok(self.active_topic.clone())
+    }
+}
+
+fn validate_layer_ids(slide: &Slide) -> StudioResult<()> {
+    let mut ids = std::collections::HashSet::new();
+    for layer in &slide.layers {
+        if !ids.insert(&layer.id) {
+            return Err(duplicate("layer", &layer.id));
+        }
+    }
+    Ok(())
+}
+
+fn overlay_layer(id: &str, kind: LayerKind, rect: (f32, f32, f32, f32), z_index: i32) -> Layer {
+    let mut transform = Transform::new(rect.0, rect.1, rect.2, rect.3);
+    transform.z_index = z_index;
+    Layer::new(id, id, kind).with_transform(transform)
+}
+
+pub(crate) fn missing(kind: &str, id: &str) -> String {
+    format!("Unknown {kind} '{id}'")
+}
+
+fn duplicate(kind: &str, id: &str) -> String {
+    format!("Duplicate {kind} '{id}'")
+}
+
+#[cfg(test)]
+mod tests;

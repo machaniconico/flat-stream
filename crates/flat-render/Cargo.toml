@@ -1,0 +1,14 @@
+[package]
+name = "flat-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure Rust RGBA8888 software renderer with effects and text for flat-stream"
+
+[dependencies]
+flat-core.workspace = true
+png.workspace = true
+image.workspace = true
+thiserror.workspace = true

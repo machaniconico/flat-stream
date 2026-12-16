@@ -1,0 +1,18 @@
+[package]
+name = "flat-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "External FFmpeg MP4/RTMP output pipeline, highlight ring buffer and stats for flat-stream"
+
+[dependencies]
+flat-core.workspace = true
+flat-render.workspace = true
+flat-audio.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

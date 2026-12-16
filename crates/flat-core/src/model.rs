@@ -1,0 +1,1021 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use thiserror::Error;
+
+pub const DEFAULT_CANVAS_WIDTH: u32 = 1920;
+pub const DEFAULT_CANVAS_HEIGHT: u32 = 1080;
+pub const DEFAULT_FPS: u32 = 60;
+/// 出力キャンバスの長辺の上限(8K UHD)。縦横どちら向きでも同じ上限を使う。
+/// flat-render・録画/配信設定・フロントエンド(src/lib/projectJson.ts)の唯一の基準
+pub const MAX_CANVAS_LONG_SIDE: u32 = 7680;
+/// 出力キャンバスの短辺の上限(8K UHD)
+pub const MAX_CANVAS_SHORT_SIDE: u32 = 4320;
+
+/// 出力キャンバスの大きさが上限内か(0 は不可。長辺 <= 7680 かつ 短辺 <= 4320、向きは問わない)
+pub fn canvas_size_supported(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width.max(height) <= MAX_CANVAS_LONG_SIDE
+        && width.min(height) <= MAX_CANVAS_SHORT_SIDE
+}
+
+/// 幅・高さを `canvas_size_supported` を満たす範囲へ丸める。
+/// 各辺を 1..=長辺上限 に収め、両辺が短辺上限を超える場合は短い方(同じなら高さ)を短辺上限にする
+pub fn clamp_canvas_size(width: u32, height: u32) -> (u32, u32) {
+    let width = width.clamp(1, MAX_CANVAS_LONG_SIDE);
+    let height = height.clamp(1, MAX_CANVAS_LONG_SIDE);
+    if width.min(height) <= MAX_CANVAS_SHORT_SIDE {
+        (width, height)
+    } else if width >= height {
+        (width, MAX_CANVAS_SHORT_SIDE)
+    } else {
+        (MAX_CANVAS_SHORT_SIDE, height)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("failed to serialize project: {0}")]
+    Serialize(#[from] serde_json::Error),
+    #[error("failed to access project file: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid project: {0}")]
+    Invalid(String),
+}
+
+pub fn finite_or(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        fallback
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CropRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl Default for CropRect {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        }
+    }
+}
+
+impl CropRect {
+    pub fn sanitize(&mut self) {
+        self.left = finite_or(self.left, 0.0).clamp(0.0, 1.0);
+        self.top = finite_or(self.top, 0.0).clamp(0.0, 1.0);
+        self.right = finite_or(self.right, 0.0).clamp(0.0, 1.0);
+        self.bottom = finite_or(self.bottom, 0.0).clamp(0.0, 1.0);
+        if self.left + self.right > 1.0 {
+            let sum = self.left + self.right;
+            self.left /= sum;
+            self.right /= sum;
+        }
+        if self.top + self.bottom > 1.0 {
+            let sum = self.top + self.bottom;
+            self.top /= sum;
+            self.bottom /= sum;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.left <= 0.0 || self.top <= 0.0 || self.right <= 0.0 || self.bottom <= 0.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Transform {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub opacity: f32,
+    pub corner_radius: f32,
+    pub rotation: f32,
+    pub z_index: i32,
+    pub visible: bool,
+    pub locked: bool,
+    pub blur_radius: f32,
+    pub crop: CropRect,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: DEFAULT_CANVAS_WIDTH as f32,
+            height: DEFAULT_CANVAS_HEIGHT as f32,
+            opacity: 1.0,
+            corner_radius: 0.0,
+            rotation: 0.0,
+            z_index: 0,
+            visible: true,
+            locked: false,
+            blur_radius: 0.0,
+            crop: CropRect::default(),
+        }
+    }
+}
+
+impl Transform {
+    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+            ..Self::default()
+        }
+    }
+
+    pub fn full_canvas(width: f32, height: f32) -> Self {
+        Self::new(0.0, 0.0, width, height)
+    }
+
+    pub fn sanitize(&mut self) {
+        self.x = finite_or(self.x, 0.0).clamp(-COORD_LIMIT, COORD_LIMIT);
+        self.y = finite_or(self.y, 0.0).clamp(-COORD_LIMIT, COORD_LIMIT);
+        self.width = finite_or(self.width, 0.0).clamp(0.0, COORD_LIMIT);
+        self.height = finite_or(self.height, 0.0).clamp(0.0, COORD_LIMIT);
+        self.opacity = finite_or(self.opacity, 1.0).clamp(0.0, 1.0);
+        self.corner_radius = finite_or(self.corner_radius, 0.0).max(0.0);
+        self.rotation = finite_or(self.rotation, 0.0);
+        self.blur_radius = finite_or(self.blur_radius, 0.0).clamp(0.0, 512.0);
+        self.crop.sanitize();
+    }
+
+    /// 描画用の sanitize。[`Transform::sanitize`] と同じだが width/height は
+    /// [`MAGIC_UNION_EXTENT_LIMIT`] まで保つ(Magic Move の目隠し union を描画時に切り詰めない)
+    pub fn sanitize_for_draw(&mut self) {
+        let (width, height) = (self.width, self.height);
+        self.sanitize();
+        self.width = finite_or(width, 0.0).clamp(0.0, MAGIC_UNION_EXTENT_LIMIT);
+        self.height = finite_or(height, 0.0).clamp(0.0, MAGIC_UNION_EXTENT_LIMIT);
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayerKind {
+    Screen {
+        #[serde(default)]
+        source_id: String,
+    },
+    Window {
+        #[serde(default)]
+        source_id: String,
+        #[serde(default)]
+        title: String,
+    },
+    Camera {
+        #[serde(default)]
+        device_id: String,
+    },
+    Image {
+        #[serde(default)]
+        path: String,
+    },
+    Text {
+        #[serde(default)]
+        text: String,
+        #[serde(default = "default_font_size")]
+        font_size: f32,
+        #[serde(default = "default_text_color")]
+        color: String,
+    },
+    ColorCard {
+        #[serde(default = "default_card_color")]
+        color: String,
+    },
+    CommentPin {
+        #[serde(default)]
+        comment_id: String,
+        #[serde(default)]
+        author: String,
+        #[serde(default)]
+        message: String,
+    },
+    SubtitleOverlay {
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        language: Option<String>,
+    },
+}
+
+fn default_font_size() -> f32 {
+    32.0
+}
+
+fn default_text_color() -> String {
+    "#f5f5f7".to_string()
+}
+
+fn default_card_color() -> String {
+    "#2f6fed".to_string()
+}
+
+pub const PRIVACY_GROUP: &str = "privacy";
+
+/// Max magnitude for layer x/y/width/height (same value as COORD_LIMIT in src/lib/scene.ts).
+pub const COORD_LIMIT: f32 = 1_000_000.0;
+
+/// Magic Move の目隠し外接矩形(union)の width/height 上限(src/lib/scene.ts の MAGIC_UNION_EXTENT_LIMIT と同じ値)。
+/// union は x/y が ±COORD_LIMIT、両端の右端・下端が最大 2×COORD_LIMIT なので幅は最大 3×COORD_LIMIT になる。
+/// COORD_LIMIT で切り詰めると遠い左端から伸びる union の右端が手前にずれ、秘密が露出する。
+/// 描画側(renderer の端点 f64 写像と可視域クリップ)はこの値まで安全に扱える
+pub const MAGIC_UNION_EXTENT_LIMIT: f32 = 4.0 * COORD_LIMIT;
+
+/// Stable draw order (back to front). Key: `(is_privacy_group, z_index, privacy_priority)`.
+/// "privacy" グループの専用目隠しは z_index に関係なく常に非 privacy 層より前面のバンドに置く
+/// (通常レイヤーの追加・並べ替えで z_index が目隠しを超えても秘密が目隠しの上に描かれない)。
+/// ぼかしだけの層はバンドに含めない。各バンド内は ascending `z_index`、同じ `z_index` では
+/// ascending [`Layer::privacy_priority`] (plain < blurred)。それも同じなら入力順を保つ。
+/// src/lib/scene.ts の compareDrawOrder と同じ。
+pub fn sort_layers_for_draw(layers: &mut [&Layer]) {
+    layers.sort_by_key(|l| (l.is_privacy_group(), l.transform.z_index, l.privacy_priority()));
+}
+
+/// `#RGB` / `#RRGGBB` / `#RRGGBBAA` を RGBA に変換する。前後の空白と先頭の `#` は無視し、
+/// 非 ASCII や長さ不正は不透明の黒、16 進でない成分は 0 として扱う。
+pub fn parse_color(value: &str) -> [u8; 4] {
+    let hex = value.trim().trim_start_matches('#');
+    if !hex.is_ascii() {
+        return [0, 0, 0, 255];
+    }
+    let parse_pair = |s: &str| u8::from_str_radix(s, 16).unwrap_or(0);
+    match hex.len() {
+        3 => {
+            let r = hex.as_bytes()[0] as char;
+            let g = hex.as_bytes()[1] as char;
+            let b = hex.as_bytes()[2] as char;
+            let expand = |c: char| {
+                let s = format!("{c}{c}");
+                u8::from_str_radix(&s, 16).unwrap_or(0)
+            };
+            [expand(r), expand(g), expand(b), 255]
+        }
+        4 => {
+            // #RGBA: 各桁を 2 倍展開(#0000 -> alpha 0)
+            let expand = |i: usize| {
+                let c = hex.as_bytes()[i] as char;
+                u8::from_str_radix(&format!("{c}{c}"), 16).unwrap_or(0)
+            };
+            [expand(0), expand(1), expand(2), expand(3)]
+        }
+        6 => [
+            parse_pair(&hex[0..2]),
+            parse_pair(&hex[2..4]),
+            parse_pair(&hex[4..6]),
+            255,
+        ],
+        8 => [
+            parse_pair(&hex[0..2]),
+            parse_pair(&hex[2..4]),
+            parse_pair(&hex[4..6]),
+            parse_pair(&hex[6..8]),
+        ],
+        _ => [0, 0, 0, 255],
+    }
+}
+
+/// Magic Move の目隠しで「どちらの色が不透明か」を比べるためのアルファ(0..=255)。
+/// 解釈できない色は 0(透明扱い)にする安全側の判定で、描画用の [`parse_color`] とは別物。
+/// 前後の空白(White_Space)を除いたうえで:
+/// - `transparent`(大文字小文字不問)は 0
+/// - `#` 始まり(`#` の重複可)は ASCII 16 進のみ: `#RGB` / `#RRGGBB` は 255、`#RGBA` は A×17、
+///   `#RRGGBBAA` は AA。それ以外の長さや 16 進でない文字(`+`・非 ASCII を含む)は 0
+/// - `rgb()` / `rgba()`(大文字小文字不問、カンマ区切りか空白区切り)は 3 成分が数値か % であること。
+///   アルファはカンマ区切りなら 4 つ目、空白区切りなら `/` の後。無ければ 255、
+///   数値は round(clamp(a, 0, 1) × 255)、% は round(clamp(p, 0, 100) × 2.55)。形式不正は 0
+/// - それ以外(色名・hsl・空文字など)は 0
+///
+/// src/lib/scene.ts の colorAlpha と同じ。
+pub fn color_alpha(value: &str) -> u8 {
+    let s = value.trim();
+    if s.eq_ignore_ascii_case("transparent") {
+        return 0;
+    }
+    if let Some(rest) = s.strip_prefix('#') {
+        let hex = rest.trim_start_matches('#');
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return 0;
+        }
+        let digit = |i: usize| (hex.as_bytes()[i] as char).to_digit(16).unwrap_or(0) as u8;
+        return match hex.len() {
+            3 | 6 => 255,
+            4 => digit(3) * 17,
+            8 => digit(6) * 16 + digit(7),
+            _ => 0,
+        };
+    }
+    rgb_alpha(s).unwrap_or(0)
+}
+
+/// `rgb()` / `rgba()` のアルファ。形式不正は None
+fn rgb_alpha(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    let body = if bytes.len() >= 5 && bytes[..5].eq_ignore_ascii_case(b"rgba(") {
+        &s[5..]
+    } else if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"rgb(") {
+        &s[4..]
+    } else {
+        return None;
+    };
+    let inner = body.strip_suffix(')')?.trim();
+    let (channels, alpha): (Vec<&str>, Option<&str>) = if inner.contains(',') {
+        if inner.contains('/') {
+            return None;
+        }
+        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+        match parts.len() {
+            3 => (parts, None),
+            4 => (parts[..3].to_vec(), Some(parts[3])),
+            _ => return None,
+        }
+    } else {
+        match inner.split_once('/') {
+            Some((left, alpha)) => (left.split_whitespace().collect(), Some(alpha.trim())),
+            None => (inner.split_whitespace().collect(), None),
+        }
+    };
+    if channels.len() != 3 || !channels.iter().all(|c| css_number(c).is_some()) {
+        return None;
+    }
+    let Some(alpha) = alpha else {
+        return Some(255);
+    };
+    let (value, percent) = css_number(alpha)?;
+    let scaled = if percent {
+        value.clamp(0.0, 100.0) * 2.55
+    } else {
+        value.clamp(0.0, 1.0) * 255.0
+    };
+    Some(scaled.round() as u8)
+}
+
+/// CSS の数値(末尾 `%` 可)。`[+-]? (digits [. digits?] | . digits) ([eE] [+-]? digits)?` の ASCII のみ。
+/// f64::from_str が受け付ける inf / NaN などは受け付けない(TS の Number と解釈を揃える)
+fn css_number(s: &str) -> Option<(f64, bool)> {
+    let (number, percent) = match s.strip_suffix('%') {
+        Some(number) => (number, true),
+        None => (s, false),
+    };
+    let b = number.as_bytes();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - start
+    };
+    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let mut mantissa = digits(&mut i);
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        mantissa += digits(&mut i);
+    }
+    if mantissa == 0 {
+        return None;
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            return None;
+        }
+    }
+    if i != b.len() {
+        return None;
+    }
+    number.parse::<f64>().ok().map(|value| (value, percent))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Layer {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub transform: Transform,
+    pub kind: LayerKind,
+}
+
+impl Layer {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: LayerKind) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            group_id: None,
+            transform: Transform::default(),
+            kind,
+        }
+    }
+
+    pub fn with_transform(mut self, transform: Transform) -> Self {
+        self.transform = transform;
+        self
+    }
+
+    /// Privacy masks (blurred layers or the "privacy" group) must cover other layers.
+    /// Equivalent to `privacy_priority() > 0`.
+    pub fn is_privacy_mask(&self) -> bool {
+        self.privacy_priority() > 0
+    }
+
+    /// 専用目隠し("privacy" グループ)か。ぼかしだけの層は含めない
+    pub fn is_privacy_group(&self) -> bool {
+        self.group_id.as_deref() == Some(PRIVACY_GROUP)
+    }
+
+    /// Tie-break priority on equal `z_index` (higher is drawn in front):
+    /// 0 = plain layer, 1 = blurred layer (`blur_radius > 0`),
+    /// 2 = dedicated "privacy" group mask (regardless of blur). A blurred secret
+    /// layer must never end up in front of the dedicated mask covering it.
+    pub fn privacy_priority(&self) -> u8 {
+        if self.is_privacy_group() {
+            2
+        } else if self.transform.blur_radius > 0.0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.transform.sanitize();
+        if let LayerKind::Text { font_size, .. } = &mut self.kind {
+            *font_size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Easing {
+    Linear,
+    EaseInOut,
+    Spring,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MagicMoveTransition {
+    pub duration_ms: u64,
+    pub easing: Easing,
+}
+
+impl Default for MagicMoveTransition {
+    fn default() -> Self {
+        Self {
+            duration_ms: 450,
+            easing: Easing::EaseInOut,
+        }
+    }
+}
+
+impl MagicMoveTransition {
+    pub fn new(duration_ms: u64, easing: Easing) -> Self {
+        Self {
+            duration_ms,
+            easing,
+        }
+    }
+
+    /// Returns eased progress in `0.0..=1.0` for elapsed milliseconds.
+    /// A zero-millisecond transition snaps immediately to completion.
+    pub fn progress(&self, elapsed_ms: u64) -> f32 {
+        ease(self.easing, self.raw_progress(elapsed_ms))
+    }
+
+    pub(crate) fn raw_progress(&self, elapsed_ms: u64) -> f32 {
+        if self.duration_ms == 0 {
+            return 1.0;
+        }
+        (elapsed_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn sanitize(&mut self) {
+        self.duration_ms = self.duration_ms.min(60_000);
+    }
+}
+
+pub fn ease(easing: Easing, t: f32) -> f32 {
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    match easing {
+        Easing::Linear => t,
+        Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
+        Easing::Spring => {
+            if t <= 0.0 {
+                0.0
+            } else if t >= 1.0 {
+                1.0
+            } else {
+                let raw = 1.0 - (-6.0 * t).exp() * (8.0 * t).cos();
+                raw.clamp(0.0, 1.0)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Slide {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_slide_background")]
+    pub background: String,
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    #[serde(default)]
+    pub transition: MagicMoveTransition,
+}
+
+fn default_slide_background() -> String {
+    "#101014".to_string()
+}
+
+impl Slide {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            background: default_slide_background(),
+            layers: Vec::new(),
+            transition: MagicMoveTransition::default(),
+        }
+    }
+
+    pub fn with_layers(mut self, layers: Vec<Layer>) -> Self {
+        self.layers = layers;
+        self
+    }
+
+    pub fn with_transition(mut self, transition: MagicMoveTransition) -> Self {
+        self.transition = transition;
+        self
+    }
+
+    pub fn sanitize(&mut self) {
+        self.transition.sanitize();
+        for layer in &mut self.layers {
+            layer.sanitize();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSourceKind {
+    Microphone,
+    SystemAudio,
+    Application,
+    #[default]
+    Virtual,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DspPreset {
+    #[default]
+    Off,
+    Talk,
+    Game,
+    Music,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BusRouting {
+    pub monitor: bool,
+    pub stream: bool,
+    pub record: bool,
+}
+
+impl Default for BusRouting {
+    fn default() -> Self {
+        Self {
+            monitor: true,
+            stream: true,
+            record: true,
+        }
+    }
+}
+
+impl BusRouting {
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    pub fn none() -> Self {
+        Self {
+            monitor: false,
+            stream: false,
+            record: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioSourceConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub kind: AudioSourceKind,
+    #[serde(default)]
+    pub gain_db: f32,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub buses: BusRouting,
+    #[serde(default)]
+    pub dsp_preset: DspPreset,
+    #[serde(default = "default_noise_gate_db")]
+    pub noise_gate_db: f32,
+    #[serde(default = "default_limiter_enabled")]
+    pub limiter_enabled: bool,
+}
+
+fn default_noise_gate_db() -> f32 {
+    -50.0
+}
+
+fn default_limiter_enabled() -> bool {
+    true
+}
+
+impl Default for AudioSourceConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            app_name: None,
+            kind: AudioSourceKind::Virtual,
+            gain_db: 0.0,
+            muted: false,
+            buses: BusRouting::default(),
+            dsp_preset: DspPreset::Off,
+            noise_gate_db: default_noise_gate_db(),
+            limiter_enabled: default_limiter_enabled(),
+        }
+    }
+}
+
+impl AudioSourceConfig {
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.gain_db = finite_or(self.gain_db, 0.0).clamp(-96.0, 24.0);
+        self.noise_gate_db = finite_or(self.noise_gate_db, -50.0).clamp(-120.0, -1.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CommentItem {
+    pub id: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl CommentItem {
+    pub fn new(id: impl Into<String>, author: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            author: author.into(),
+            message: message.into(),
+            platform: String::new(),
+            timestamp_ms: 0,
+            pinned: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TopicItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub color: String,
+}
+
+impl Default for TopicItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            description: String::new(),
+            color: "#2f6fed".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HighlightMarker {
+    pub id: String,
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct SubtitleEntry {
+    pub id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub translation: Option<String>,
+}
+
+impl SubtitleEntry {
+    pub fn sanitize(&mut self) {
+        if self.end_ms < self.start_ms {
+            self.end_ms = self.start_ms;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CanvasSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub enabled: bool,
+}
+
+impl Default for CanvasSpec {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_CANVAS_WIDTH,
+            height: DEFAULT_CANVAS_HEIGHT,
+            fps: DEFAULT_FPS,
+            enabled: true,
+        }
+    }
+}
+
+impl CanvasSpec {
+    pub fn sanitize(&mut self) {
+        (self.width, self.height) = clamp_canvas_size(self.width, self.height);
+        self.fps = self.fps.clamp(1, 240);
+    }
+
+    pub fn landscape_16_9() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+            fps: DEFAULT_FPS,
+            enabled: true,
+        }
+    }
+
+    pub fn portrait_9_16() -> Self {
+        Self {
+            width: 1080,
+            height: 1920,
+            fps: DEFAULT_FPS,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DualCanvasConfig {
+    pub landscape: CanvasSpec,
+    pub portrait: CanvasSpec,
+    pub auto_reframe: bool,
+}
+
+impl Default for DualCanvasConfig {
+    fn default() -> Self {
+        Self {
+            landscape: CanvasSpec::landscape_16_9(),
+            portrait: CanvasSpec::portrait_9_16(),
+            auto_reframe: true,
+        }
+    }
+}
+
+impl DualCanvasConfig {
+    pub fn sanitize(&mut self) {
+        self.landscape.sanitize();
+        self.portrait.sanitize();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoEncoderKind {
+    #[default]
+    Auto,
+    X264,
+    Nvenc,
+    Amf,
+    Qsv,
+    Vaapi,
+    VideoToolbox,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct OutputConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub video_bitrate_kbps: u32,
+    pub audio_bitrate_kbps: u32,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u16,
+    pub encoder: VideoEncoderKind,
+    pub record_enabled: bool,
+    pub stream_enabled: bool,
+    pub record_path: String,
+    pub rtmp_url: Option<String>,
+}
+
+impl Default for OutputConfig {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_CANVAS_WIDTH,
+            height: DEFAULT_CANVAS_HEIGHT,
+            fps: DEFAULT_FPS,
+            video_bitrate_kbps: 6000,
+            audio_bitrate_kbps: 160,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            encoder: VideoEncoderKind::Auto,
+            record_enabled: false,
+            stream_enabled: false,
+            record_path: "recording.mp4".to_string(),
+            rtmp_url: None,
+        }
+    }
+}
+
+impl OutputConfig {
+    pub fn sanitize(&mut self) {
+        (self.width, self.height) = clamp_canvas_size(self.width, self.height);
+        self.fps = self.fps.clamp(1, 240);
+        self.video_bitrate_kbps = self.video_bitrate_kbps.clamp(100, 200_000);
+        self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(16, 2048);
+        self.audio_sample_rate = self.audio_sample_rate.clamp(8_000, 192_000);
+        self.audio_channels = self.audio_channels.clamp(1, 8);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Project {
+    pub name: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub slides: Vec<Slide>,
+    pub audio_sources: Vec<AudioSourceConfig>,
+    pub output: OutputConfig,
+    pub dual_canvas: DualCanvasConfig,
+    pub comments: Vec<CommentItem>,
+    pub topics: Vec<TopicItem>,
+    pub highlights: Vec<HighlightMarker>,
+    pub subtitles: Vec<SubtitleEntry>,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            name: "Untitled".to_string(),
+            canvas_width: DEFAULT_CANVAS_WIDTH,
+            canvas_height: DEFAULT_CANVAS_HEIGHT,
+            slides: Vec::new(),
+            audio_sources: Vec::new(),
+            output: OutputConfig::default(),
+            dual_canvas: DualCanvasConfig::default(),
+            comments: Vec::new(),
+            topics: Vec::new(),
+            highlights: Vec::new(),
+            subtitles: Vec::new(),
+        }
+    }
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.name.trim().is_empty() {
+            self.name = "Untitled".to_string();
+        }
+        if self.canvas_width == 0 {
+            self.canvas_width = DEFAULT_CANVAS_WIDTH;
+        }
+        if self.canvas_height == 0 {
+            self.canvas_height = DEFAULT_CANVAS_HEIGHT;
+        }
+        (self.canvas_width, self.canvas_height) =
+            clamp_canvas_size(self.canvas_width, self.canvas_height);
+        for slide in &mut self.slides {
+            slide.sanitize();
+        }
+        for source in &mut self.audio_sources {
+            source.sanitize();
+        }
+        for subtitle in &mut self.subtitles {
+            subtitle.sanitize();
+        }
+        self.output.sanitize();
+        self.dual_canvas.sanitize();
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.sanitize();
+        self
+    }
+
+    pub fn slide(&self, id: &str) -> Option<&Slide> {
+        self.slides.iter().find(|s| s.id == id)
+    }
+
+    pub fn slide_mut(&mut self, id: &str) -> Option<&mut Slide> {
+        self.slides.iter_mut().find(|s| s.id == id)
+    }
+
+    pub fn to_json(&self) -> Result<String, CoreError> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, CoreError> {
+        let mut project: Self = serde_json::from_str(json)?;
+        project.sanitize();
+        Ok(project)
+    }
+
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let json = self.to_json()?;
+        fs::write(path, json)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let json = fs::read_to_string(path)?;
+        Self::from_json(&json)
+    }
+}

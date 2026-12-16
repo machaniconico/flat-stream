@@ -1,0 +1,159 @@
+import {
+  AppWindow,
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  Image,
+  Lock,
+  LockOpen,
+  MessageSquare,
+  Monitor,
+  Palette,
+  ShieldCheck,
+  Subtitles,
+  Trash2,
+  Type,
+  type LucideIcon,
+} from "lucide-react";
+import { isPrivacyLayer, sortByZ } from "../lib/scene";
+import type { Layer, LayerKindName } from "../lib/types";
+import { currentSlide, useStudio, type NewLayerType } from "../store/studio";
+
+const ICONS: Record<LayerKindName, LucideIcon> = {
+  screen: Monitor,
+  window: AppWindow,
+  camera: Camera,
+  image: Image,
+  text: Type,
+  color_card: Palette,
+  comment_pin: MessageSquare,
+  subtitle_overlay: Subtitles,
+};
+
+const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
+  { type: "screen", label: "画面", Icon: Monitor },
+  { type: "camera", label: "カメラ", Icon: Camera },
+  { type: "text", label: "テキスト", Icon: Type },
+  { type: "color_card", label: "カラー", Icon: Palette },
+  { type: "privacy", label: "目隠し", Icon: ShieldCheck },
+];
+
+function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
+  const { selectLayer, patchLayer, moveLayer, deleteLayer } = useStudio.getState();
+  const Icon = isPrivacyLayer(layer) ? ShieldCheck : ICONS[layer.kind.kind];
+  const { visible, locked } = layer.transform;
+  const toggle = (key: "visible" | "locked") =>
+    patchLayer(layer.id, (l) => ({
+      ...l,
+      transform: { ...l.transform, [key]: !l.transform[key] },
+    }));
+  return (
+    <li className={`rounded-md ${selected ? "bg-raised ring-1 ring-select/60 ring-inset" : ""}`}>
+      <div className="flex items-center">
+        <button
+          type="button"
+          aria-pressed={selected}
+          onClick={() => selectLayer(layer.id)}
+          className="flex min-h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 text-left hover:bg-hover"
+        >
+          <Icon size={14} className="flex-none text-muted" aria-hidden />
+          <span className={`truncate ${visible ? "" : "text-faint line-through"}`} title={layer.name}>
+            {layer.name}
+          </span>
+        </button>
+        <button
+          type="button"
+          className="btn btn-quiet btn-icon"
+          aria-label={`${layer.name} を${visible ? "非表示にする" : "表示する"}`}
+          onClick={() => toggle("visible")}
+        >
+          {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+        </button>
+        <button
+          type="button"
+          className="btn btn-quiet btn-icon"
+          aria-label={`${layer.name} を${locked ? "ロック解除する" : "ロックする"}`}
+          aria-pressed={locked}
+          onClick={() => toggle("locked")}
+        >
+          {locked ? <Lock size={14} className="text-warn" /> : <LockOpen size={14} />}
+        </button>
+      </div>
+      {selected && (
+        <div className="flex justify-end px-1 pb-1">
+          <button
+            type="button"
+            className="btn btn-quiet btn-icon"
+            aria-label={`${layer.name} を前面へ`}
+            disabled={isPrivacyLayer(layer)}
+            onClick={() => moveLayer(layer.id, 1)}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-quiet btn-icon"
+            aria-label={`${layer.name} を背面へ`}
+            disabled={isPrivacyLayer(layer)}
+            onClick={() => moveLayer(layer.id, -1)}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            className="btn btn-quiet btn-icon"
+            aria-label={`${layer.name} を削除`}
+            onClick={() => void deleteLayer(layer.id)}
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      )}
+    </li>
+  );
+}
+
+export function LayerPanel() {
+  const slide = useStudio((s) => currentSlide(s));
+  const selectedId = useStudio((s) => s.selectedLayerId);
+  const layers = slide ? sortByZ(slide.layers).reverse() : [];
+
+  return (
+    <aside
+      aria-label="レイヤー"
+      className="flex min-h-0 w-56 flex-none flex-col border-r border-line bg-panel max-[1023px]:w-full max-[1023px]:border-r-0 max-[1023px]:border-t"
+    >
+      <div className="section">
+        <h2 className="heading mb-2">レイヤーを追加</h2>
+        <div className="grid grid-cols-2 gap-1.5">
+          {ADD.map(({ type, label, Icon }) => (
+            <button
+              key={type}
+              type="button"
+              className="btn !justify-start !px-2"
+              onClick={() => void useStudio.getState().addLayer(type)}
+              title={type === "privacy" ? "不透明な目隠しを全スライドに追加" : undefined}
+            >
+              <Icon size={14} className={type === "privacy" ? "text-warn" : "text-muted"} />
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="min-h-24 flex-1 overflow-y-auto p-2">
+        <h2 className="heading px-1.5 pb-1">レイヤー一覧</h2>
+        {layers.length ? (
+          <ul className="space-y-0.5">
+            {layers.map((layer) => (
+              <Row key={layer.id} layer={layer} selected={layer.id === selectedId} />
+            ))}
+          </ul>
+        ) : (
+          <p className="px-1.5 text-muted">レイヤーがありません。上のボタンから追加します。</p>
+        )}
+      </div>
+    </aside>
+  );
+}
