@@ -9,10 +9,10 @@ description = "Flat Stream desktop studio"
 custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = "2"
+tauri = { version = "2", features = [] }
 base64 = "0.22"
 serde.workspace = true
 flat-core.workspace = true

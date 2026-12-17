@@ -31,3 +31,7 @@ Thumbs.db
 *.log
 /tmp/
 .omc/
+
+# Local machine-specific desktop shortcuts
+Flat Stream.desktop
+Flat Stream.lnk
