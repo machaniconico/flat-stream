@@ -18,6 +18,7 @@ import {
   Subtitles,
   Trash2,
   Type,
+  UserRoundPlus,
   type LucideIcon,
 } from "lucide-react";
 import { isPrivacyLayer, sortByZ } from "../lib/scene";
@@ -28,6 +29,7 @@ const ICONS: Record<LayerKindName, LucideIcon> = {
   screen: Monitor,
   window: AppWindow,
   camera: Camera,
+  guest: UserRoundPlus,
   image: Image,
   media: Film,
   browser: Globe,
@@ -46,6 +48,7 @@ const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
   { type: "browser", label: "ブラウザ", Icon: Globe },
   { type: "text", label: "テキスト", Icon: Type },
   { type: "color_card", label: "カラー", Icon: Palette },
+  { type: "guest", label: "ゲスト", Icon: UserRoundPlus },
 ];
 
 function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
@@ -144,11 +147,12 @@ export function LayerPanel() {
             <button
               key={type}
               type="button"
-              className="btn !justify-start !px-2"
+              title={type === "guest" ? "URL コラボ" : undefined}
+              className={`btn !justify-start !px-2 pointer-coarse:min-h-11 ${type === "guest" ? "col-span-2" : ""}`}
               onClick={() => void useStudio.getState().addLayer(type)}
             >
               <Icon size={14} className="text-muted" />
-              {label}
+              {label}{type === "guest" && <span aria-hidden className="ml-auto text-muted">URL コラボ</span>}
             </button>
           ))}
         </div>

@@ -535,3 +535,21 @@ fn timed_take_renders_intermediate_and_final_frames_from_frozen_layers() {
     assert_eq!(program(), (target, false));
     assert!(!engine.get_studio_mode().transitioning);
 }
+
+#[test]
+fn guest_frame_reaches_preview_and_disconnect_restores_card() {
+    let engine = StudioEngine::new();
+    small_preview(&engine);
+    let guest = Layer::new("g", "Guest", LayerKind::Guest {
+        room_id: "demo".into(), guest_name: "Alice".into(), invite_url: String::new(),
+        audio_enabled: true, muted: false,
+    }).with_transform(Transform::new(0.0, 0.0, 1920.0, 1080.0));
+    engine.replace_slides(vec![Slide::new("s", "s").with_layers(vec![guest])], "s").unwrap();
+    let preview = || engine.render_preview_frame(false).unwrap();
+    let card = preview();
+    let jpeg = Frame::filled(16, 16, [255; 4]).encode_jpeg(85).unwrap();
+    engine.set_guest_frame("demo".into(), Some(STANDARD.encode(jpeg))).unwrap();
+    assert!(decode_preview(&preview()).to_rgb8().get_pixel(100, 100)[0] > 240);
+    engine.set_guest_frame("demo".into(), None).unwrap();
+    assert_eq!(preview().data_url, card.data_url);
+}

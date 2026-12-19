@@ -9,6 +9,7 @@ type Json = Record<string, unknown>;
 const LAYER_KINDS: LayerKindName[] = [
   "screen",
   "window",
+  "guest",
   "camera",
   "image",
   "media",
@@ -157,7 +158,11 @@ function parseLayer(raw: Json, where: string) {
   const flag = (key: string, fallback: boolean) => bool(kindRaw[key], `${where}.kind.${key}`, fallback);
   const uint = (key: string, fallback: number) => integer(kindRaw[key], `${where}.kind.${key}`, fallback, U32_MAX);
   const layerKind =
-    kind === "media" ? {
+    kind === "guest" ? {
+      kind, room_id: str(kindRaw.room_id, where + ".kind.room_id"),
+      guest_name: str(kindRaw.guest_name, where + ".kind.guest_name"),
+      invite_url: s("invite_url"), audio_enabled: flag("audio_enabled", true), muted: flag("muted", false),
+    } : kind === "media" ? {
       kind, path: s("path"), looping: flag("looping", true), playing: flag("playing", true),
       volume: num(kindRaw.volume, `${where}.kind.volume`, 1), muted: flag("muted", false),
     } : kind === "browser" ? {

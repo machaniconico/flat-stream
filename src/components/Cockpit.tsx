@@ -5,6 +5,7 @@ import { formatClock } from "../lib/format";
 import type { ChatPlatform, WhisperMode } from "../lib/types";
 import { defaultDirector } from "../lib/presets";
 import { isOnAir, useStudio } from "../store/studio";
+import { GuestList } from "./Guest";
 import { Disclosure, NumberField, Slider, Segmented, StatusPill } from "./ui";
 
 const PLATFORMS: { value: ChatPlatform; label: string }[] = [
@@ -628,6 +629,7 @@ function Director() {
 export function Cockpit() {
   return (
     <div>
+      <GuestList />
       <Director />
       <Comments />
       <SubtitleForm />

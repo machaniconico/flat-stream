@@ -29,6 +29,7 @@ pub fn run() {
             commands::update_layer,
             commands::delete_layer,
             commands::snap_layer_rect,
+            commands::set_guest_frame,
             commands::render_preview_frame,
             commands::list_video_targets,
             commands::list_audio_targets,

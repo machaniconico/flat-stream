@@ -1,3 +1,4 @@
+import { GuestEditor } from "./Guest";
 import { useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, Frame, MousePointerClick, ShieldCheck } from "lucide-react";
 import { filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
@@ -8,6 +9,7 @@ import { NumberField, Slider } from "./ui";
 const KIND_LABEL: Record<LayerKind["kind"], string> = {
   screen: "画面キャプチャ",
   window: "ウィンドウ",
+  guest: "ゲストレイヤー",
   camera: "カメラ",
   image: "画像",
   media: "メディア",
@@ -116,6 +118,8 @@ function KindEditor({ layer }: { layer: Layer }) {
   const { kind } = layer;
 
   switch (kind.kind) {
+    case "guest":
+      return <GuestEditor key={layer.id} guest={kind} change={setKind} />;
     case "screen":
     case "window":
     case "camera":

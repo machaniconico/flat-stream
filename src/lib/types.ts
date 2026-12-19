@@ -26,6 +26,7 @@ export interface Transform {
 export type LayerKind =
   | { kind: "screen"; source_id: string }
   | { kind: "window"; source_id: string; title: string }
+  | { kind: "guest"; room_id: string; guest_name: string; invite_url: string; audio_enabled: boolean; muted: boolean }
   | { kind: "camera"; device_id: string }
   | { kind: "media"; path: string; looping: boolean; playing: boolean; volume: number; muted: boolean }
   | { kind: "browser"; url: string; width: number; height: number; css: string; fps: number }

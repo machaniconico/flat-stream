@@ -223,3 +223,13 @@
     transition-duration: 1ms !important;
   }
 }
+
+.guest-controls :is(button, input:not([type="checkbox"]), label:has(input[type="checkbox"]), summary) {
+  min-height: 44px;
+}
+.guest-controls summary {
+  line-height: 44px;
+}
+.guest-controls button:active:not(:disabled) {
+  background: var(--color-hover);
+}

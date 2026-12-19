@@ -9,6 +9,7 @@ import {
   type StackItem,
   type SubtitleDisplay,
 } from "./scene";
+import { getGuestVideo } from "./webrtcGuest";
 import { filterPixels } from "./filters";
 import type { Keystroke, Layer, Project, Rect, Slide } from "./types";
 
@@ -193,6 +194,28 @@ function drawContent(
       else drawGame(ctx, r, time);
       sourceTag(ctx, r, `仮想ソース ${kind.source_id}`, scale);
       break;
+    case "guest": {
+      const video = getGuestVideo(kind.room_id);
+      if (video && video.readyState >= 2 && !video.ended) {
+        ctx.drawImage(video, r.x, r.y, r.width, r.height);
+        break;
+      }
+      const unit = Math.min(r.height, r.width * 0.7);
+      const left = r.x + r.width * 0.08;
+      ctx.fillStyle = "#171d29";
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+      ctx.fillStyle = "#67debe";
+      ctx.fillRect(left, r.y + unit * 0.18, unit * 0.15, unit * 0.012);
+      ctx.font = `500 ${unit * 0.05}px ${MONO_STACK}`;
+      fillText(ctx, `GUEST / ${kind.room_id}`, left, r.y + r.height * 0.27, r.width * 0.84);
+      ctx.fillStyle = "#ebf0fa";
+      ctx.font = `600 ${unit * 0.12}px ${FONT_STACK}`;
+      fillText(ctx, kind.guest_name || "ゲスト", left, r.y + r.height * 0.43, r.width * 0.84);
+      ctx.fillStyle = "#bdc8db";
+      ctx.font = `500 ${unit * 0.06}px ${FONT_STACK}`;
+      fillText(ctx, "接続待機中", left, r.y + r.height * 0.69, r.width * 0.84);
+      break;
+    }
     case "camera":
       drawCamera(ctx, r, time);
       sourceTag(ctx, r, `仮想ソース ${kind.device_id}`, scale);

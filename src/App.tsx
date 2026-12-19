@@ -1,3 +1,6 @@
+import { GuestJoin } from "./components/Guest";
+import { parseGuestJoinParams } from "./lib/webrtcGuest";
+import { disconnectGuests } from "./store/guests";
 import { X } from "lucide-react";
 import { useEffect } from "react";
 import { CanvasStage } from "./components/CanvasStage";
@@ -147,6 +150,22 @@ function handleHotkey(event: KeyboardEvent) {
 }
 
 export default function App() {
+  const guest = parseGuestJoinParams(window.location.search);
+  if (guest) return <GuestJoin {...guest} />;
+  if (new URLSearchParams(window.location.search).has("guest")) {
+    return <main role="alert" className="p-6">招待 URL が無効です。配信者に再発行を依頼してください。</main>;
+  }
+  return <Studio />;
+}
+
+function Studio() {
+  useEffect(() => {
+    window.addEventListener("pagehide", disconnectGuests);
+    return () => {
+      window.removeEventListener("pagehide", disconnectGuests);
+      disconnectGuests();
+    };
+  }, []);
   const status = useStudio((s) => s.status);
   const loadError = useStudio((s) => s.loadError);
   const ready = status === "ready";

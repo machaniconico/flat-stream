@@ -112,6 +112,7 @@ pub(crate) struct StudioState {
     renderer: SoftwareRenderer,
     capture_devices: CaptureDevices,
     media_sources: HashMap<String, MediaInput>,
+    guest_frames: HashMap<String, (Instant, Frame)>,
     video_sources: HashMap<(VideoKind, String), VideoInput>,
     pub(crate) whisper_tap: Option<AudioTap>,
     mixer: AudioMixer,
@@ -160,6 +161,7 @@ impl StudioEngine {
             renderer: SoftwareRenderer::new(),
             capture_devices,
             media_sources: HashMap::new(),
+            guest_frames: HashMap::new(),
             video_sources: HashMap::new(),
             whisper_tap: None,
             mixer: AudioMixer::new(48_000, 2),
@@ -184,6 +186,24 @@ impl StudioEngine {
             scene: Arc::new(Mutex::new(scene)),
             worker: Mutex::new(None),
         }
+    }
+
+    pub fn set_guest_frame(&self, room_id: String, jpeg: Option<String>) -> StudioResult<()> {
+        let Some(data) = jpeg else {
+            lock(&self.scene).guest_frames.remove(&room_id);
+            return Ok(());
+        };
+        if data.len() > 2_000_000 {
+            return Err("Guest frame too large".into());
+        }
+        let frame = Frame::decode_guest_jpeg(&STANDARD.decode(data).map_err(err)?).map_err(err)?;
+        let mut scene = lock(&self.scene);
+        if scene.project.slides.iter().flat_map(|s| &s.layers).any(|l|
+            matches!(&l.kind, LayerKind::Guest { room_id: id, .. } if id == &room_id)
+        ) {
+            scene.guest_frames.insert(room_id, (Instant::now(), frame));
+        }
+        Ok(())
     }
 
     pub fn get_project(&self) -> Project {
@@ -707,6 +727,7 @@ impl StudioState {
         self.program_transition = None;
         self.preview_media.clear();
         self.media_sources.clear();
+        self.guest_frames.clear();
         self.video_sources.clear();
         self.active_topic = None;
         self.subtitle_overlay = true;
@@ -878,9 +899,16 @@ impl StudioState {
         // During a transition the sampled slide can still contain outgoing media.
         Self::retain_media(media, Some(&slide));
         let mut frames = HashMap::new();
+        self.guest_frames.retain(|_, (at, _)| at.elapsed().as_secs() < 3);
         let mut bindings = Vec::new();
         for layer in slide.layers.iter_mut().filter(|layer| layer.transform.visible) {
             let (kind, source_id) = match &mut layer.kind {
+                LayerKind::Guest { room_id, .. } => {
+                    if let Some((_, frame)) = self.guest_frames.get(room_id) {
+                        frames.insert(layer.id.clone(), frame.clone());
+                    }
+                    continue;
+                }
                 LayerKind::Media { path, playing: true, looping, .. } if !path.is_empty() => {
                     let input = media.entry(layer.id.clone())
                         .or_insert_with(|| MediaInput::new(&self.capture_devices, path, *looping));

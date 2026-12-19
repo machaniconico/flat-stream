@@ -25,6 +25,15 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
+pub async fn set_guest_frame(
+    studio: Studio<'_>,
+    room_id: String,
+    jpeg: Option<String>,
+) -> StudioResult<()> {
+    blocking(studio, move |engine| engine.set_guest_frame(room_id, jpeg)).await
+}
+
+#[tauri::command]
 pub fn get_project(studio: Studio<'_>) -> Project {
     studio.get_project()
 }

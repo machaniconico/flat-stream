@@ -81,6 +81,9 @@ export function sanitizeTransform(input: Transform): Transform {
   };
 }
 
+export const cleanRoomId = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64);
+export const cleanGuestName = (name: string) => Array.from(name.replace(/\p{Cc}/gu, "")).slice(0, 80).join("");
+
 export const validBrowserUrl = (url: string) =>
   url === "" || url.startsWith("https://") || url.startsWith("http://");
 
@@ -125,6 +128,10 @@ export function sanitizeLayer(layer: Layer): Layer {
     kind = { ...kind, font_size: clamp(finiteOr(kind.font_size, 32), 1, 1024) };
   } else if (kind.kind === "media") {
     kind = { ...kind, path: kind.path.replace(/\p{Cc}/gu, ""), volume: clamp(finiteOr(kind.volume, 1), 0, 2) };
+  } else if (kind.kind === "guest") {
+    const url = kind.invite_url.replace(/\p{Cc}/gu, "");
+    kind = { ...kind, room_id: cleanRoomId(kind.room_id) || "room", guest_name: cleanGuestName(kind.guest_name),
+      invite_url: validBrowserUrl(url) ? url : "" };
   } else if (kind.kind === "browser") {
     const url = kind.url.replace(/\p{Cc}/gu, "");
     kind = {

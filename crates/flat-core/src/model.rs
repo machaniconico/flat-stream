@@ -198,6 +198,16 @@ pub enum LayerKind {
         #[serde(default)]
         device_id: String,
     },
+    Guest {
+        room_id: String,
+        guest_name: String,
+        #[serde(default)]
+        invite_url: String,
+        #[serde(default = "default_true")]
+        audio_enabled: bool,
+        #[serde(default)]
+        muted: bool,
+    },
     Media {
         #[serde(default)]
         path: String,
@@ -638,7 +648,29 @@ impl Layer {
         for filter in &mut self.filters {
             filter.kind.sanitize();
         }
-        match &mut self.kind {
+        self.kind.sanitize();
+    }
+}
+
+fn sanitize_http_url(url: &mut String) {
+    url.retain(|c| !c.is_control());
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        url.clear();
+    }
+}
+
+impl LayerKind {
+    pub fn sanitize(&mut self) {
+        match self {
+            LayerKind::Guest { room_id, guest_name, invite_url, .. } => {
+                room_id.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+                room_id.truncate(64);
+                if room_id.is_empty() {
+                    room_id.push_str("room");
+                }
+                *guest_name = guest_name.chars().filter(|c| !c.is_control()).take(80).collect();
+                sanitize_http_url(invite_url);
+            }
             LayerKind::Text { font_size, .. } => {
                 *font_size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0);
             }
@@ -647,10 +679,7 @@ impl Layer {
                 *volume = finite_or(*volume, 1.0).clamp(0.0, 2.0);
             }
             LayerKind::Browser { url, width, height, fps, .. } => {
-                url.retain(|c| !c.is_control());
-                if !url.starts_with("https://") && !url.starts_with("http://") {
-                    url.clear();
-                }
+                sanitize_http_url(url);
                 *width = (*width).clamp(64, 3840);
                 *height = (*height).clamp(64, 3840);
                 *fps = (*fps).clamp(1, 60);
@@ -1442,4 +1471,26 @@ fn source_defaults_and_sanitization() {
         parse(r#"{"kind":"browser","width":0,"height":9999,"fps":80,"url":"file:///etc"}"#),
         LayerKind::Browser { url, width: 64, height: 3840, fps: 60, .. } if url.is_empty()
     ));
+}
+
+#[test]
+fn guest_json_and_sanitization() {
+    let mut kind: LayerKind = serde_json::from_str(
+        r#"{"kind":"guest","room_id":"! /","guest_name":"A\nB","invite_url":"javascript:alert(1)"}"#,
+    ).unwrap();
+    kind.sanitize();
+    assert_eq!(kind, LayerKind::Guest {
+        room_id: "room".into(), guest_name: "AB".into(), invite_url: String::new(),
+        audio_enabled: true, muted: false,
+    });
+    let json = serde_json::to_string(&kind).unwrap();
+    assert_eq!(serde_json::from_str::<LayerKind>(&json).unwrap(), kind);
+    if let LayerKind::Guest { room_id, guest_name, invite_url, .. } = &mut kind {
+        *room_id = "a_-あ".repeat(30);
+        *guest_name = "猫".repeat(81);
+        *invite_url = "https://a\tb".into();
+    }
+    kind.sanitize();
+    assert!(matches!(kind, LayerKind::Guest { room_id, guest_name, invite_url, .. }
+        if room_id.len() == 64 && guest_name.chars().count() == 80 && invite_url == "https://ab"));
 }

@@ -33,7 +33,7 @@ impl SoftwareRenderer {
     }
 
     /// Renders a slide at the target canvas size, substituting captured frames
-    /// for the matching capture, media and browser layers.
+    /// for the matching capture, guest, media and browser layers.
     pub fn render_canvas(
         &self,
         slide: &Slide,
@@ -101,6 +101,7 @@ impl SoftwareRenderer {
             let captured = video_frames.and_then(|frames| match &layer.kind {
                 LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => frames.get(source_id),
                 LayerKind::Camera { device_id } => frames.get(device_id),
+                LayerKind::Guest { room_id, .. } => frames.get(&layer.id).or_else(|| frames.get(room_id)),
                 LayerKind::Media { path, .. } => frames.get(&layer.id).or_else(|| frames.get(path)),
                 LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
                 _ => None,
@@ -601,8 +602,13 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
             let ty = (hf - 10.0 * s as f32).max(4.0) as i64;
             region.draw_text(frame, &label, 8, ty, s, [220, 255, 230, 255], 0.9);
         }
-        LayerKind::Media { .. } | LayerKind::Browser { .. } => {
+        LayerKind::Guest { .. } | LayerKind::Media { .. } | LayerKind::Browser { .. } => {
             let (title, detail, accent) = match &layer.kind {
+                LayerKind::Guest { guest_name, room_id, .. } => (
+                    if guest_name.is_empty() { "Guest" } else { guest_name.as_str() },
+                    format!("GUEST / {room_id}"),
+                    [103, 222, 190, 255],
+                ),
                 LayerKind::Media { path, playing, looping, .. } => {
                     let file = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("MEDIA");
                     let state = if *playing { "PLAY" } else { "PAUSED" };
@@ -896,4 +902,23 @@ fn hud_position_and_expiry() {
         assert!(frame.pixel(x, 60).unwrap()[3] > 0);
         assert!(frame.data.chunks_exact(4).any(|p| p == [255; 4]));
     }
+}
+
+#[test]
+fn guest_card_and_live_frame() {
+    let render = |name: &str, room: &str, frames: &HashMap<String, Frame>| {
+        let layer = Layer::new("guest", "source", LayerKind::Guest {
+            guest_name: name.into(), room_id: room.into(), invite_url: String::new(),
+            audio_enabled: true, muted: false,
+        }).with_transform(flat_core::Transform::new(0.0, 0.0, 320.0, 180.0));
+        SoftwareRenderer::new().render_canvas(
+            &Slide::new("s", "s").with_layers(vec![layer]), (320, 180), (320, 180), false, frames,
+        ).unwrap()
+    };
+    let mut frames = HashMap::new();
+    let card = render("Alice", "abc", &frames);
+    assert_ne!(card, render("Bob", "abc", &frames));
+    assert_ne!(card, render("Alice", "xyz", &frames));
+    frames.insert("abc".into(), Frame::filled(4, 4, [255; 4]));
+    assert_eq!(render("Alice", "abc", &frames).pixel(100, 60), Some([255; 4]));
 }

@@ -446,6 +446,19 @@ impl Frame {
         Ok(buf)
     }
 
+    pub fn decode_guest_jpeg(bytes: &[u8]) -> Result<Self, image::ImageError> {
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(bytes), image::ImageFormat::Jpeg,
+        );
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(1280);
+        limits.max_image_height = Some(720);
+        limits.max_alloc = Some(32 * 1024 * 1024);
+        reader.limits(limits);
+        let rgba = reader.decode()?.into_rgba8();
+        Ok(Self { width: rgba.width(), height: rgba.height(), data: rgba.into_raw() })
+    }
+
     pub fn encode_jpeg(&self, quality: u8) -> Result<Vec<u8>, RenderError> {
         if !self.is_valid() {
             return Err(RenderError::InvalidDimensions {

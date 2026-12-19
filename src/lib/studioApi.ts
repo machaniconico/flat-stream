@@ -36,6 +36,7 @@ import type {
 
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
+  setGuestFrame?(roomId: string, jpeg: string | null): Promise<void>;
   startVirtualCamera(device: string | null): Promise<void>;
   stopVirtualCamera(): Promise<void>;
   pushKeystroke(text: string): Promise<void>;
@@ -110,6 +111,7 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
+    setGuestFrame: (roomId, jpeg) => invoke("set_guest_frame", { roomId, jpeg }),
     getStudioMode: () => invoke("get_studio_mode"),
     setStudioMode: (enabled) => invoke("set_studio_mode", { enabled }),
     transitionToProgram: (durationMs, easing) =>

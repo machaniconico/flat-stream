@@ -1,3 +1,4 @@
+import { defaultInvite, createRoomId } from "../lib/webrtcGuest";
 import { create } from "zustand";
 import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
 import { parseDirector, serializeProject } from "../lib/projectJson";
@@ -43,7 +44,7 @@ import type {
 
 export type ViewMode = "landscape" | "portrait" | "dual";
 export type SidebarTab = "inspector" | "audio" | "cockpit";
-export type NewLayerType = "window" | "image" | "media" | "browser" | "screen" | "camera" | "text" | "color_card" | "privacy";
+export type NewLayerType = "guest" | "window" | "image" | "media" | "browser" | "screen" | "camera" | "text" | "color_card" | "privacy";
 
 export interface Toast {
   id: number;
@@ -1003,6 +1004,12 @@ export const useStudio = create<StudioState>()((set, get) => {
         browser: () => sourceLayer("ブラウザ", {
           kind: "browser", url: "", width: 1280, height: 720, fps: 30, css: "",
         }),
+        guest: () => {
+          const room_id = createRoomId();
+          const guest_name = "ゲスト " + (slide.layers.filter((l) => l.kind.kind === "guest").length + 1);
+          const invite_url = defaultInvite(room_id, guest_name, api().backend === "tauri");
+          return sourceLayer(guest_name, { kind: "guest", room_id, guest_name, invite_url, audio_enabled: true, muted: false });
+        },
         camera: () => ({
           ...base,
           name: "カメラ",
@@ -1059,7 +1066,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const current = slide?.layers.find((layer) => layer.id === layerId);
       if (!current || !slide) return;
       const edited = patch(current);
-      const next = edited.kind.kind === "media" || edited.kind.kind === "browser" ? sanitizeLayer(edited) : edited;
+      const next = edited.kind.kind === "guest" || edited.kind.kind === "media" || edited.kind.kind === "browser" ? sanitizeLayer(edited) : edited;
       if (sameValue(current, next)) return;
       checkpoint(group);
       layerEditSeq++;
