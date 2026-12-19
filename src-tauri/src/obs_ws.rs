@@ -590,7 +590,15 @@ impl Client {
         // Only dispatch holds the engine. Never hold status during an engine call.
         let engine = lock(&self.state.dispatch);
         self.check()?;
-        match dispatch(&engine, kind, &d["requestData"]) {
+        // A delayed macro must not block requests from other clients.
+        let result = if kind == "CallVendorRequest" {
+            let studio = Arc::clone(&engine);
+            drop(engine);
+            dispatch(&studio, kind, &d["requestData"])
+        } else {
+            dispatch(&engine, kind, &d["requestData"])
+        };
+        match result {
             Ok(data) => {
                 if !kind.starts_with("Get") {
                     lock(&self.state.status).revision += 1;
@@ -608,6 +616,7 @@ impl Client {
     }
 }
 
+#[derive(Debug)]
 struct Failure(u16, String);
 impl From<String> for Failure {
     fn from(message: String) -> Self {
@@ -736,8 +745,44 @@ fn output_status(engine: &StudioEngine, record: bool) -> Value {
     data
 }
 
+fn string_field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Failure> {
+    let value = required(data, key)?.as_str().ok_or(401u16)?;
+    if value.trim().is_empty() {
+        return Err(403u16.into());
+    }
+    Ok(value)
+}
+
+fn vendor_request(engine: &StudioEngine, data: &Value) -> Result<Value, Failure> {
+    let vendor = string_field(data, "vendorName")?;
+    if vendor != "flat-stream" {
+        return Err(600u16.into());
+    }
+    let kind = string_field(data, "requestType")?;
+    let request = &data["requestData"];
+    let response = match kind {
+        "PlaySoundPad" => {
+            let id = string_field(request, "padId")?;
+            engine.play_sound_pad(id.into()).map_err(|e| vendor_error(e, "sound pad", id))?;
+            json!({})
+        }
+        "RunMacro" => {
+            let id = string_field(request, "macroId")?;
+            let count = engine.run_studio_macro(id.into()).map_err(|e| vendor_error(e, "macro", id))?;
+            json!({"steps": count})
+        }
+        _ => return Err(600u16.into()),
+    };
+    Ok(json!({"vendorName":vendor,"requestType":kind,"responseData":response}))
+}
+
+fn vendor_error(error: String, kind: &str, id: &str) -> Failure {
+    if error == crate::engine::missing(kind, id) { 600u16.into() } else { error.into() }
+}
+
 fn dispatch(engine: &StudioEngine, kind: &str, data: &Value) -> Result<Value, Failure> {
     match kind {
+        "CallVendorRequest" => return vendor_request(engine, data),
         "GetVersion" => {
             return Ok(
                 json!({"obsVersion":"30.0.0","flatStreamVersion":env!("CARGO_PKG_VERSION"),
@@ -973,6 +1018,23 @@ fn sha256(input: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn call_vendor_request() {
+        let engine = StudioEngine::new();
+        engine.import_project_json(&json!({
+            "soundboard":[{"id":"p","name":"P","kind":{"type":"chime"},"gain_db":0,"routing":{}}],
+            "macros":[{"id":"m","name":"M","steps":[{"type":"play_sound","pad_id":"p"}]}]
+        }).to_string()).unwrap();
+        let call = |vendor: &str, kind: &str, fields: Value| dispatch(&engine, "CallVendorRequest",
+            &json!({"vendorName":vendor,"requestType":kind,"requestData":fields}));
+        assert!(call("flat-stream","PlaySoundPad",json!({"padId":"p"})).is_ok());
+        assert_eq!(call("flat-stream","RunMacro",json!({"macroId":"m"})).unwrap()["responseData"]["steps"], 1);
+        assert_eq!(call("other","RunMacro",json!({})).unwrap_err().0, 600);
+        assert_eq!(call("flat-stream","Other",json!({})).unwrap_err().0, 600);
+        assert_eq!(call("flat-stream","RunMacro",json!({"macroId":"gone"})).unwrap_err().0, 600);
+        assert_eq!(call("flat-stream","PlaySoundPad",json!({"padId":1})).unwrap_err().0, 401);
+    }
+
     use super::*;
     const FIPS: &[u8] = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
     fn hex(bytes: &[u8]) -> String {

@@ -17,6 +17,8 @@ import {
 } from "../lib/scene";
 import { createStudioApi, type StudioApi } from "../lib/studioApi";
 import type {
+  SoundPad,
+  StudioMacro,
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
@@ -116,6 +118,12 @@ export interface StudioState {
   importObsCollection(json: string, success?: Pick<Toast, "message" | "action">): Promise<ObsImportReport>;
   importJson(json: string, success?: Pick<Toast, "message" | "action">): Promise<string | null>;
 
+  playSoundPad(padId: string): Promise<void>;
+  upsertSoundPad(pad: SoundPad): Promise<void>;
+  removeSoundPad(padId: string): Promise<void>;
+  upsertStudioMacro(studioMacro: StudioMacro): Promise<void>;
+  removeStudioMacro(macroId: string): Promise<void>;
+  runStudioMacro(macroId: string): Promise<number | undefined>;
   selectSlide(slideId: string): Promise<void>;
   canUndo: boolean;
   canRedo: boolean;
@@ -879,6 +887,68 @@ export const useStudio = create<StudioState>()((set, get) => {
         }, Math.max(0, timing.duration_ms - (performance.now() - startedAt)));
       });
       setPending("studio", false);
+    },
+
+    async playSoundPad(padId) {
+      // Keep live pad triggers independent of queued edits and macro delays.
+      try {
+        await api().playSoundPad(padId);
+      } catch (error) {
+        notify("error", `効果音を再生できませんでした: ${String(error)}`);
+      }
+    },
+
+    async upsertSoundPad(pad) {
+      const result = await write("効果音を保存できませんでした", () => api().upsertSoundPad(pad));
+      if (result) patchProject(() => ({ soundboard: result.soundboard }));
+    },
+    async removeSoundPad(padId) {
+      const result = await write("効果音を削除できませんでした", () => api().removeSoundPad(padId));
+      if (result) patchProject(() => ({ soundboard: result.soundboard }));
+    },
+    async upsertStudioMacro(studioMacro) {
+      const result = await write("マクロを保存できませんでした", () => api().upsertStudioMacro(studioMacro));
+      if (result) patchProject(() => ({ macros: result.macros }));
+    },
+    async removeStudioMacro(macroId) {
+      const result = await write("マクロを削除できませんでした", () => api().removeStudioMacro(macroId));
+      if (result) patchProject(() => ({ macros: result.macros }));
+    },
+    async runStudioMacro(macroId) {
+      return write("マクロを実行できませんでした", async () => {
+        const engine = api();
+        // Show intermediate cues during delays without overwriting optimistic edits.
+        let { slides, audio_sources } = get().project;
+        let selected = get().currentSlideId;
+        let sequence = 0;
+        const refresh = async () => {
+          const request = ++sequence;
+          const [project, mode] = await Promise.all([engine.getProject(), engine.getStudioMode()]);
+          if (request !== sequence) return;
+          const state = get();
+          const next = { ...state.project };
+          if (next.slides === slides) next.slides = slides = project.slides;
+          if (next.audio_sources === audio_sources) next.audio_sources = audio_sources = project.audio_sources;
+          if (state.currentSlideId === selected && mode.selectedSlideId && mode.selectedSlideId !== selected) {
+            selected = mode.selectedSlideId;
+            revision++;
+            set({ project: next, currentSlideId: selected, selectedLayerId: null, transition: null });
+          } else {
+            set({ project: next });
+          }
+        };
+        const macro = get().project.macros?.find((item) => item.id === macroId);
+        const timer = macro?.steps.some((step) => step.type === "delay" && step.ms > 0)
+          ? setInterval(() => void refresh().catch(() => {}), 100)
+          : undefined;
+        try {
+          return await engine.runStudioMacro(macroId);
+        } finally {
+          clearInterval(timer);
+          // A failed step can still leave earlier steps applied.
+          await refresh();
+        }
+      });
     },
 
     async selectSlide(slideId) {

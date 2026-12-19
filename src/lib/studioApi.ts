@@ -3,6 +3,8 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { createBrowserApi, type BrowserEngineOptions } from "./browserEngine";
 import type {
+  SoundPad,
+  StudioMacro,
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
@@ -56,6 +58,12 @@ export interface StudioApi {
   exportProjectJson(): Promise<string>;
   importObsCollection(json: string): Promise<ObsImportResult>;
   importProjectJson(json: string): Promise<Project>;
+  playSoundPad(padId: string): Promise<void>;
+  upsertSoundPad(pad: SoundPad): Promise<Project>;
+  removeSoundPad(padId: string): Promise<Project>;
+  upsertStudioMacro(studioMacro: StudioMacro): Promise<Project>;
+  removeStudioMacro(macroId: string): Promise<Project>;
+  runStudioMacro(macroId: string): Promise<number>;
   selectSlide(slideId: string): Promise<Slide>;
   replaceSlides(slides: Slide[], slideId: string): Promise<void>;
   addSlide(slide: Slide): Promise<Slide>;
@@ -132,6 +140,12 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     exportProjectJson: () => invoke("export_project_json"),
     importObsCollection: (json) => invoke("import_obs_collection", { json }),
     importProjectJson: (json) => invoke("import_project_json", { json }),
+    playSoundPad: (padId) => invoke("play_sound_pad", { padId }),
+    upsertSoundPad: (pad) => invoke("upsert_sound_pad", { pad }),
+    removeSoundPad: (padId) => invoke("remove_sound_pad", { padId }),
+    upsertStudioMacro: (studioMacro) => invoke("upsert_studio_macro", { studioMacro }),
+    removeStudioMacro: (macroId) => invoke("remove_studio_macro", { macroId }),
+    runStudioMacro: (macroId) => invoke("run_studio_macro", { macroId }),
     selectSlide: (slideId) => invoke("select_slide", { slideId }),
     replaceSlides: (slides, slideId) => invoke("replace_slides", { slides, slideId }),
     addSlide: (slide) => invoke("add_slide", { slide }),

@@ -35,6 +35,30 @@ mod tests {
     }
 
     #[test]
+    fn soundboard_legacy_and_round_trip() {
+        let mut project = Project::from_json("{}").unwrap();
+        let empty = serde_json::to_value(&project).unwrap();
+        assert!(empty.get("soundboard").is_none() && empty.get("macros").is_none());
+        project.soundboard = vec![SoundPad {
+            id: String::new(), name: " ".into(), kind: SoundPadKind::Chime,
+            gain_db: 50.0, routing: BusRouting::all(),
+        }; 33];
+        project.soundboard[1].gain_db = -80.0;
+        project.soundboard[2].gain_db = f32::NAN;
+        project.macros = vec![StudioMacro {
+            id: String::new(), name: String::new(), steps: vec![MacroStep::Delay { ms: 50000 }; 33],
+        }; 33];
+        project.sanitize();
+        assert_eq!((project.soundboard.len(), project.macros.len()), (32, 32));
+        assert!(project.soundboard.iter().all(|p| !p.id.is_empty() && !p.name.trim().is_empty()));
+        assert_eq!(project.soundboard[0].gain_db, 12.0);
+        assert_eq!(project.soundboard[1].gain_db, -60.0);
+        assert_eq!(project.soundboard[2].gain_db, 0.0);
+        assert_eq!(project.macros[0].steps, vec![MacroStep::Delay { ms: 10000 }; 32]);
+        assert_eq!(Project::from_json(&project.to_json().unwrap()).unwrap(), project);
+    }
+
+    #[test]
     fn legacy_output_defaults_and_limits() {
         let mut output: OutputConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(output.record_format, RecordFormat::Mp4);

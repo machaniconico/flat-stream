@@ -1366,8 +1366,48 @@ impl PrivacyGuardConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SoundPadKind {
+    Chime,
+    Applause,
+    Drumroll,
+    Alert,
+    File { path: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SoundPad {
+    pub id: String,
+    pub name: String,
+    pub kind: SoundPadKind,
+    pub gain_db: f32,
+    pub routing: BusRouting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MacroStep {
+    SwitchSlide { slide_id: String },
+    SetLayerVisible { layer_id: String, visible: bool },
+    SetAudioMute { channel_id: String, muted: bool },
+    PlaySound { pad_id: String },
+    Delay { ms: u32 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StudioMacro {
+    pub id: String,
+    pub name: String,
+    pub steps: Vec<MacroStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soundboard: Vec<SoundPad>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<StudioMacro>,
     pub name: String,
     pub canvas_width: u32,
     pub canvas_height: u32,
@@ -1395,6 +1435,8 @@ impl Default for Project {
             name: "Untitled".to_string(),
             canvas_width: DEFAULT_CANVAS_WIDTH,
             canvas_height: DEFAULT_CANVAS_HEIGHT,
+            soundboard: Vec::new(),
+            macros: Vec::new(),
             slides: Vec::new(),
             audio_sources: Vec::new(),
             smart_zoom: SmartZoomConfig::default(),
@@ -1440,6 +1482,7 @@ impl Project {
         for subtitle in &mut self.subtitles {
             subtitle.sanitize();
         }
+        self.sanitize_soundboard();
         self.smart_zoom.sanitize();
         self.keystroke_overlay.sanitize();
         self.auto_highlight.sanitize();
@@ -1451,6 +1494,34 @@ impl Project {
     pub fn sanitized(mut self) -> Self {
         self.sanitize();
         self
+    }
+
+    pub fn sanitize_soundboard(&mut self) {
+        self.soundboard.truncate(32);
+        for (index, pad) in self.soundboard.iter_mut().enumerate() {
+            if pad.id.trim().is_empty() {
+                pad.id = format!("pad-{}", index + 1);
+            }
+            if pad.name.trim().is_empty() {
+                pad.name.clone_from(&pad.id);
+            }
+            pad.gain_db = finite_or(pad.gain_db, 0.0).clamp(-60.0, 12.0);
+        }
+        self.macros.truncate(32);
+        for (index, item) in self.macros.iter_mut().enumerate() {
+            if item.id.trim().is_empty() {
+                item.id = format!("macro-{}", index + 1);
+            }
+            if item.name.trim().is_empty() {
+                item.name.clone_from(&item.id);
+            }
+            item.steps.truncate(32);
+            for step in &mut item.steps {
+                if let MacroStep::Delay { ms } = step {
+                    *ms = (*ms).min(10_000);
+                }
+            }
+        }
     }
 
     pub fn slide(&self, id: &str) -> Option<&Slide> {

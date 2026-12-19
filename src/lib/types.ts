@@ -79,6 +79,7 @@ export interface ObsWsStatus {
 
 export interface StudioModeState {
   enabled: boolean;
+  selectedSlideId?: string | null;
   programSlideId: string;
   programSlide: Slide | null;
   transitioning: boolean;
@@ -229,7 +230,34 @@ export interface PrivacyGuardConfig {
 export type DirectorConfig = Required<Pick<Project, "smart_zoom" | "keystroke_overlay" | "auto_highlight" | "privacy_guard">>;
 export interface Keystroke { text: string; timestamp: number }
 
+export type SoundPadKind =
+  | { type: "chime" | "applause" | "drumroll" | "alert" }
+  | { type: "file"; path: string };
+
+export interface SoundPad {
+  id: string;
+  name: string;
+  kind: SoundPadKind;
+  gain_db: number;
+  routing: BusRouting;
+}
+
+export type MacroStep =
+  | { type: "switch_slide"; slide_id: string }
+  | { type: "set_layer_visible"; layer_id: string; visible: boolean }
+  | { type: "set_audio_mute"; channel_id: string; muted: boolean }
+  | { type: "play_sound"; pad_id: string }
+  | { type: "delay"; ms: number };
+
+export interface StudioMacro {
+  id: string;
+  name: string;
+  steps: MacroStep[];
+}
+
 export interface Project {
+  soundboard?: SoundPad[];
+  macros?: StudioMacro[];
   smart_zoom?: SmartZoomConfig;
   keystroke_overlay?: KeystrokeOverlayConfig;
   auto_highlight?: AutoHighlightConfig;

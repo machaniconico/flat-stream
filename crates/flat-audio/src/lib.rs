@@ -16,3 +16,5 @@ pub use dsp::{
     DspChain, Meter, MeterReading, SILENCE_DB,
 };
 pub use mixer::{silence_meter, AudioBus, AudioError, AudioMixer, BusOutputs, MixerSource};
+pub mod soundboard;
+pub use soundboard::SoundboardPlayer;

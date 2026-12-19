@@ -1,10 +1,10 @@
 import { clipPath } from "../lib/clipBuffer";
-import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Plus, Smartphone } from "lucide-react";
+import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Play, Plus, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { formatClock } from "../lib/format";
 import type { ChatPlatform, WhisperMode } from "../lib/types";
 import { defaultDirector } from "../lib/presets";
-import { isOnAir, useStudio } from "../store/studio";
+import { isOnAir, makeId, useStudio } from "../store/studio";
 import { GuestList } from "./Guest";
 import { Disclosure, NumberField, Slider, Segmented, StatusPill } from "./ui";
 
@@ -672,11 +672,132 @@ function Director() {
   );
 }
 
+const QUICK_PADS = [
+  ["chime", "チャイム"], ["applause", "拍手"],
+  ["drumroll", "ドラムロール"], ["alert", "警告音"],
+] as const;
+
+function Soundboard() {
+  const { slides, soundboard: pads = [], macros = [] } = useStudio((s) => s.project);
+  const current = useStudio((s) => s.currentSlideId);
+  const busy = useStudio((s) => s.pending.project);
+  const [adding, setAdding] = useState(false);
+  const [running, setRunning] = useState("");
+  const [name, setName] = useState("");
+  const [slide, setSlide] = useState("");
+  const [sound, setSound] = useState("");
+  const [result, setResult] = useState("");
+  const slideId = slides.some((s) => s.id === slide) ? slide : current;
+  const padId = pads.some((p) => p.id === sound) ? sound : pads[0]?.id;
+  const actions = useStudio.getState();
+  const missing = QUICK_PADS.filter(([type]) => !pads.some((p) => p.kind.type === type));
+  const addPads = async () => {
+    setAdding(true);
+    try {
+      for (const [type, label] of missing) {
+        const id = `pad-${type}`;
+        await actions.upsertSoundPad({
+          id: pads.some((p) => p.id === id) ? makeId("pad") : id,
+          name: label, kind: { type }, gain_db: 0,
+          routing: { monitor: true, stream: true, record: true },
+        });
+      }
+    } finally {
+      setAdding(false);
+    }
+  };
+  const addMacro = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!name.trim() || !slideId || !padId || macros.length >= 32) return;
+    const id = makeId("macro");
+    await actions.upsertStudioMacro({
+      id, name: name.trim(),
+      steps: [{ type: "switch_slide", slide_id: slideId }, { type: "play_sound", pad_id: padId }],
+    });
+    if (useStudio.getState().project.macros?.some((m) => m.id === id)) setName("");
+  };
+  const run = async (id: string, label: string) => {
+    setRunning(id);
+    setResult(`${label} を実行中`);
+    const count = await actions.runStudioMacro(id);
+    setResult(count === undefined ? `${label} を中断しました` : `${label} を実行しました（${count} ステップ）`);
+    setRunning("");
+  };
+
+  return (
+    <section aria-label="サウンド＆マクロ" className="px-3 pb-3">
+      <Disclosure title="サウンド＆マクロ"
+        status={<StatusPill tone={pads.length || macros.length ? "on" : "idle"}>{`${pads.length} 音 / ${macros.length} 件`}</StatusPill>}>
+        <fieldset disabled={busy} className="min-w-0 space-y-2 pointer-coarse:[&_button]:min-h-11">
+          <h3 className="heading">サウンドボード</h3>
+          {missing.length > 0 && (
+            <button type="button" className="btn w-full" onClick={addPads}
+              disabled={adding || pads.length + missing.length > 32}>
+              <Plus size={14} aria-hidden="true" />クイックセットを追加（{missing.length} 音）
+            </button>
+          )}
+          {pads.length === 0 && <p className="text-xs text-muted">チャイム、拍手、ドラムロール、警告音を追加できます。</p>}
+          {pads.map((pad) => (
+            <div className="flex items-center gap-2" key={pad.id}>
+              <button type="button" className="btn min-w-0 flex-1 justify-start" aria-label={`${pad.name} を再生`}
+                onClick={() => void actions.playSoundPad(pad.id)}>
+                <Play size={14} aria-hidden="true" /><span className="truncate">{pad.name}</span>
+              </button>
+              <button type="button" className="btn btn-icon btn-quiet" aria-label={`${pad.name} を削除`}
+                onClick={() => void actions.removeSoundPad(pad.id)}><Trash2 size={14} aria-hidden="true" /></button>
+            </div>
+          ))}
+          <h3 className="heading border-t border-line pt-2">演出マクロ</h3>
+          {macros.map((item) => {
+            const broken = item.steps.some((step) =>
+              (step.type === "play_sound" && !pads.some((p) => p.id === step.pad_id)) ||
+              (step.type === "switch_slide" && !slides.some((s) => s.id === step.slide_id)));
+            return (
+              <div className="flex items-center gap-2" key={item.id}>
+                <div className="min-w-0 flex-1">
+                  <p className="truncate">{item.name}</p>
+                  {broken && <p className="text-xs text-warn">スライドまたは効果音がありません</p>}
+                </div>
+                <button type="button" className="btn btn-primary" disabled={!!running || broken}
+                  aria-label={`${item.name} を実行`} onClick={() => void run(item.id, item.name)}>
+                  {running === item.id ? "実行中" : "実行"}
+                </button>
+                <button type="button" className="btn btn-icon btn-quiet" aria-label={`${item.name} を削除`}
+                  onClick={() => void actions.removeStudioMacro(item.id)}><Trash2 size={14} aria-hidden="true" /></button>
+              </div>
+            );
+          })}
+          <p role="status" className="text-xs text-muted empty:hidden">{result}</p>
+          <form className="space-y-2" onSubmit={addMacro}>
+            <input className="field" placeholder="マクロ名" aria-label="マクロ名" value={name}
+              onChange={(e) => setName(e.target.value)} />
+            <label className="block text-xs text-muted">切替先スライド
+              <select className="field" value={slideId} onChange={(e) => setSlide(e.target.value)}>
+                {slides.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+            </label>
+            <label className="block text-xs text-muted">効果音
+              <select className="field" disabled={!pads.length} value={padId ?? ""} onChange={(e) => setSound(e.target.value)}>
+                {!pads.length && <option value="">先に効果音を追加してください</option>}
+                {pads.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+            </label>
+            <button type="submit" className="btn w-full" disabled={!name.trim() || !slideId || !padId || macros.length >= 32}>
+              <Plus size={14} aria-hidden="true" />マクロを追加
+            </button>
+          </form>
+        </fieldset>
+      </Disclosure>
+    </section>
+  );
+}
+
 export function Cockpit() {
   return (
     <div>
       <GuestList />
       <Director />
+      <Soundboard />
       <Comments />
       <SubtitleForm />
       <Topics />

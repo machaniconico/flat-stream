@@ -2,7 +2,7 @@
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
 import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
 import { RECORD_FORMATS } from "./types";
-import type { DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
+import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
 
@@ -340,6 +340,7 @@ export function parseDirector(raw: Json): DirectorConfig {
 export function serializeProject(project: Project): string {
   const defaults = defaultDirector();
   return JSON.stringify(project, (key, value) => {
+    if ((key === "soundboard" || key === "macros") && !value?.length) return undefined;
     if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
     if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight" || key === "privacy_guard") {
       if (Object.entries(defaults[key]).every(([field, expected]) =>
@@ -347,6 +348,46 @@ export function serializeProject(project: Project): string {
     }
     return value;
   }, 2);
+}
+
+function parseStep(step: Json): MacroStep {
+  const type = step.type;
+  switch (type) {
+    case "switch_slide": return { type, slide_id: str(step.slide_id, "slide_id") };
+    case "play_sound": return { type, pad_id: str(step.pad_id, "pad_id") };
+    case "set_layer_visible": return { type, layer_id: str(step.layer_id, "layer_id"), visible: bool(step.visible, "visible") };
+    case "set_audio_mute": return { type, channel_id: str(step.channel_id, "channel_id"), muted: bool(step.muted, "muted") };
+    case "delay": return { type, ms: Math.min(10000, integer(step.ms, "ms", undefined, U32_MAX)) };
+    default: return fail("unknown macro step");
+  }
+}
+
+function identity(item: Json, fallback: string) {
+  const id = str(item.id, "id");
+  const name = str(item.name, "name");
+  const key = id.trim() ? id : fallback;
+  return { id: key, name: name.trim() ? name : key };
+}
+
+export function parsePad(item: Json, index: number): SoundPad {
+  const kind = object(item.kind, "kind");
+  const type = oneOf(kind.type, ["chime", "applause", "drumroll", "alert", "file"] as const, "kind.type");
+  const routing = object(item.routing, "routing");
+  return {
+    ...identity(item, `pad-${index + 1}`),
+    kind: type === "file" ? { type, path: str(kind.path, "path") } : { type },
+    gain_db: clamp(finiteOr(num(item.gain_db, "gain_db"), 0), -60, 12),
+    routing: {
+      monitor: bool(routing.monitor, "monitor", true),
+      stream: bool(routing.stream, "stream", true),
+      record: bool(routing.record, "record", true),
+    },
+  };
+}
+
+export function parseMacro(item: Json, index: number): StudioMacro {
+  if (!Array.isArray(item.steps)) return fail("steps must be an array");
+  return { ...identity(item, `macro-${index + 1}`), steps: list(item.steps, "steps").slice(0, 32).map(parseStep) };
 }
 
 export function parseProject(json: string): Project {
@@ -384,6 +425,8 @@ export function parseProject(json: string): Project {
   );
   const project: Project = {
     ...parseDirector(raw),
+    ...(raw.soundboard !== undefined && { soundboard: list(raw.soundboard, "soundboard").slice(0, 32).map(parsePad) }),
+    ...(raw.macros !== undefined && { macros: list(raw.macros, "macros").slice(0, 32).map(parseMacro) }),
     name: str(raw.name, "name", "Untitled").trim() || "Untitled",
     canvas_width: canvasWidth,
     canvas_height: canvasHeight,

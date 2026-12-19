@@ -22,6 +22,7 @@ use std::{
 };
 
 mod capture;
+mod soundboard;
 use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
 pub use capture::{CaptureMode, CaptureStatus};
 
@@ -60,6 +61,8 @@ pub struct AudioMeters {
 #[serde(rename_all = "camelCase")]
 pub struct StudioModeState {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_slide_id: Option<String>,
     pub program_slide_id: String,
     pub program_slide: Option<Slide>,
     pub transitioning: bool,
@@ -121,6 +124,8 @@ pub(crate) struct StudioState {
     video_sources: HashMap<(VideoKind, String), VideoInput>,
     pub(crate) whisper_tap: Option<AudioTap>,
     mixer: AudioMixer,
+    soundboard: flat_audio::SoundboardPlayer,
+    project_epoch: u64,
     audio_sources: HashMap<String, AudioInput>,
     active_topic: Option<String>,
     subtitle_overlay: bool,
@@ -182,6 +187,8 @@ impl StudioEngine {
             guest_frames: HashMap::new(),
             video_sources: HashMap::new(),
             whisper_tap: None,
+            soundboard: Default::default(),
+            project_epoch: 0,
             mixer: AudioMixer::new(48_000, 2),
             audio_sources: HashMap::new(),
             active_topic: None,
@@ -230,7 +237,11 @@ impl StudioEngine {
     }
 
     pub fn get_studio_mode(&self) -> StudioModeState {
-        lock(&self.scene).mode_state()
+        let mut scene = lock(&self.scene);
+        StudioModeState {
+            selected_slide_id: scene.selected.clone(),
+            ..scene.mode_state()
+        }
     }
 
     pub fn set_studio_mode(&self, enabled: bool) -> StudioModeState {
@@ -812,6 +823,7 @@ impl StudioState {
         self.detector = Default::default();
         self.recent_chat.clear();
         self.output = OutputPipeline::default();
+        self.project_epoch += 1;
         self.project = project;
         Ok(())
     }
@@ -842,6 +854,7 @@ impl StudioState {
         if let Some(tap) = &mut self.whisper_tap {
             tap.reset();
         }
+        self.soundboard = Default::default();
         self.mixer = mixer;
         self.audio_sources = inputs;
         Ok(())
@@ -902,6 +915,7 @@ impl StudioState {
         }
         StudioModeState {
             enabled: self.studio_mode,
+            selected_slide_id: None,
             program_slide_id: self.program_slide.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
             program_slide: self.program_slide.clone(),
             transitioning: self.program_transition.is_some(),
@@ -1174,7 +1188,7 @@ impl StudioState {
             .collect();
         let (mut buses, mut tracks) = self
             .mixer
-            .mix_with_record_tracks(&entries, mask)
+            .mix_with_soundboard(&entries, mask, &mut self.soundboard, frames)
             .map_err(err)?;
         let samples = frames * self.mixer.channels() as usize;
         for bus in AudioBus::ALL {

@@ -413,3 +413,33 @@ pub async fn stop_obs_websocket(studio: ObsManager<'_>) -> StudioResult<ObsWsSta
 pub fn get_obs_websocket_status(studio: ObsManager<'_>) -> ObsWsStatus {
     studio.status()
 }
+
+#[tauri::command]
+pub async fn play_sound_pad(studio: Studio<'_>, pad_id: String) -> StudioResult<()> {
+    blocking(studio, move |engine| engine.play_sound_pad(pad_id)).await
+}
+
+#[tauri::command]
+pub async fn upsert_sound_pad(studio: Studio<'_>, pad: flat_core::SoundPad) -> StudioResult<Project> {
+    blocking(studio, move |engine| engine.upsert_sound_pad(pad)).await
+}
+
+#[tauri::command]
+pub async fn remove_sound_pad(studio: Studio<'_>, pad_id: String) -> StudioResult<Project> {
+    blocking(studio, move |engine| engine.remove_sound_pad(pad_id)).await
+}
+
+#[tauri::command]
+pub async fn upsert_studio_macro(studio: Studio<'_>, studio_macro: flat_core::StudioMacro) -> StudioResult<Project> {
+    blocking(studio, move |engine| engine.upsert_studio_macro(studio_macro)).await
+}
+
+#[tauri::command]
+pub async fn remove_studio_macro(studio: Studio<'_>, macro_id: String) -> StudioResult<Project> {
+    blocking(studio, move |engine| engine.remove_studio_macro(macro_id)).await
+}
+
+#[tauri::command]
+pub async fn run_studio_macro(studio: Studio<'_>, macro_id: String) -> StudioResult<usize> {
+    blocking(studio, move |engine| engine.run_studio_macro(macro_id)).await
+}

@@ -350,7 +350,18 @@ impl AudioMixer {
         inputs: &[(&str, &[f32])],
         track_mask: u8,
     ) -> Result<(BusOutputs, Vec<Vec<f32>>), AudioError> {
+        self.mix_with_soundboard(inputs, track_mask, &mut crate::SoundboardPlayer::default(), 0)
+    }
+
+    pub fn mix_with_soundboard(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        track_mask: u8,
+        player: &mut crate::SoundboardPlayer,
+        frames: usize,
+    ) -> Result<(BusOutputs, Vec<Vec<f32>>), AudioError> {
         let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
+        let max_len = max_len.max(frames * self.channels as usize);
         let selected = Self::active_record_tracks(track_mask);
         let mut tracks = vec![vec![0.0; max_len]; selected.len()];
         let mut outputs = BusOutputs {
@@ -388,13 +399,13 @@ impl AudioMixer {
                 add(outputs.bus_mut(bus));
             }
         }
-        for bus in AudioBus::ALL {
-            let target = outputs.bus_mut(bus);
-            finalize_bus(target);
-            self.bus_meters[bus.index()].update(target);
+        if tracks.is_empty() {
+            player.mix_into(&mut outputs, frames);
+        } else {
+            player.mix_into_with_tracks(&mut outputs, &mut tracks, frames);
         }
-        for track in &mut tracks {
-            finalize_bus(track);
+        for bus in AudioBus::ALL {
+            self.bus_meters[bus.index()].update(outputs.bus(bus));
         }
         Ok((outputs, tracks))
     }
@@ -429,7 +440,7 @@ impl AudioMixer {
     }
 }
 
-fn finalize_bus(samples: &mut [f32]) {
+pub(crate) fn finalize_bus(samples: &mut [f32]) {
     for sample in samples.iter_mut() {
         let sanitized = if sample.is_finite() {
             *sample

@@ -3,7 +3,7 @@
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
-import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseOutput, parseProject, serializeProject } from "./projectJson";
+import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -381,6 +381,39 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     });
   };
 
+  let context: AudioContext | undefined;
+  const play = (padId: string) => {
+    const pad = project.soundboard?.find((p) => p.id === padId);
+    if (!pad) throw missing("sound pad", padId);
+    if (!pad.routing.monitor || typeof AudioContext === "undefined") return;
+    context ??= new AudioContext();
+    const ctx = context;
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+    const tone = ctx.createOscillator();
+    const volume = ctx.createGain();
+    tone.frequency.value = { chime: 880, applause: 660, drumroll: 165, alert: 1040, file: 440 }[pad.kind.type];
+    volume.gain.value = 0.15 * 10 ** (pad.gain_db / 20);
+    volume.gain.exponentialRampToValueAtTime(0.00001, ctx.currentTime + 0.4);
+    tone.connect(volume);
+    volume.connect(ctx.destination);
+    tone.start();
+    tone.stop(ctx.currentTime + 0.4);
+  };
+
+  const upsert = <T extends { id: string }>(items: T[], item: T) => {
+    const index = items.findIndex((x) => x.id === item.id);
+    if (index >= 0) items[index] = item;
+    else if (items.length < 32) items.push(item);
+    else throw "Maximum 32 entries";
+    return clone(project);
+  };
+  const remove = (items: { id: string }[], id: string, kind: string) => {
+    const index = items.findIndex((x) => x.id === id);
+    if (index < 0) throw missing(kind, id);
+    items.splice(index, 1);
+    return clone(project);
+  };
+
   // Tauri の invoke と同じく、すべて非同期で返しエラーは文字列で reject する
   const call = <T>(run: () => T): Promise<T> =>
     new Promise((resolve, reject) => {
@@ -406,7 +439,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     pushKeystroke: (text) => call(() => {
       if (project.keystroke_overlay?.enabled) options.onKeystroke?.([...text.trim()].slice(0, 64).join(""));
     }),
-    getStudioMode: () => call(modeState),
+    getStudioMode: () => call(() => ({ ...modeState(), selectedSlideId: selected?.id ?? null })),
     setStudioMode: (enabled) =>
       call(() => {
         if (enabled !== studioMode) {
@@ -431,6 +464,49 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       return { project: replaceProject(project), report };
     }),
     importProjectJson: (json) => call(() => replaceProject(parseProject(json))),
+    playSoundPad: (id) => call(() => play(id)),
+    upsertSoundPad: (pad) => call(() => {
+      const pads = project.soundboard ??= [];
+      return upsert(pads, parsePad({ ...pad }, pads.length));
+    }),
+    removeSoundPad: (id) => call(() => remove(project.soundboard ?? [], id, "sound pad")),
+    upsertStudioMacro: (item) => call(() => {
+      const macros = project.macros ??= [];
+      return upsert(macros, parseMacro({ ...item }, macros.length));
+    }),
+    removeStudioMacro: (id) => call(() => remove(project.macros ?? [], id, "macro")),
+    async runStudioMacro(id) {
+      const owner = project;
+      const macro = project.macros?.find((m) => m.id === id);
+      if (!macro) throw missing("macro", id);
+      for (const step of macro.steps) {
+        if (project !== owner) throw "Project changed";
+        switch (step.type) {
+          case "switch_slide":
+            selected = slideOf(step.slide_id);
+            break;
+          case "set_layer_visible": {
+            const layer = selected?.layers.find((l) => l.id === step.layer_id);
+            if (!layer) throw missing("layer", step.layer_id);
+            layer.transform.visible = step.visible;
+            break;
+          }
+          case "set_audio_mute": {
+            const source = project.audio_sources.find((s) => s.id === step.channel_id);
+            if (!source) throw missing("audio source", step.channel_id);
+            source.muted = step.muted;
+            break;
+          }
+          case "play_sound":
+            play(step.pad_id);
+            break;
+          case "delay":
+            await new Promise((resolve) => setTimeout(resolve, step.ms));
+            break;
+        }
+      }
+      return macro.steps.length;
+    },
     selectSlide: (slideId) =>
       call(() => {
         selected = slideOf(slideId);
