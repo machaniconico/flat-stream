@@ -341,3 +341,18 @@ pub fn get_output_stats(studio: Studio<'_>) -> OutputStatus {
 pub async fn get_system_capabilities(studio: Studio<'_>) -> StudioResult<SystemCapabilities> {
     blocking(studio, |engine| Ok(engine.get_system_capabilities())).await
 }
+
+#[tauri::command]
+pub async fn start_virtual_camera(studio: Studio<'_>, device: Option<String>) -> StudioResult<()> {
+    blocking(studio, move |engine| engine.start_virtual_camera(device)).await
+}
+
+#[tauri::command]
+pub async fn stop_virtual_camera(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::stop_virtual_camera).await
+}
+
+#[tauri::command]
+pub fn push_keystroke(studio: Studio<'_>, text: String) {
+    studio.push_keystroke(text);
+}

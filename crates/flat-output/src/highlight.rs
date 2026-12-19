@@ -254,6 +254,7 @@ impl HighlightRingBuffer {
         config.fps = self.fps;
         config.sample_rate = self.sample_rate;
         config.channels = self.channels;
+        config.record_audio_tracks = 1;
         config.validate()?;
 
         let path_buf = path.as_ref().to_path_buf();

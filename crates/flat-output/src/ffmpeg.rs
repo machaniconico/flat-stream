@@ -22,7 +22,6 @@ use std::sync::{
     Arc,
 };
 use std::thread::JoinHandle;
-#[cfg(unix)]
 use std::{sync::mpsc, thread};
 
 const ENCODERS: [(VideoEncoderKind, &str); 6] = [
@@ -139,6 +138,7 @@ pub struct FfmpegConfig {
     pub fps: u32,
     pub sample_rate: u32,
     pub channels: u16,
+    pub record_audio_tracks: u8,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub encoder: VideoEncoderKind,
@@ -157,6 +157,7 @@ impl Default for FfmpegConfig {
             fps: 30,
             sample_rate: 48_000,
             channels: 2,
+            record_audio_tracks: 1,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             encoder: X264,
@@ -186,6 +187,7 @@ impl FfmpegConfig {
             fps: config.fps,
             sample_rate: config.audio_sample_rate,
             channels: config.audio_channels,
+            record_audio_tracks: (config.record_audio_tracks & 0x3f).max(1),
             video_bitrate_kbps: config.video_bitrate_kbps,
             audio_bitrate_kbps: config.audio_bitrate_kbps,
             encoder: config.encoder,
@@ -246,10 +248,8 @@ impl FfmpegConfig {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn encoding_args(&self, audio_input: String) -> Vec<String> {
-        let webm = self.record_format == RecordFormat::Webm;
-        let mut args = vec![
+    pub(crate) fn video_input_args(&self) -> Vec<String> {
+        vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
@@ -265,22 +265,46 @@ impl FfmpegConfig {
             self.fps.to_string(),
             "-i".to_string(),
             "pipe:0".to_string(),
-            "-probesize".to_string(),
-            "32".to_string(),
-            "-analyzeduration".to_string(),
-            "1".to_string(),
-            "-f".to_string(),
-            "f32le".to_string(),
-            "-ar".to_string(),
-            self.sample_rate.to_string(),
-            "-ac".to_string(),
-            self.channels.to_string(),
-            "-i".to_string(),
-            audio_input,
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "1:a:0".to_string(),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn encoding_args(&self, inputs: &[(u8, String)]) -> Vec<String> {
+        let webm = self.record_format == RecordFormat::Webm;
+        let mut args = self.video_input_args();
+        for (_, pipe) in inputs {
+            args.extend([
+                "-probesize".to_string(),
+                "32".to_string(),
+                "-analyzeduration".to_string(),
+                "1".to_string(),
+                "-f".to_string(),
+                "f32le".to_string(),
+                "-ar".to_string(),
+                self.sample_rate.to_string(),
+                "-ac".to_string(),
+                self.channels.to_string(),
+                "-i".to_string(),
+                pipe.clone(),
+            ]);
+        }
+        args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        for (index, (track, _)) in inputs.iter().enumerate() {
+            args.extend(["-map".to_string(), format!("{}:a:0", index + 1)]);
+            if inputs.len() > 1 {
+                args.extend([
+                    format!("-metadata:s:a:{index}"),
+                    format!("title=Track {track}"),
+                ]);
+                if self.record_format == RecordFormat::Mp4 {
+                    args.extend([
+                        format!("-metadata:s:a:{index}"),
+                        format!("handler_name=Track {track}"),
+                    ]);
+                }
+            }
+        }
+        args.extend([
             "-c:v".to_string(),
             if webm {
                 "libvpx-vp9"
@@ -302,7 +326,7 @@ impl FfmpegConfig {
             if webm { 48000 } else { self.sample_rate }.to_string(),
             "-ac".to_string(),
             self.channels.to_string(),
-        ];
+        ]);
         let flags: &[&str] = if webm {
             &[
                 "-deadline",
@@ -397,7 +421,24 @@ fn attach_audio_input(command: &mut Command) -> io::Result<(String, File, UnixSt
     ))
 }
 
-struct InputWriter {
+pub(crate) fn validate_frame(frame: &Frame, width: u32, height: u32) -> Result<(), OutputError> {
+    if frame.width != width || frame.height != height {
+        return Err(OutputError::FrameSizeMismatch {
+            got_w: frame.width,
+            got_h: frame.height,
+            expected_w: width,
+            expected_h: height,
+        });
+    }
+    if !frame.is_valid() {
+        return Err(OutputError::InvalidConfig(
+            "frame buffer is empty or malformed".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct InputWriter {
     stream: &'static str,
     sender: Option<Sender<Vec<u8>>>,
     pending_bytes: Arc<AtomicUsize>,
@@ -405,8 +446,10 @@ struct InputWriter {
 }
 
 impl InputWriter {
-    #[cfg(unix)]
-    fn spawn(stream: &'static str, mut pipe: impl Write + Send + 'static) -> io::Result<Self> {
+    pub(crate) fn spawn(
+        stream: &'static str,
+        mut pipe: impl Write + Send + 'static,
+    ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel::<Vec<u8>>();
         let pending_bytes = Arc::new(AtomicUsize::new(0));
         let pending = pending_bytes.clone();
@@ -426,7 +469,7 @@ impl InputWriter {
         })
     }
 
-    fn send(&self, bytes: Vec<u8>) -> Result<(), OutputError> {
+    pub(crate) fn send(&self, bytes: Vec<u8>) -> Result<(), OutputError> {
         let sender = self.sender.as_ref().ok_or(OutputError::AlreadyFinished)?;
         let len = bytes.len();
         self.pending_bytes.fetch_add(len, Ordering::Relaxed);
@@ -441,16 +484,16 @@ impl InputWriter {
         }
     }
 
-    fn backlogged(&self, bytes: usize, limit: usize) -> bool {
+    pub(crate) fn backlogged(&self, bytes: usize, limit: usize) -> bool {
         !self.worker.is_finished()
             && self.pending_bytes.load(Ordering::Relaxed) > limit.saturating_sub(bytes)
     }
 
-    fn close(&mut self) {
+    pub(crate) fn close(&mut self) {
         self.sender.take();
     }
 
-    fn join(self) -> Result<(), OutputError> {
+    pub(crate) fn join(self) -> Result<(), OutputError> {
         self.worker
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("ffmpeg input writer panicked")))
@@ -471,7 +514,7 @@ pub struct FfmpegOutput {
     target: OutputTarget,
     child: Child,
     video: Option<InputWriter>,
-    audio: Option<InputWriter>,
+    audio: Vec<InputWriter>,
     stderr: Option<JoinHandle<String>>,
     finished: bool,
     stats: OutputStats,
@@ -494,6 +537,14 @@ impl FfmpegOutput {
         config.validate()?;
         if !matches!(target, OutputTarget::File(_)) {
             config.record_format = RecordFormat::Flv;
+            config.record_audio_tracks = 1;
+        }
+        config.record_audio_tracks = (config.record_audio_tracks & 0x3f).max(1);
+        let tracks = flat_audio::AudioMixer::active_record_tracks(config.record_audio_tracks);
+        if tracks.len() > 1 && config.record_format == RecordFormat::Flv {
+            return Err(OutputError::InvalidConfig(
+                "FLV supports only one audio track".into(),
+            ));
         }
         let mut command = Command::new(&config.ffmpeg_bin);
         if config.record_format != RecordFormat::Webm {
@@ -504,13 +555,21 @@ impl FfmpegOutput {
                 command.args(["-vaapi_device", "/dev/dri/renderD128"]);
             }
         }
-        let (audio_input, audio_pipe, read_guard) =
-            attach_audio_input(&mut command).map_err(|source| OutputError::Io {
-                stream: "audio pipe",
-                source,
-            })?;
+        let mut inputs = Vec::new();
+        let mut pipes = Vec::new();
+        let mut read_guards = Vec::new();
+        for track in tracks {
+            let (input, pipe, guard) =
+                attach_audio_input(&mut command).map_err(|source| OutputError::Io {
+                    stream: "audio pipe",
+                    source,
+                })?;
+            inputs.push((track, input));
+            pipes.push(pipe);
+            read_guards.push(guard);
+        }
         command
-            .args(config.encoding_args(audio_input))
+            .args(config.encoding_args(&inputs))
             .args(&config.extra_output_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -563,13 +622,13 @@ impl FfmpegOutput {
                 }
             }
         })?;
-        drop(read_guard);
+        drop(read_guards);
         let mut output = Self {
             config,
             target,
             child,
             video: None,
-            audio: None,
+            audio: Vec::new(),
             stderr: None,
             finished: false,
             stats: OutputStats::new(),
@@ -598,13 +657,16 @@ impl FfmpegOutput {
                     source,
                 })?,
             );
-        output.audio =
-            Some(
-                InputWriter::spawn("audio", audio_pipe).map_err(|source| OutputError::Io {
-                    stream: "audio",
-                    source,
-                })?,
-            );
+        for pipe in pipes {
+            output
+                .audio
+                .push(
+                    InputWriter::spawn("audio", pipe).map_err(|source| OutputError::Io {
+                        stream: "audio",
+                        source,
+                    })?,
+                );
+        }
         Ok(output)
     }
 
@@ -650,19 +712,7 @@ impl FfmpegOutput {
         if self.finished {
             return Err(OutputError::AlreadyFinished);
         }
-        if frame.width != self.config.width || frame.height != self.config.height {
-            return Err(OutputError::FrameSizeMismatch {
-                got_w: frame.width,
-                got_h: frame.height,
-                expected_w: self.config.width,
-                expected_h: self.config.height,
-            });
-        }
-        if !frame.is_valid() {
-            return Err(OutputError::InvalidConfig(
-                "frame buffer is empty or malformed".to_string(),
-            ));
-        }
+        validate_frame(frame, self.config.width, self.config.height)?;
         self.video
             .as_ref()
             .ok_or(OutputError::AlreadyFinished)?
@@ -675,28 +725,37 @@ impl FfmpegOutput {
         if self.finished {
             return Err(OutputError::AlreadyFinished);
         }
+        self.validate_tracks(&[samples])?;
+        self.write_tracks(&[samples])
+    }
+
+    fn validate_tracks(&self, tracks: &[&[f32]]) -> Result<(), OutputError> {
         let channels = self.config.channels as usize;
-        if !samples.chunks_exact(channels).remainder().is_empty() {
+        if tracks.len() != self.audio.len()
+            || tracks
+                .iter()
+                .any(|samples| samples.len() != tracks[0].len() || samples.len() % channels != 0)
+        {
             return Err(OutputError::InvalidConfig(format!(
-                "audio sample count {} is not a multiple of {} channels",
-                samples.len(),
+                "expected {} aligned audio blocks of {} channels",
+                self.audio.len(),
                 channels
             )));
         }
-        let mut bytes = Vec::with_capacity(samples.len() * 4);
-        for sample in samples {
-            let value = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            bytes.extend_from_slice(&value.to_le_bytes());
+        Ok(())
+    }
+
+    fn write_tracks(&mut self, tracks: &[&[f32]]) -> Result<(), OutputError> {
+        let mut byte_count = 0;
+        for (writer, &samples) in self.audio.iter().zip(tracks) {
+            let mut bytes = Vec::with_capacity(samples.len() * 4);
+            for sample in samples {
+                let value = flat_audio::sanitize_sample(*sample).clamp(-1.0, 1.0);
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            byte_count += bytes.len();
+            writer.send(bytes)?;
         }
-        let byte_count = bytes.len();
-        self.audio
-            .as_ref()
-            .ok_or(OutputError::AlreadyFinished)?
-            .send(bytes)?;
         self.stats.record_audio(byte_count);
         Ok(())
     }
@@ -706,8 +765,9 @@ impl FfmpegOutput {
         frame: &Frame,
         audio: &[f32],
     ) -> Result<(), OutputError> {
+        self.validate_tracks(&[audio])?;
         self.write_video_frame(frame)?;
-        self.write_audio(audio)
+        self.write_tracks(&[audio])
     }
 
     /// Queues a complete frame and its audio or drops both if an input is backed up.
@@ -716,17 +776,33 @@ impl FfmpegOutput {
         frame: &Frame,
         audio: &[f32],
     ) -> Result<(), OutputError> {
+        self.write_realtime_tracks(frame, &[audio])
+    }
+
+    /// One PCM slice per selected track, in ascending track number order.
+    pub fn write_realtime_tracks(
+        &mut self,
+        frame: &Frame,
+        tracks: &[&[f32]],
+    ) -> Result<(), OutputError> {
         const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
         const MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
         let video = self.video.as_ref().ok_or(OutputError::AlreadyFinished)?;
-        let sound = self.audio.as_ref().ok_or(OutputError::AlreadyFinished)?;
+
+        self.validate_tracks(tracks)?;
         if video.backlogged(frame.data.len(), MAX_VIDEO_BYTES)
-            || sound.backlogged(std::mem::size_of_val(audio), MAX_AUDIO_BYTES)
+            || self.audio.iter().zip(tracks).any(|(writer, audio)| {
+                writer.backlogged(
+                    std::mem::size_of_val(*audio),
+                    MAX_AUDIO_BYTES / self.audio.len(),
+                )
+            })
         {
             self.stats.record_drop();
             return Ok(());
         }
-        self.write_frame_with_audio(frame, audio)
+        self.write_video_frame(frame)?;
+        self.write_tracks(tracks)
     }
 
     fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
@@ -749,7 +825,7 @@ impl FfmpegOutput {
     pub fn finish(mut self) -> Result<OutputStats, OutputError> {
         // Signal both writers before waiting. They drain queued data and close
         // their pipes so FFmpeg can flush encoders and finalize the container.
-        for writer in [&mut self.video, &mut self.audio].into_iter().flatten() {
+        for writer in self.video.iter_mut().chain(&mut self.audio) {
             writer.close();
         }
         let status = self.wait_for_exit().map_err(|source| OutputError::Io {
@@ -758,7 +834,11 @@ impl FfmpegOutput {
         })?;
         self.finished = true;
         let video = self.video.take().map(InputWriter::join).transpose();
-        let audio = self.audio.take().map(InputWriter::join).transpose();
+        let audio = self
+            .audio
+            .drain(..)
+            .map(InputWriter::join)
+            .collect::<Result<Vec<_>, _>>();
         let stderr = self
             .stderr
             .take()
@@ -846,11 +926,11 @@ impl Drop for FfmpegOutput {
     fn drop(&mut self) {
         if !self.finished {
             let _ = self.child.kill();
-            for writer in [&mut self.video, &mut self.audio].into_iter().flatten() {
+            for writer in self.video.iter_mut().chain(&mut self.audio) {
                 writer.close();
             }
             let _ = self.child.wait();
-            for writer in [self.video.take(), self.audio.take()].into_iter().flatten() {
+            for writer in self.video.take().into_iter().chain(self.audio.drain(..)) {
                 let _ = writer.join();
             }
             if let Some(stderr) = self.stderr.take() {
@@ -949,7 +1029,7 @@ fn encoder_flags_and_gop() {
     config.keyframe_interval_secs = 3;
     for (kind, name) in ENCODERS {
         config.encoder = kind;
-        let args = config.encoding_args("pipe:3".into());
+        let args = config.encoding_args(&[(1, "pipe:3".into())]);
         assert!(args.windows(2).any(|w| w == ["-c:v", name]));
         assert!(args.windows(2).any(|w| w == ["-g", "72"]));
         if kind == Vaapi {
@@ -981,4 +1061,42 @@ fn auto_encoder_uses_x264_when_either_dimension_is_small() {
     for (width, height) in [(256, 256), (1920, 1080)] {
         assert_eq!(resolve_auto_encoder(width, height, &available), Nvenc);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn record_mapping_preserves_single_and_labels_sparse_tracks() {
+    let mut config = FfmpegConfig::new(320, 180, 24);
+    let inputs = [(1, "pipe:3".into()), (6, "pipe:5".into())];
+    assert_eq!(config.encoding_args(&inputs[..1]).join(" "),
+        "-hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgba -s 320x180 -r 24 -i pipe:0 -probesize 32 -analyzeduration 1 -f f32le -ar 48000 -ac 2 -i pipe:3 -map 0:v:0 -map 1:a:0 -c:v libx264 -g 48 -b:v 6000k -r 24 -c:a aac -b:a 160k -ar 48000 -ac 2 -preset veryfast -pix_fmt yuv420p");
+    let mp4 = config.encoding_args(&inputs);
+    assert!(mp4
+        .windows(2)
+        .any(|w| w == ["-metadata:s:a:1", "handler_name=Track 6"]));
+    config.record_format = RecordFormat::Mkv;
+    let args = config.encoding_args(&inputs).join(" ");
+    assert!(args.contains("-i pipe:5 -map 0:v:0 -map 1:a:0 -metadata:s:a:0 title=Track 1 -map 2:a:0 -metadata:s:a:1 title=Track 6"));
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_track_blocks_are_rejected_before_queuing_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = FfmpegConfig::new(160, 90, 10);
+    config.record_audio_tracks = 33;
+    let mut output = FfmpegOutput::record_mp4(config, dir.path().join("tracks.mp4")).unwrap();
+    let frame = Frame::new(160, 90);
+    for blocks in [
+        vec![&[0.0; 2][..]],
+        vec![&[0.0; 2], &[0.0; 4]],
+        vec![&[0.0], &[0.0]],
+    ] {
+        assert!(output.write_realtime_tracks(&frame, &blocks).is_err());
+        assert_eq!(output.stats().video_frames, 0);
+    }
+    output
+        .write_realtime_tracks(&frame, &[&[0.0; 9600], &[0.25; 9600]])
+        .unwrap();
+    output.finish().unwrap();
 }

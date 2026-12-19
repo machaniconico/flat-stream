@@ -165,6 +165,7 @@ function CanvasView({
         composeProgram(ctx, {
           project: state.project,
           slide: shown.slide,
+          keystroke: state.keystroke,
           subtitle: state.subtitle,
           subtitleEnabled: state.subtitleEnabled,
           vertical,

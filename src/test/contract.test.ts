@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { presetProject } from "../lib/presets";
-import { parseProject } from "../lib/projectJson";
+import { parseProject, serializeProject } from "../lib/projectJson";
 import { sampleTransition, snapRectToCanvas } from "../lib/scene";
 import { createTauriApi } from "../lib/studioApi";
 import type { PresetKind, Project, Rect, Slide, SnapResult } from "../lib/types";
@@ -66,12 +66,12 @@ describe("Tauri IPC 契約", () => {
 
 describe("flat-core との一致", () => {
   it.each(Object.keys(presets) as PresetKind[])("プリセット %s", (kind) => {
-    expectClose(presetProject(kind), presets[kind]);
+    expectClose(JSON.parse(serializeProject(presetProject(kind))), presets[kind]);
   });
 
   it("Rust の to_json をブラウザ版が読み込める", () => {
     for (const project of Object.values(presets)) {
-      expectClose(parseProject(JSON.stringify(project)), project);
+      expectClose(JSON.parse(serializeProject(parseProject(JSON.stringify(project)))), project);
     }
   });
 

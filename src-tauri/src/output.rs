@@ -3,6 +3,7 @@ use flat_audio::BusOutputs;
 use flat_core::{OutputConfig, RecordFormat, VideoEncoderKind};
 use flat_output::{
     ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput, HighlightRingBuffer, OutputStats,
+    VirtualCameraConfig, VirtualCameraOutput,
 };
 use flat_render::Frame;
 use serde::Serialize;
@@ -32,6 +33,7 @@ struct Sink {
 
 #[derive(Default)]
 pub(crate) struct OutputPipeline {
+    camera: Option<VirtualCameraOutput>,
     replay: bool,
     recording: Sink,
     streaming: Sink,
@@ -44,6 +46,10 @@ pub(crate) struct OutputPipeline {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputStatus {
+    #[serde(default)]
+    pub virtual_camera_live: bool,
+    #[serde(default)]
+    pub virtual_camera_device: Option<String>,
     pub recording_paused: bool,
     pub replay_buffer_active: bool,
     pub active_encoder: VideoEncoderKind,
@@ -82,6 +88,44 @@ pub(crate) struct Worker {
 }
 
 impl StudioEngine {
+    pub fn start_virtual_camera(&self, device: Option<String>) -> StudioResult<()> {
+        let mut worker = lock(&self.worker);
+        let scene = lock(&self.scene);
+        if scene.output.camera.is_some() {
+            return Err("Virtual camera is already running".into());
+        }
+        let settings = &scene.project.output;
+        let config = VirtualCameraConfig {
+            device: device.unwrap_or_else(|| "/dev/video10".into()),
+            width: settings.width,
+            height: settings.height,
+            fps: settings.fps,
+        };
+        drop(scene);
+        let camera = VirtualCameraOutput::start(config).map_err(err)?;
+        let mut scene = lock(&self.scene);
+        if worker.is_none() {
+            *worker = Some(Worker::start(self.scene.clone())?);
+        }
+        scene.output.camera = Some(camera);
+        Ok(())
+    }
+
+    pub fn stop_virtual_camera(&self) -> StudioResult<()> {
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        let camera = scene.output.camera.take();
+        let active = scene.output.active();
+        drop(scene);
+        if !active {
+            worker.take().map_or(Ok(()), Worker::stop)?;
+        }
+        if let Some(mut camera) = camera {
+            camera.stop().map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub fn pause_recording(&self) -> StudioResult<()> {
         let mut scene = lock(&self.scene);
         let sink = &scene.output.recording;
@@ -254,9 +298,16 @@ impl StudioEngine {
     }
 
     pub fn get_output_stats(&self) -> OutputStatus {
-        let scene = lock(&self.scene);
+        let mut scene = lock(&self.scene);
+        let virtual_camera_device = scene
+            .output
+            .camera
+            .as_mut()
+            .and_then(|camera| camera.is_live().then(|| camera.device().to_owned()));
         let output = &scene.output;
         OutputStatus {
+            virtual_camera_live: virtual_camera_device.is_some(),
+            virtual_camera_device,
             recording_paused: output.recording.encoder.is_some()
                 && output.recording.started.is_none(),
             replay_buffer_active: output.replay,
@@ -361,6 +412,7 @@ impl StudioEngine {
 impl Drop for StudioEngine {
     fn drop(&mut self) {
         self.stop_whisper_subtitles();
+        let _ = self.stop_virtual_camera();
         let _ = self.stop_replay_buffer();
         let _ = self.stop_recording();
         let _ = self.stop_streaming();
@@ -385,6 +437,10 @@ impl OutputPipeline {
     }
 
     pub(crate) fn active(&self) -> bool {
+        self.camera.is_some() || self.capturing()
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
         self.replay || self.recording.encoder.is_some() || self.streaming.encoder.is_some()
     }
 
@@ -447,9 +503,10 @@ impl OutputPipeline {
         }
     }
 
-    fn send(&mut self, frame: Frame, audio: BusOutputs) -> StudioResult<()> {
-        self.recording.write(&frame, &audio.record);
-        self.streaming.write(&frame, &audio.stream);
+    fn send(&mut self, frame: Frame, audio: BusOutputs, tracks: &[Vec<f32>]) -> StudioResult<()> {
+        let tracks: Vec<_> = tracks.iter().map(Vec::as_slice).collect();
+        self.recording.write(&frame, &tracks);
+        self.streaming.write(&frame, &[&audio.stream]);
         if let Some(ring) = &mut self.highlight {
             let (width, height) = self.highlight_size;
             let frame = if (frame.width, frame.height) == (width, height) {
@@ -475,12 +532,12 @@ impl Sink {
         stats
     }
 
-    fn write(&mut self, frame: &Frame, audio: &[f32]) {
+    fn write(&mut self, frame: &Frame, audio: &[&[f32]]) {
         if self.started.is_none() {
             return;
         }
         if let Some(encoder) = &mut self.encoder {
-            match encoder.write_realtime_frame(frame, audio) {
+            match encoder.write_realtime_tracks(frame, audio) {
                 Ok(()) => self.stats = encoder.stats().clone(),
                 Err(error) => self.fail(err(error)),
             }
@@ -510,9 +567,42 @@ impl StudioState {
         let samples = config.audio_sample_rate + self.output.audio_remainder;
         let frames = (samples / config.fps) as usize;
         self.output.audio_remainder = samples % config.fps;
-        let result = self.render_program(size).and_then(|(frame, _)| {
-            let audio = self.mix(frames)?;
-            self.output.send(frame, audio)
+        let rendered = self.render_program(size);
+        if rendered.is_err() {
+            self.output.camera = None;
+        }
+        let result = rendered.and_then(|(frame, _)| {
+            if let Some(camera) = &mut self.output.camera {
+                if let Err(error) = camera.write_frame(&frame) {
+                    eprintln!("Virtual camera stopped: {error}");
+                    self.output.camera = None;
+                }
+            }
+            if !self.output.capturing() {
+                if self.whisper_tap.is_some() {
+                    self.mix(frames)?;
+                }
+                return Ok(());
+            }
+            let (audio, tracks) =
+                self.mix_tracks(frames, self.project.output.record_audio_tracks)?;
+            let peak = self.project.auto_highlight.enabled.then(|| {
+                if self.output.streaming.encoder.is_some() {
+                    flat_audio::peak_db(&audio.stream)
+                } else if self.output.recording.encoder.is_none() {
+                    flat_audio::peak_db(&audio.record)
+                } else {
+                    tracks
+                        .iter()
+                        .map(|pcm| flat_audio::peak_db(pcm))
+                        .fold(flat_audio::SILENCE_DB, f32::max)
+                }
+            });
+            self.output.send(frame, audio, &tracks)?;
+            if let Some(db) = peak {
+                self.detect_highlight(db);
+            }
+            Ok(())
         });
         if let Err(error) = result {
             for sink in [&mut self.output.recording, &mut self.output.streaming] {
@@ -648,6 +738,78 @@ mod tests {
     }
 
     #[test]
+    fn six_track_recording_and_automatic_chat_marker() {
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("six.mkv");
+        let mut project = engine.get_project();
+        project.output = OutputConfig {
+            width: 160,
+            height: 90,
+            fps: 10,
+            encoder: VideoEncoderKind::X264,
+            record_format: RecordFormat::Mkv,
+            record_audio_tracks: 63,
+            ..Default::default()
+        };
+        project.audio_sources.clear();
+        project.auto_highlight.enabled = true;
+        project.auto_highlight.chat_rate_per_min = 2;
+        engine
+            .import_project_json(&project.to_json().unwrap())
+            .unwrap();
+        engine.simulate_comment();
+        engine.simulate_comment();
+        engine.start_recording(Some(path.clone())).unwrap();
+        for _ in 0..3 {
+            lock(&engine.scene).output_tick();
+        }
+        engine.stop_recording().unwrap();
+        let markers = engine.get_project().highlights;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].label, "Chat surge");
+        assert!(lock(&engine.scene)
+            .output
+            .marks
+            .contains_key(&markers[0].id));
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream_tags=title",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(
+            String::from_utf8(probe.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6"]
+        );
+    }
+
+    #[test]
+    fn virtual_camera_failure_leaves_studio_idle() {
+        let engine = StudioEngine::new();
+        assert!(engine
+            .start_virtual_camera(Some("/dev/video0/../null".into()))
+            .is_err());
+        let status = engine.get_output_stats();
+        assert!(!status.virtual_camera_live);
+        assert!(status.virtual_camera_device.is_none());
+        assert!(lock(&engine.worker).is_none());
+        engine.stop_virtual_camera().unwrap();
+    }
+
+    #[test]
     fn output_size_limit_matches_renderer() {
         let with_size = |width: u32, height: u32| OutputConfig {
             width,
@@ -696,7 +858,7 @@ mod tests {
             let output = &mut scene.output;
             output.prepare_highlight(&config, 15);
             let full_size = Frame::filled(config.width, config.height, fill);
-            output.send(full_size, audio.clone()).unwrap();
+            output.send(full_size, audio.clone(), &[]).unwrap();
             let (width, height) = output.highlight_size;
             assert_eq!(
                 output.highlight.as_ref().unwrap().expected_size(),
@@ -704,7 +866,7 @@ mod tests {
             );
             let buffered = Frame::filled(width, height, fill);
             for _ in 0..15 * config.fps {
-                output.send(buffered.clone(), audio.clone()).unwrap();
+                output.send(buffered.clone(), audio.clone(), &[]).unwrap();
             }
             let ring = output.highlight.as_ref().unwrap();
             assert_eq!(ring.len(), 900);

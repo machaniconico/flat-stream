@@ -1,7 +1,7 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
 import { defaultAudioSource, presetProject } from "./presets";
-import { assertUniqueFilterIds, clampCanvasSize, parseOutput, parseProject } from "./projectJson";
+import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -134,6 +134,7 @@ const emptyStats = (): OutputStats => ({
 export interface BrowserEngineOptions {
   now?: () => number;
   clip?: ClipSink;
+  onKeystroke?: (text: string) => void;
 }
 
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
@@ -190,7 +191,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   let replayBufferActive = false;
   let pausedAt: number | null = null;
-  const active = () => replayBufferActive || sinks.recording.stats.live || sinks.streaming.stats.live;
+  let virtualCameraDevice: string | null = null;
+  let lastTrigger: number | null = null;
+  let nextMarker = 0;
+  const arrivals: number[] = [];
+  const capturing = () => replayBufferActive || sinks.recording.stats.live || sinks.streaming.stats.live;
 
   const captureStatus = (): CaptureStatus => {
     const layers = project.slides.flatMap((slide) => slide.layers);
@@ -221,8 +226,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   };
 
   const requireIdle = () => {
-    if (active()) {
-      throw "Stop recording and streaming before changing the project or output format";
+    if (capturing() || virtualCameraDevice !== null) {
+      throw "Stop recording, streaming, virtual camera and replay before changing the project or output format";
     }
   };
 
@@ -235,6 +240,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     subtitleEnabled = true;
     liveSubtitle = initialSubtitle(next);
     marks.clear();
+    arrivals.length = 0;
+    lastTrigger = null;
     bufferedMs = 0;
     sinks.recording = { stats: emptyStats(), startedAt: 0 };
     sinks.streaming = { stats: emptyStats(), startedAt: 0 };
@@ -259,7 +266,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const start = (mode: "recording" | "streaming") => {
     if (sinks[mode].stats.live) throw "Output is already running";
     const at = now();
-    if (!active()) outputSince = at;
+    if (!capturing()) outputSince = at;
     sinks[mode] = { stats: { ...emptyStats(), live: true, started_at_ms: at }, startedAt: at };
     project.output[mode === "recording" ? "record_enabled" : "stream_enabled"] = true;
     return snapshot(sinks[mode]);
@@ -276,7 +283,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   };
 
   const freezeBufferIfIdle = () => {
-    if (!active() && outputSince !== null) {
+    if (!capturing() && outputSince !== null) {
       bufferedMs = Math.min(project.output.replay_buffer_seconds * 1000, bufferedMs + now() - outputSince);
       lastCapture = now();
       outputSince = null;
@@ -294,6 +301,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     const comment = clone(input);
     comment.timestamp_ms ||= Math.max(1, now() - started);
     project.comments.push(comment);
+    arrivals.push(now());
+    if (arrivals.length > 300) arrivals.shift();
     return clone(comment);
   };
 
@@ -320,6 +329,34 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     return { rms_db: sum("rms_db"), peak_db: sum("peak_db") };
   };
 
+  const routedToRecord = (source: AudioSourceConfig, mask = project.output.record_audio_tracks ?? 1) =>
+    source.buses.record && Boolean((source.record_tracks ?? 1) & mask);
+
+  // The output poll acts as the browser simulation's audio tick, even outside the mixer tab.
+  const detectHighlight = () => {
+    const cfg = project.auto_highlight;
+    const at = now();
+    if (!capturing() || !cfg?.enabled || highlightSeconds() <= 0 ||
+        (lastTrigger !== null && at - lastTrigger < cfg.cooldown_sec * 1000)) return;
+    const readings = project.audio_sources.map(meterFor);
+    const peak = (route: (source: AudioSourceConfig) => boolean) =>
+      busMeter(readings.filter((_, i) => route(project.audio_sources[i]!))).peak_db;
+    const db = sinks.streaming.stats.live ? peak((s) => s.buses.stream)
+      : sinks.recording.stats.live
+        ? Math.max(...[1, 2, 4, 8, 16, 32].filter((bit) => bit & (project.output.record_audio_tracks ?? 1))
+            .map((bit) => peak((s) => routedToRecord(s, bit))))
+        : peak((s) => routedToRecord(s));
+    const audio = Number.isFinite(db) && db >= cfg.audio_peak_db;
+    if (!audio && arrivals.filter((t) => t <= at && at - t < 60000).length < cfg.chat_rate_per_min) return;
+    lastTrigger = at;
+    let id: string;
+    do { id = `auto-${++nextMarker}`; } while (project.highlights.some((m) => m.id === id));
+    marks.set(id, at);
+    project.highlights.push({
+      id, timestamp_ms: at - started, label: audio ? "Audio peak" : "Chat surge", duration_ms: 0,
+    });
+  };
+
   // Tauri の invoke と同じく、すべて非同期で返しエラーは文字列で reject する
   const call = <T>(run: () => T): Promise<T> =>
     new Promise((resolve, reject) => {
@@ -332,6 +369,19 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   return {
     backend: "browser",
+    updateDirector: (config) => call(() => {
+      Object.assign(project, parseDirector(config));
+    }),
+    startVirtualCamera: (device) => call(() => {
+      if (virtualCameraDevice !== null) throw "Virtual camera is already running";
+      virtualCameraDevice = device ?? "/dev/video10";
+    }),
+    stopVirtualCamera: () => call(() => {
+      virtualCameraDevice = null;
+    }),
+    pushKeystroke: (text) => call(() => {
+      if (project.keystroke_overlay?.enabled) options.onKeystroke?.([...text.trim()].slice(0, 64).join(""));
+    }),
     getStudioMode: () => call(modeState),
     setStudioMode: (enabled) =>
       call(() => {
@@ -351,7 +401,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     getProject: () => call(() => clone(project)),
     applyPreset: (preset) => call(() => replaceProject(presetProject(preset))),
-    exportProjectJson: () => call(() => JSON.stringify(project, null, 2)),
+    exportProjectJson: () => call(() => serializeProject(project)),
     importProjectJson: (json) => call(() => replaceProject(parseProject(json))),
     selectSlide: (slideId) =>
       call(() => {
@@ -464,7 +514,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           meter: meterFor(source, index),
         }));
         const bus = (name: "monitor" | "stream" | "record") =>
-          busMeter(readings.filter((r) => r.source.buses[name]).map((r) => r.meter));
+          busMeter(readings.filter((r) => name === "record" ? routedToRecord(r.source) : r.source.buses[name]).map((r) => r.meter));
         return {
           sources: Object.fromEntries(readings.map((r) => [r.source.id, r.meter])),
           monitor: bus("monitor"),
@@ -529,7 +579,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     exportHighlightClip: async (path, vertical, markerId) => {
       if (!/\.mp4$/i.test(path)) throw "Select an output path ending in .mp4";
       if (highlightSeconds() <= 0) throw "The highlight buffer has no captured frames";
-      let endAt = active() ? now() : lastCapture;
+      let endAt = capturing() ? now() : lastCapture;
       let durationMs = project.output.replay_buffer_seconds * 1000;
       if (markerId !== null) {
         const marker = project.highlights.find((item) => item.id === markerId);
@@ -603,7 +653,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       pausedAt = null;
     }),
     startReplayBuffer: () => call(() => {
-      if (!active()) outputSince = now();
+      if (!capturing()) outputSince = now();
       replayBufferActive = true;
     }),
     stopReplayBuffer: () => call(() => {
@@ -620,18 +670,23 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     stopStreaming: () => call(() => stop("streaming")),
     getOutputStats: () =>
-      call(() => ({
-        recordingPaused: pausedAt !== null,
-        replayBufferActive,
-        activeEncoder: project.output.encoder === "auto" && (sinks.streaming.stats.live || sinks.recording.stats.live)
-          ? "x264" : project.output.encoder,
-        recording: snapshot(sinks.recording),
-        streaming: snapshot(sinks.streaming),
-        recordingError: null,
-        streamingError: null,
-        highlightSeconds: highlightSeconds(),
-        capture: captureStatus(),
-      })),
+      call(() => {
+        detectHighlight();
+        return {
+          virtualCameraLive: virtualCameraDevice !== null,
+          virtualCameraDevice,
+          recordingPaused: pausedAt !== null,
+          replayBufferActive,
+          activeEncoder: project.output.encoder === "auto" && (sinks.streaming.stats.live || sinks.recording.stats.live)
+            ? "x264" : project.output.encoder,
+          recording: snapshot(sinks.recording),
+          streaming: snapshot(sinks.streaming),
+          recordingError: null,
+          streamingError: null,
+          highlightSeconds: highlightSeconds(),
+          capture: captureStatus(),
+        };
+      }),
     getSystemCapabilities: () =>
       call(() => ({
         availableEncoders: ["x264"],

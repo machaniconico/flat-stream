@@ -827,6 +827,11 @@ impl BusRouting {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSourceConfig {
+    #[serde(
+        default = "default_record_tracks",
+        skip_serializing_if = "is_default_record_tracks"
+    )]
+    pub record_tracks: u8,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -884,6 +889,7 @@ fn default_limiter_enabled() -> bool {
 impl Default for AudioSourceConfig {
     fn default() -> Self {
         Self {
+            record_tracks: default_record_tracks(),
             id: String::new(),
             name: String::new(),
             app_name: None,
@@ -915,6 +921,7 @@ impl AudioSourceConfig {
     }
 
     pub fn sanitize(&mut self) {
+        self.record_tracks &= 0x3f;
         self.device_spec = self.device_spec.take().and_then(|mut spec| {
             spec.retain(|c| !c.is_control());
             let trimmed = spec.trim();
@@ -1107,6 +1114,11 @@ pub enum VideoEncoderKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OutputConfig {
+    #[serde(
+        default = "default_record_tracks",
+        skip_serializing_if = "is_default_record_tracks"
+    )]
+    pub record_audio_tracks: u8,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -1130,6 +1142,7 @@ const DEFAULT_ENCODER_PRESET: &str = "veryfast";
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
+            record_audio_tracks: default_record_tracks(),
             width: DEFAULT_CANVAS_WIDTH,
             height: DEFAULT_CANVAS_HEIGHT,
             fps: DEFAULT_FPS,
@@ -1154,6 +1167,7 @@ impl OutputConfig {
     pub fn sanitize(&mut self) {
         (self.width, self.height) = clamp_canvas_size(self.width, self.height);
         self.fps = self.fps.clamp(1, 240);
+        self.record_audio_tracks = (self.record_audio_tracks & 0x3f).max(1);
         self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
         self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);
         self.encoder_preset.make_ascii_lowercase();
@@ -1178,6 +1192,110 @@ impl OutputConfig {
     }
 }
 
+fn default_record_tracks() -> u8 {
+    1
+}
+
+fn is_default_record_tracks(mask: &u8) -> bool {
+    *mask == default_record_tracks()
+}
+
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SmartZoomConfig {
+    pub enabled: bool,
+    pub scale: f32,
+    pub focus_x: f32,
+    pub focus_y: f32,
+    pub smoothing: f32,
+}
+
+impl Default for SmartZoomConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scale: 2.0,
+            focus_x: 0.5,
+            focus_y: 0.5,
+            smoothing: 0.2,
+        }
+    }
+}
+
+impl SmartZoomConfig {
+    pub fn sanitize(&mut self) {
+        self.scale = finite_or(self.scale, 1.0).clamp(1.0, 3.0);
+        self.focus_x = finite_or(self.focus_x, 0.5).clamp(0.0, 1.0);
+        self.focus_y = finite_or(self.focus_y, 0.5).clamp(0.0, 1.0);
+        self.smoothing = finite_or(self.smoothing, 0.2).clamp(0.05, 1.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct KeystrokeOverlayConfig {
+    pub enabled: bool,
+    pub position: String,
+    pub font_size: u16,
+    pub fade_ms: u32,
+}
+
+impl Default for KeystrokeOverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            position: "bottom_center".into(),
+            font_size: 28,
+            fade_ms: 1500,
+        }
+    }
+}
+
+impl KeystrokeOverlayConfig {
+    pub fn sanitize(&mut self) {
+        if !matches!(
+            self.position.as_str(),
+            "bottom_left" | "bottom_center" | "bottom_right"
+        ) {
+            self.position = Self::default().position;
+        }
+        self.font_size = self.font_size.clamp(14, 48);
+        self.fade_ms = self.fade_ms.clamp(500, 5000);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AutoHighlightConfig {
+    pub enabled: bool,
+    pub audio_peak_db: f32,
+    pub chat_rate_per_min: u32,
+    pub cooldown_sec: u32,
+}
+
+impl Default for AutoHighlightConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            audio_peak_db: -6.0,
+            chat_rate_per_min: 12,
+            cooldown_sec: 30,
+        }
+    }
+}
+
+impl AutoHighlightConfig {
+    pub fn sanitize(&mut self) {
+        self.audio_peak_db = finite_or(self.audio_peak_db, -6.0).clamp(-30.0, 0.0);
+        self.chat_rate_per_min = self.chat_rate_per_min.clamp(1, 300);
+        self.cooldown_sec = self.cooldown_sec.clamp(5, 300);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Project {
@@ -1186,6 +1304,12 @@ pub struct Project {
     pub canvas_height: u32,
     pub slides: Vec<Slide>,
     pub audio_sources: Vec<AudioSourceConfig>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub smart_zoom: SmartZoomConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub keystroke_overlay: KeystrokeOverlayConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub auto_highlight: AutoHighlightConfig,
     pub output: OutputConfig,
     pub dual_canvas: DualCanvasConfig,
     pub comments: Vec<CommentItem>,
@@ -1202,6 +1326,9 @@ impl Default for Project {
             canvas_height: DEFAULT_CANVAS_HEIGHT,
             slides: Vec::new(),
             audio_sources: Vec::new(),
+            smart_zoom: SmartZoomConfig::default(),
+            keystroke_overlay: KeystrokeOverlayConfig::default(),
+            auto_highlight: AutoHighlightConfig::default(),
             output: OutputConfig::default(),
             dual_canvas: DualCanvasConfig::default(),
             comments: Vec::new(),
@@ -1241,6 +1368,9 @@ impl Project {
         for subtitle in &mut self.subtitles {
             subtitle.sanitize();
         }
+        self.smart_zoom.sanitize();
+        self.keystroke_overlay.sanitize();
+        self.auto_highlight.sanitize();
         self.output.sanitize();
         self.dual_canvas.sanitize();
     }

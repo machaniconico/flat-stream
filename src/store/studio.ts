@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
+import { parseDirector, serializeProject } from "../lib/projectJson";
 import { defaultAudioSource, emptyProject } from "../lib/presets";
 import {
   defaultTransform,
@@ -22,6 +23,8 @@ import type {
   AudioSourceKind,
   ChatConnectConfig,
   ChatStatus,
+  DirectorConfig,
+  Keystroke,
   DualCanvasConfig,
   Easing,
   StudioModeState,
@@ -66,6 +69,12 @@ export interface StudioState {
   subtitleEnabled: boolean;
   activeTopicId: string | null;
   completedTopicIds: string[];
+  keystroke: Keystroke | null;
+  pushKeystroke(text: string): Promise<void>;
+  toggleVirtualCamera(device?: string | null): Promise<void>;
+  updateSmartZoom(patch: Partial<DirectorConfig["smart_zoom"]>): void;
+  updateKeystrokeOverlay(patch: Partial<DirectorConfig["keystroke_overlay"]>): void;
+  updateAutoHighlight(patch: Partial<DirectorConfig["auto_highlight"]>): void;
   output: OutputStatus | null;
   recordingPath: string | null;
   capabilities: SystemCapabilities | null;
@@ -81,6 +90,7 @@ export interface StudioState {
   videoTargets: VideoCaptureTarget[];
   audioTargets: AudioCaptureTarget[];
   pending: {
+    virtualCamera: boolean;
     studio: boolean;
     replay: boolean;
     recording: boolean;
@@ -200,6 +210,7 @@ const latestMove = new Map<string, number>();
 // commitRect のスナップ応答待ち中に直接編集が入ったら、古いスナップ結果で上書きしない
 let layerEditSeq = 0;
 // 状態取得の世代。操作の前後で進め、操作より古い応答で状態を巻き戻さない
+let outputSeq = 0;
 let chatSeq = 0;
 let whisperSeq = 0;
 let targetSeq = 0;
@@ -231,6 +242,7 @@ const initialData = () => ({
   subtitleEnabled: true,
   activeTopicId: null,
   completedTopicIds: [] as string[],
+  keystroke: null,
   output: null,
   recordingPath: null,
   capabilities: null,
@@ -244,6 +256,7 @@ const initialData = () => ({
   videoTargets: [] as VideoCaptureTarget[],
   audioTargets: [] as AudioCaptureTarget[],
   pending: {
+    virtualCamera: false,
     studio: false,
     replay: false,
     recording: false,
@@ -312,8 +325,10 @@ export function programSlide(state: StudioState, now = performance.now()) {
   return { slide, interpolating: false };
 }
 
-export const isOnAir = (output: OutputStatus | null) =>
+export const isCapturing = (output: OutputStatus | null) =>
   Boolean(output?.recording.live || output?.streaming.live || output?.replayBufferActive);
+
+export const isOnAir = (output: OutputStatus | null) => isCapturing(output) || !!output?.virtualCameraLive;
 
 /** チャット接続中か文字起こし中、または取り込みの再試行が残っている間は、エンジン側で増える内容を取り込み続ける */
 export const needsLivePolling = (
@@ -467,7 +482,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
   const restore = async (from: Snapshot[], to: Snapshot[]) => {
     const { pending, output } = get();
-    if (pending.project || pending.recording || pending.streaming || pending.replay || isOnAir(output)) return;
+    if (pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || isOnAir(output)) return;
     const target = from.pop();
     if (!target) return;
     to.push(snapshot());
@@ -548,6 +563,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     subtitleBeforeClear = null;
     set((s) => ({
       project,
+      keystroke: null,
       currentSlideId: project.slides[0]?.id ?? "",
       programTransition: null,
       studioMode: s.studioMode.enabled ? {
@@ -572,7 +588,7 @@ export const useStudio = create<StudioState>()((set, get) => {
   const setPending = (key: keyof StudioState["pending"], value: boolean) =>
     set((s) => ({ pending: { ...s.pending, [key]: value } }));
 
-  const changeOutput = async (key: "recording" | "replay", run: () => Promise<void>) => {
+  const changeOutput = async (key: "recording" | "replay" | "virtualCamera", run: () => Promise<void>) => {
     if (get().pending[key]) return;
     setPending(key, true);
     try {
@@ -583,6 +599,33 @@ export const useStudio = create<StudioState>()((set, get) => {
       await get().pollOutput();
       setPending(key, false);
     }
+  };
+
+  const updateDirector = <K extends keyof DirectorConfig>(key: K, patch: Partial<DirectorConfig[K]>) => {
+    const { project, pending, output, studioMode } = get();
+    if (pending.project) return;
+    if (!api().updateDirector && (isOnAir(output) || studioMode.enabled || pending.studio)) {
+      notify("info", "出力とスタジオモードを停止してから変更してください");
+      return;
+    }
+    const config = parseDirector({ ...project, [key]: { ...project[key], ...patch } });
+    patchProject(() => config);
+    if (!config.keystroke_overlay.enabled) set({ keystroke: null });
+    coalesced("director", "解説設定の更新に失敗しました", async () => {
+      const engine = api();
+      if (engine.updateDirector) return engine.updateDirector(config);
+      // Tauri has no per-director command. Merge into the latest engine snapshot
+      // so pending slide/audio edits and live comments survive the round trip.
+      const snapshot = await engine.getProject();
+      const { currentSlideId, activeTopicId, subtitleEnabled, subtitle } = get();
+      await engine.importProjectJson(serializeProject({ ...snapshot, ...config }));
+      clearClipFrames();
+      if (currentSlideId && snapshot.slides[0]?.id !== currentSlideId) await engine.selectSlide(currentSlideId);
+      if (activeTopicId) await engine.setActiveTopic(activeTopicId);
+      if (!subtitleEnabled) await engine.toggleSubtitleOverlay(false);
+      if (subtitle.state === "cleared") await engine.clearSubtitle();
+      await get().pollOutput();
+    });
   };
 
   const sendDualCanvas = (patch: (config: DualCanvasConfig) => DualCanvasConfig) => {
@@ -725,7 +768,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     async applyPreset(preset) {
       if (isOnAir(get().output)) {
-        notify("error", "録画・配信を停止してからプリセットを切り替えてください");
+        notify("error", "録画・配信・仮想カメラ・リプレイを停止してからプリセットを切り替えてください");
         return;
       }
       setPending("project", true);
@@ -758,7 +801,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async importJson(json, success) {
-      if (isOnAir(get().output)) return "録画・配信を停止してから読み込んでください";
+      if (isOnAir(get().output)) return "録画・配信・仮想カメラ・リプレイを停止してから読み込んでください";
       setPending("project", true);
       try {
         const project = await switchProject(() => api().importProjectJson(json));
@@ -1258,7 +1301,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         }),
       );
       if (marker) {
-        patchProject((p) => ({ highlights: [...p.highlights, marker] }));
+        patchProject((p) => ({ highlights: appendNew(p.highlights, [marker]) }));
         notify("success", `マーカー「${marker.label}」を打ちました`);
       }
     },
@@ -1356,6 +1399,22 @@ export const useStudio = create<StudioState>()((set, get) => {
       sendDualCanvas((config) => ({ ...config, auto_reframe }));
     },
 
+    updateSmartZoom: (patch) => updateDirector("smart_zoom", patch),
+    updateKeystrokeOverlay: (patch) => updateDirector("keystroke_overlay", patch),
+    updateAutoHighlight: (patch) => updateDirector("auto_highlight", patch),
+    toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", () =>
+      get().output?.virtualCameraLive ? api().stopVirtualCamera() : api().startVirtualCamera(device)),
+    async pushKeystroke(text) {
+      if (!get().project.keystroke_overlay?.enabled) return;
+      const value = [...text.trim()].slice(0, 64).join("");
+      set({ keystroke: value ? { text: value, timestamp: Date.now() } : null });
+      try {
+        await api().pushKeystroke(value);
+      } catch (error) {
+        notify("error", `キー表示に失敗しました: ${String(error)}`);
+      }
+    },
+
     pauseRecording: () => changeOutput("recording", () => api().pauseRecording()),
     resumeRecording: () => changeOutput("recording", () => api().resumeRecording()),
     startReplayBuffer: () => changeOutput("replay", () => api().startReplayBuffer()),
@@ -1441,14 +1500,25 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     async pollOutput() {
       try {
+        const epoch = projectEpoch;
+        const seq = ++outputSeq;
         const before = get().output;
         const output = await api().getOutputStats();
+        if (epoch !== projectEpoch || seq !== outputSeq) return;
         set({ output });
         if (output.recordingError && output.recordingError !== before?.recordingError) {
           notify("error", `録画が中断しました: ${output.recordingError}`);
         }
         if (output.streamingError && output.streamingError !== before?.streamingError) {
           notify("error", `配信が中断しました: ${output.streamingError}`);
+        }
+        if (get().project.auto_highlight?.enabled && (isCapturing(output) || isCapturing(before))) {
+          const { highlights } = await api().getProject();
+          if (epoch !== projectEpoch) return;
+          const current = get().project.highlights;
+          if (appendNew(current, highlights) !== current) {
+            patchProject((p) => ({ highlights: mergeOrdered(p.highlights, highlights) }));
+          }
         }
       } catch {
         // 次の周期で再試行する

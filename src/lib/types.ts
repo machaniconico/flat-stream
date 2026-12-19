@@ -86,6 +86,7 @@ export type BusName = "monitor" | "stream" | "record";
 export type BusRouting = Record<BusName, boolean>;
 
 export interface AudioSourceConfig {
+  record_tracks?: number;
   id: string;
   name: string;
   app_name: string | null;
@@ -165,6 +166,7 @@ export const RECORD_FORMATS = ["mp4", "mkv", "webm", "flv"] as const;
 export type RecordFormat = (typeof RECORD_FORMATS)[number];
 
 export interface OutputConfig {
+  record_audio_tracks?: number;
   record_format: RecordFormat;
   keyframe_interval_secs: number;
   replay_buffer_seconds: number;
@@ -183,7 +185,35 @@ export interface OutputConfig {
   rtmp_url: string | null;
 }
 
+export interface SmartZoomConfig {
+  enabled: boolean;
+  scale: number;
+  focus_x: number;
+  focus_y: number;
+  smoothing: number;
+}
+
+export interface KeystrokeOverlayConfig {
+  enabled: boolean;
+  position: "bottom_left" | "bottom_center" | "bottom_right";
+  font_size: number;
+  fade_ms: number;
+}
+
+export interface AutoHighlightConfig {
+  enabled: boolean;
+  audio_peak_db: number;
+  chat_rate_per_min: number;
+  cooldown_sec: number;
+}
+
+export type DirectorConfig = Required<Pick<Project, "smart_zoom" | "keystroke_overlay" | "auto_highlight">>;
+export interface Keystroke { text: string; timestamp: number }
+
 export interface Project {
+  smart_zoom?: SmartZoomConfig;
+  keystroke_overlay?: KeystrokeOverlayConfig;
+  auto_highlight?: AutoHighlightConfig;
   name: string;
   canvas_width: number;
   canvas_height: number;
@@ -268,6 +298,8 @@ export interface CaptureStatus {
 
 /** OutputStatus / SystemCapabilities は Rust 側で camelCase */
 export interface OutputStatus {
+  virtualCameraLive?: boolean;
+  virtualCameraDevice?: string | null;
   recordingPaused: boolean;
   replayBufferActive: boolean;
   activeEncoder: VideoEncoderKind;

@@ -1,4 +1,4 @@
-import { Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, Square } from "lucide-react";
+import { Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
@@ -36,8 +36,11 @@ export function TopBar() {
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
   const streaming = output?.streaming.live ?? false;
+  const virtualCameraLive = output?.virtualCameraLive ?? false;
+  const simulated = useStudio((s) => s.api.backend === "browser");
   const onAir = isOnAir(output);
-  const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || onAir;
+  const liveReason = virtualCameraLive ? "仮想カメラ出力中" : "録画・配信・リプレイ中";
+  const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || onAir;
   const canUndo = useStudio((s) => s.canUndo);
   const canRedo = useStudio((s) => s.canRedo);
   const bindings = loadHotkeys();
@@ -66,13 +69,13 @@ export function TopBar() {
       </div>
       <div className="flex gap-1">
         <button className="btn btn-icon btn-quiet" aria-label="編集を元に戻す"
-          title={onAir ? "録画・配信・リプレイ中は元に戻すを使えません" : `元に戻す ${bindings.undo}`.trim()} disabled={!canUndo || historyBlocked}
+          title={onAir ? `${liveReason}は元に戻すを使えません` : `元に戻す ${bindings.undo}`.trim()} disabled={!canUndo || historyBlocked}
           onClick={() => void useStudio.getState().undo()}><Undo2 size={15} /></button>
         <button className="btn btn-icon btn-quiet" aria-label="編集をやり直す"
-          title={onAir ? "録画・配信・リプレイ中はやり直すを使えません" : `やり直す ${bindings.redo}`.trim()} disabled={!canRedo || historyBlocked}
+          title={onAir ? `${liveReason}はやり直すを使えません` : `やり直す ${bindings.redo}`.trim()} disabled={!canRedo || historyBlocked}
           onClick={() => void useStudio.getState().redo()}><Redo2 size={15} /></button>
       </div>
-      <span title={onAir ? "録画・配信・リプレイ中はプリセットを切り替えられません" : undefined}>
+      <span title={onAir ? `${liveReason}はプリセットを切り替えられません` : undefined}>
         <Segmented
           label="プリセット"
           value={PRESETS.find((p) => p.name === name)?.value ?? null}
@@ -107,6 +110,13 @@ export function TopBar() {
         AI字幕 {subtitleEnabled ? "ON" : "OFF"}
       </button>
 
+      <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
+        className="btn aria-pressed:border-mon aria-pressed:bg-mon/10 pointer-coarse:min-h-11"
+        disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
+        onClick={() => void useStudio.getState().toggleVirtualCamera()}>
+        <Video size={15} aria-hidden />
+        仮想カメラ{simulated && "（デモ）"} {pending.virtualCamera ? "処理中…" : virtualCameraLive ? "ON" : "OFF"}
+      </button>
       <div className="ml-auto flex flex-wrap items-center gap-2">
         <button type="button" className="btn btn-quiet" onClick={() => setModal("collections")}>
           <Library size={15} />コレクション

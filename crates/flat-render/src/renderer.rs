@@ -358,7 +358,9 @@ impl Renderer for SoftwareRenderer {
         } else {
             project.canvas_height
         };
-        self.render_internal(slide, width, height, Self::identity_mapping(), None)
+        let mut frame = self.render_internal(slide, width, height, Self::identity_mapping(), None)?;
+        apply_smart_zoom(&mut frame, &project.smart_zoom);
+        Ok(frame)
     }
 
     fn render_dual(&self, project: &Project, slide_index: usize) -> Result<DualFrames, RenderError> {
@@ -388,20 +390,22 @@ impl Renderer for SoftwareRenderer {
             portrait_spec.height,
             auto_reframe,
         );
-        let landscape = self.render_internal(
+        let mut landscape = self.render_internal(
             slide,
             landscape_spec.width,
             landscape_spec.height,
             landscape_map,
             None,
         )?;
-        let portrait = self.render_internal(
+        let mut portrait = self.render_internal(
             slide,
             portrait_spec.width,
             portrait_spec.height,
             portrait_map,
             None,
         )?;
+        apply_smart_zoom(&mut landscape, &project.smart_zoom);
+        apply_smart_zoom(&mut portrait, &project.smart_zoom);
         Ok(DualFrames {
             landscape,
             portrait,
@@ -773,4 +777,123 @@ fn external_frames_override_media_and_browser_cards() {
     frames.insert("layer".into(), input);
     assert_eq!(render(media(true), &frames).pixel(100, 60), Some(color));
     assert_eq!(render(browser, &frames).pixel(100, 60), Some(color));
+}
+
+/// Sample a viewport from the enlarged canvas without allocating that canvas.
+pub fn apply_smart_zoom(frame: &mut Frame, zoom: &flat_core::SmartZoomConfig) {
+    let mut zoom = *zoom;
+    zoom.sanitize();
+    if !zoom.enabled || zoom.scale <= 1.01 || !frame.is_valid() {
+        return;
+    }
+    let axis = |size: u32, focus: f32| {
+        let scaled = (size as f32 * zoom.scale).round() as u32;
+        let origin = (focus * scaled as f32 - size as f32 / 2.0)
+            .round()
+            .clamp(0.0, (scaled - size) as f32) as u32;
+        (scaled, origin)
+    };
+    let (width, x) = axis(frame.width, zoom.focus_x);
+    let (height, y) = axis(frame.height, zoom.focus_y);
+    *frame = frame.cover_resize_region(width, height, x, y, frame.width, frame.height);
+}
+
+pub fn draw_keystroke_hud(frame: &mut Frame, text: &str, cfg: &flat_core::KeystrokeOverlayConfig) {
+    draw_keystroke_hud_at(frame, text, cfg, 0);
+}
+
+pub fn draw_keystroke_hud_at(
+    frame: &mut Frame,
+    text: &str,
+    cfg: &flat_core::KeystrokeOverlayConfig,
+    elapsed_ms: u64,
+) {
+    let duration = u64::from(cfg.fade_ms.clamp(500, 5000));
+    if !cfg.enabled || elapsed_ms >= duration || !frame.is_valid() {
+        return;
+    }
+    let text: String = text
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    let opacity = ((duration - elapsed_ms) as f32 * 3.0 / duration as f32).min(1.0);
+    let scale = fit_text_scale(
+        &text,
+        frame.width.saturating_sub(48),
+        u32::from(cfg.font_size.clamp(14, 48)).div_ceil(8),
+    );
+    let (tw, th) = frame.text_size(&text, scale);
+    let width = tw + 24;
+    let height = th + 16;
+    let space = frame.width.saturating_sub(width);
+    let x = match cfg.position.as_str() {
+        "bottom_left" => 12.min(space / 2),
+        "bottom_right" => space - 12.min(space / 2),
+        _ => space / 2,
+    };
+    let y = frame.height.saturating_sub(height + 12);
+    frame.fill_rounded_rect(
+        x as f32,
+        y as f32,
+        width as f32,
+        height as f32,
+        9.0,
+        [16, 20, 28, 220],
+        opacity,
+    );
+    frame.draw_text(&text, x as i32 + 12, y as i32 + 8, scale, [255; 4], opacity);
+}
+
+#[test]
+fn zoom_edges_and_single_pixel() {
+    let mut src = Frame::new(6, 6);
+    src.set_pixel(0, 0, [1; 4]);
+    src.set_pixel(5, 5, [2; 4]);
+    let mut zoom = flat_core::SmartZoomConfig {
+        enabled: true,
+        scale: 1.0,
+        ..Default::default()
+    };
+    let mut frame = src.clone();
+    apply_smart_zoom(&mut frame, &zoom);
+    assert_eq!(frame, src);
+    zoom.scale = 3.0;
+    for (focus, pixel, expected) in [(0.0, 2, 1), (1.0, 3, 2)] {
+        zoom.focus_x = focus;
+        zoom.focus_y = focus;
+        let mut frame = src.clone();
+        apply_smart_zoom(&mut frame, &zoom);
+        assert_eq!(frame.pixel(pixel, pixel), Some([expected; 4]));
+        let mut tiny = Frame::filled(1, 1, [7; 4]);
+        apply_smart_zoom(&mut tiny, &zoom);
+        assert_eq!(tiny.pixel(0, 0), Some([7; 4]));
+    }
+}
+
+#[test]
+fn hud_position_and_expiry() {
+    let mut cfg = flat_core::KeystrokeOverlayConfig::default();
+    let blank = Frame::new(360, 100);
+    let mut frame = blank.clone();
+    draw_keystroke_hud(&mut frame, "A", &cfg);
+    assert_eq!(frame, blank);
+    cfg.enabled = true;
+    draw_keystroke_hud_at(&mut frame, "A", &cfg, 5000);
+    assert_eq!(frame, blank);
+    for (position, x) in [
+        ("bottom_left", 32),
+        ("bottom_center", 180),
+        ("bottom_right", 328),
+    ] {
+        cfg.position = position.into();
+        let mut frame = blank.clone();
+        draw_keystroke_hud(&mut frame, "A", &cfg);
+        assert!(frame.pixel(x, 60).unwrap()[3] > 0);
+        assert!(frame.data.chunks_exact(4).any(|p| p == [255; 4]));
+    }
 }

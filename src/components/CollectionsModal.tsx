@@ -55,7 +55,7 @@ export function CollectionsModal({ onClose }: { onClose: () => void }) {
             {names.includes(name) ? "上書き保存" : "現在の設定を保存"}
           </button>
         </form>
-        {live ? <p className="text-warn">切替には録画・配信・リプレイを停止してください。</p> :
+        {live ? <p className="text-warn">切替には録画・配信・仮想カメラ・リプレイを停止してください。</p> :
           names.length > 0 && <p className="text-muted">切り替えると現在の未保存の変更は失われます。</p>}
         {error && <p role="alert" className="break-words text-warn">{error}</p>}
         <p role="status" className="break-words text-muted">{busy ? "処理中…" : message}</p>

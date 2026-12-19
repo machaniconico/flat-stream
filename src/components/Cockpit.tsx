@@ -3,8 +3,9 @@ import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Plus, Smartp
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { formatClock } from "../lib/format";
 import type { ChatPlatform, WhisperMode } from "../lib/types";
-import { useStudio } from "../store/studio";
-import { Disclosure, Segmented, StatusPill } from "./ui";
+import { defaultDirector } from "../lib/presets";
+import { isOnAir, useStudio } from "../store/studio";
+import { Disclosure, NumberField, Slider, Segmented, StatusPill } from "./ui";
 
 const PLATFORMS: { value: ChatPlatform; label: string }[] = [
   { value: "twitch", label: "Twitch" },
@@ -566,9 +567,68 @@ function Highlights() {
   );
 }
 
+const defaults = defaultDirector();
+
+function Director() {
+  const zoom = useStudio((s) => s.project.smart_zoom ?? defaults.smart_zoom);
+  const hud = useStudio((s) => s.project.keystroke_overlay ?? defaults.keystroke_overlay);
+  const auto = useStudio((s) => s.project.auto_highlight ?? defaults.auto_highlight);
+  const locked = useStudio((s) => !s.api.updateDirector && (isOnAir(s.output) || s.studioMode.enabled || s.pending.studio));
+  const busy = useStudio((s) => s.pending.project);
+  const { updateSmartZoom, updateKeystrokeOverlay, updateAutoHighlight } = useStudio.getState();
+  const count = [zoom, hud, auto].filter((c) => c.enabled).length;
+  return (
+    <div className="p-3">
+      <Disclosure title="解説・AI ディレクター"
+        status={<StatusPill tone={count ? "on" : "idle"}>{count ? `${count} 件 ON` : "OFF"}</StatusPill>}>
+        {locked && <p className="mb-2 text-warn">出力とスタジオモードを停止すると変更できます。</p>}
+        <fieldset disabled={busy || locked}
+          className="min-w-0 space-y-2 disabled:opacity-60 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_input]:min-h-11">
+          <label className="flex min-h-8 items-center gap-2 font-medium pointer-coarse:min-h-11">
+            <input type="checkbox" checked={zoom.enabled}
+              onChange={(e) => updateSmartZoom({ enabled: e.target.checked })} />
+            スマートズーム
+          </label>
+          <Slider label="倍率" min={1} max={3} step={0.1} value={zoom.scale}
+            display={`${zoom.scale.toFixed(1)}×`} onChange={(scale) => updateSmartZoom({ scale })} />
+          <div className="grid grid-cols-2 gap-3">
+            {(["focus_x", "focus_y"] as const).map((axis) => (
+              <Slider key={axis} label={axis === "focus_x" ? "フォーカス X" : "フォーカス Y"}
+                min={0} max={1} step={0.01} value={zoom[axis]} display={`${Math.round(zoom[axis] * 100)}%`}
+                onChange={(value) => updateSmartZoom({ [axis]: value })} />
+            ))}
+          </div>
+          <label className="flex min-h-8 items-center gap-2 border-t border-line pt-2 font-medium pointer-coarse:min-h-11">
+            <input type="checkbox" checked={hud.enabled}
+              onChange={(e) => updateKeystrokeOverlay({ enabled: e.target.checked })} />
+            キーストローク表示 HUD
+          </label>
+          <p className="text-xs text-muted">入力欄以外で押したキーを映像に表示します。</p>
+          <Segmented label="HUD 配置" value={hud.position} onChange={(position) => updateKeystrokeOverlay({ position })}
+            options={[{ value: "bottom_left", label: "左下" }, { value: "bottom_center", label: "中央下" },
+              { value: "bottom_right", label: "右下" }]} />
+          <label className="flex min-h-8 items-center gap-2 border-t border-line pt-2 font-medium pointer-coarse:min-h-11">
+            <input type="checkbox" checked={auto.enabled}
+              onChange={(e) => updateAutoHighlight({ enabled: e.target.checked })} />
+            自動ハイライト検知
+          </label>
+          <p className="text-xs text-muted">録画・配信・リプレイ中にどちらかの閾値に達するとマーカーを追加します。検知間隔は最低 {auto.cooldown_sec} 秒です。</p>
+          <div className="grid grid-cols-2 gap-2">
+            <NumberField label="音声ピーク (dB)" min={-30} max={0} value={auto.audio_peak_db}
+              onCommit={(audio_peak_db) => updateAutoHighlight({ audio_peak_db })} />
+            <NumberField label="チャット急増 (件/分)" min={1} max={300} value={auto.chat_rate_per_min}
+              onCommit={(chat_rate_per_min) => updateAutoHighlight({ chat_rate_per_min })} />
+          </div>
+        </fieldset>
+      </Disclosure>
+    </div>
+  );
+}
+
 export function Cockpit() {
   return (
     <div>
+      <Director />
       <Comments />
       <SubtitleForm />
       <Topics />

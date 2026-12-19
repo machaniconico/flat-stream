@@ -119,6 +119,9 @@ pub(crate) struct StudioState {
     active_topic: Option<String>,
     subtitle_overlay: bool,
     subtitle: SubtitleDisplay,
+    keystroke: Option<(String, Instant)>,
+    detector: flat_core::HighlightDetector,
+    recent_chat: Vec<u64>,
     started: Instant,
     next_id: u64,
     pub(crate) output: OutputPipeline,
@@ -165,6 +168,9 @@ impl StudioEngine {
             subtitle_overlay: true,
             subtitle: SubtitleDisplay::Slide,
             started: Instant::now(),
+            keystroke: None,
+            detector: Default::default(),
+            recent_chat: Vec::new(),
             next_id: 0,
             output: OutputPipeline::default(),
         };
@@ -496,7 +502,7 @@ impl StudioEngine {
 
     pub fn poll_audio_meters(&self) -> StudioResult<AudioMeters> {
         let mut scene = lock(&self.scene);
-        if !scene.output.active() && scene.whisper_tap.is_none() {
+        if !scene.output.capturing() && scene.whisper_tap.is_none() {
             let frames = scene.mixer.sample_rate() / 50;
             scene.mix(frames as usize)?;
         }
@@ -541,6 +547,12 @@ impl StudioEngine {
 
     pub fn get_chat_status(&self) -> ChatStatus {
         lock(&self.chat).status()
+    }
+
+    pub fn push_keystroke(&self, text: String) {
+        let mut scene = lock(&self.scene);
+        scene.keystroke = (scene.project.keystroke_overlay.enabled && !text.trim().is_empty())
+            .then(|| (text.chars().take(64).collect(), Instant::now()));
     }
 
     pub fn add_comment(&self, comment: CommentItem) -> StudioResult<CommentItem> {
@@ -705,6 +717,9 @@ impl StudioState {
             .map_or(SubtitleDisplay::Slide, SubtitleDisplay::Live);
         project.output.record_enabled = false;
         project.output.stream_enabled = false;
+        self.keystroke = None;
+        self.detector = Default::default();
+        self.recent_chat.clear();
         self.output = OutputPipeline::default();
         self.project = project;
         Ok(())
@@ -713,7 +728,7 @@ impl StudioState {
     fn require_idle(&self) -> StudioResult<()> {
         if self.output.active() {
             return Err(
-                "Stop recording and streaming and disable replay before changing the project or output format".into(),
+                "Stop recording, streaming, virtual camera and replay before changing the project or output format".into(),
             );
         }
         Ok(())
@@ -919,7 +934,7 @@ impl StudioState {
             }
         }
         let project = &self.project;
-        let frame = self
+        let mut frame = self
             .renderer
             .render_canvas(
                 &slide,
@@ -929,6 +944,16 @@ impl StudioState {
                 &frames,
             )
             .map_err(err)?;
+        flat_render::apply_smart_zoom(&mut frame, &project.smart_zoom);
+        if let Some((text, start)) = &self.keystroke {
+            let elapsed = start.elapsed().as_millis() as u64;
+            let cfg = &project.keystroke_overlay;
+            if elapsed >= u64::from(cfg.fade_ms) {
+                self.keystroke = None;
+            } else {
+                flat_render::draw_keystroke_hud_at(&mut frame, text, cfg, elapsed);
+            }
+        }
         Ok((frame, interpolating))
     }
 
@@ -1032,12 +1057,27 @@ impl StudioState {
     }
 
     pub(crate) fn mix(&mut self, frames: usize) -> StudioResult<BusOutputs> {
+        self.mix_tracks(frames, 0).map(|(buses, _)| buses)
+    }
+
+    pub(crate) fn mix_tracks(
+        &mut self,
+        frames: usize,
+        mask: u8,
+    ) -> StudioResult<(BusOutputs, Vec<Vec<f32>>)> {
         let inputs = self
             .audio_sources
             .iter_mut()
             .map(|(id, source)| Ok((id.clone(), source.samples(&self.capture_devices, frames).map_err(err)?)))
             .collect::<StudioResult<HashMap<_, _>>>()?;
-        let mut buses = self.mixer.mix_named(&inputs).map_err(err)?;
+        let entries: Vec<_> = inputs
+            .iter()
+            .map(|(id, pcm)| (id.as_str(), pcm.as_slice()))
+            .collect();
+        let (mut buses, mut tracks) = self
+            .mixer
+            .mix_with_record_tracks(&entries, mask)
+            .map_err(err)?;
         let samples = frames * self.mixer.channels() as usize;
         for bus in AudioBus::ALL {
             buses.bus_mut(bus).resize(samples, 0.0);
@@ -1061,7 +1101,40 @@ impl StudioState {
                 self.started.elapsed().as_millis() as u64,
             );
         }
-        Ok(buses)
+        for track in &mut tracks {
+            track.resize(samples, 0.0);
+        }
+        Ok((buses, tracks))
+    }
+
+    pub(crate) fn detect_highlight(&mut self, peak_db: f32) {
+        let now = self.started.elapsed().as_millis() as u64;
+        let Some(trigger) = self.detector.evaluate(
+            now,
+            peak_db,
+            &self.recent_chat,
+            &self.project.auto_highlight,
+        ) else {
+            return;
+        };
+        let id = loop {
+            self.next_id += 1;
+            let id = format!("auto-{}", self.next_id);
+            if !self.project.highlights.iter().any(|marker| marker.id == id) {
+                break id;
+            }
+        };
+        let label = match trigger {
+            flat_core::HighlightTrigger::AudioPeak => "Audio peak",
+            flat_core::HighlightTrigger::ChatSurge => "Chat surge",
+        };
+        self.output.mark(&id);
+        self.project.highlights.push(HighlightMarker {
+            id,
+            timestamp_ms: now,
+            label: label.into(),
+            duration_ms: 0,
+        });
     }
 
     pub(crate) fn add_comment(&mut self, mut comment: CommentItem) -> StudioResult<CommentItem> {
@@ -1076,6 +1149,12 @@ impl StudioState {
         if comment.timestamp_ms == 0 {
             comment.timestamp_ms = self.started.elapsed().as_millis() as u64;
         }
+        // Arrival times share the detector clock even when a provider sends epoch timestamps.
+        if self.recent_chat.len() == 300 {
+            self.recent_chat.remove(0);
+        }
+        self.recent_chat
+            .push(self.started.elapsed().as_millis() as u64);
         self.project.comments.push(comment.clone());
         Ok(comment)
     }

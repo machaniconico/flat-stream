@@ -2,6 +2,7 @@ pub mod ffmpeg;
 pub mod highlight;
 pub mod rtmp;
 pub mod stats;
+pub mod virtual_cam;
 
 pub use ffmpeg::{
     detect_available_encoders, parse_available_encoders, resolve_encoder, FfmpegConfig,
@@ -10,6 +11,10 @@ pub use ffmpeg::{
 pub use highlight::{ClipOrientation, ExportInfo, HighlightRingBuffer};
 pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
 pub use stats::OutputStats;
+pub use virtual_cam::{
+    build_virtual_camera_args, validate_virtual_camera_device, VirtualCameraConfig,
+    VirtualCameraOutput,
+};
 
 use thiserror::Error;
 

@@ -13,6 +13,8 @@ export function StatusBar() {
     ? "VP9" : (output?.activeEncoder ?? config.encoder).toUpperCase();
   return (
     <footer aria-label="出力ステータス" className="num flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-3 py-1.5 text-xs text-muted">
+      {output?.virtualCameraLive && <span role="status" title={output.virtualCameraDevice ?? undefined}
+        className="rounded border border-mon px-1.5 font-semibold text-mon">VCAM</span>}
       {live?.live && <span className="font-semibold text-live">LIVE {formatClock(live.elapsed_ms)}</span>}
       {rec?.live && <span className={output?.recordingPaused ? "text-warn" : "text-rec"}>
         {output?.recordingPaused ? "PAUSED" : "REC"} {formatClock(rec.elapsed_ms)}

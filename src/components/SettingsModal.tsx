@@ -3,7 +3,7 @@ import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
 import { RECORD_FORMATS, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
-import { Modal, NumberField, Segmented } from "./ui";
+import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
 const sections = ["出力", "映像", "リプレイ", "一般", "ホットキー"] as const;
 const resolutions = ["1920x1080", "1280x720", "2560x1440", "3840x2160"];
@@ -85,6 +85,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </select>
           </label>
           {config.record_format === "webm" && <p className="col-span-2 text-muted">WebM 録画は VP9 / Opus を使用します。上の設定は配信に適用されます。</p>}
+          <RecordingTracks output mask={config.record_audio_tracks}
+            onChange={(record_audio_tracks) => patch({ record_audio_tracks })} />
           <NumberField label="映像ビットレート (kbps)" value={config.video_bitrate_kbps} min={100} max={200000}
             onCommit={(v) => patch({ video_bitrate_kbps: Math.round(v) })} />
           <NumberField label="音声ビットレート (kbps)" value={config.audio_bitrate_kbps} min={16} max={2048}
@@ -119,7 +121,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           デュアルキャンバスの自動リフレーム
         </label>}
       </fieldset>
-      {active && <p className="mb-3 text-warn">変更するには録画・配信・リプレイを停止してください。</p>}
+      {active && <p className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
       {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3">
         <button className="btn" disabled={busy} onClick={onClose}>キャンセル</button>

@@ -8,7 +8,10 @@ pub use frame::{
     canvas_size_supported, parse_color, Frame, MAX_BLUR_DIM, MAX_BLUR_PIXELS, MAX_BLUR_RADIUS,
     MAX_CANVAS_LONG_SIDE, MAX_CANVAS_SHORT_SIDE,
 };
-pub use renderer::{fit_text_scale, Renderer, SoftwareRenderer};
+pub use renderer::{
+    apply_smart_zoom, draw_keystroke_hud, draw_keystroke_hud_at, fit_text_scale, Renderer,
+    SoftwareRenderer,
+};
 
 use thiserror::Error;
 

@@ -1,6 +1,7 @@
 // Canvas 2D コンポジタ。座標変換とレイヤー順は flat-render に合わせる。
 import {
   canvasMapping,
+  clamp,
   isPrivacyLayer,
   privacyPriority,
   resolveOverlays,
@@ -9,7 +10,7 @@ import {
   type SubtitleDisplay,
 } from "./scene";
 import { filterPixels } from "./filters";
-import type { Layer, Project, Rect, Slide } from "./types";
+import type { Keystroke, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
 export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
@@ -22,20 +23,24 @@ export interface ComposeInput {
   vertical: boolean;
   /** アニメーション用の経過時間(ms) */
   time: number;
+  keystroke?: Keystroke | null;
 }
 
 /** 出力 spec 座標系での配置変換。view はそこからさらに scale する */
 export function viewTransform(project: Project, vertical: boolean) {
   const spec = project.dual_canvas[vertical ? "portrait" : "landscape"];
+  const mapping = canvasMapping(project.canvas_width, project.canvas_height,
+    spec.width, spec.height, project.dual_canvas.auto_reframe);
+  const zoom = project.smart_zoom;
+  if (!zoom?.enabled || zoom.scale <= 1.01) return { spec, ...mapping };
+  // Apply the crop to the shared mapping so hit tests and overlays follow the picture.
+  const origin = (size: number, focus: number) =>
+    clamp(size * (focus * zoom.scale - 0.5), 0, size * (zoom.scale - 1));
   return {
     spec,
-    ...canvasMapping(
-      project.canvas_width,
-      project.canvas_height,
-      spec.width,
-      spec.height,
-      project.dual_canvas.auto_reframe,
-    ),
+    scale: mapping.scale * zoom.scale,
+    offsetX: mapping.offsetX * zoom.scale - origin(spec.width, zoom.focus_x),
+    offsetY: mapping.offsetY * zoom.scale - origin(spec.height, zoom.focus_y),
   };
 }
 
@@ -530,4 +535,26 @@ export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInpu
       { x: 0, y: 0, width: spec.width, height: spec.height },
     );
   }
+
+  const hud = project.keystroke_overlay;
+  const key = input.keystroke;
+  if (!hud?.enabled || !key?.text) return;
+  const remaining = hud.fade_ms - (Date.now() - key.timestamp);
+  if (remaining <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, 3 * remaining / hud.fade_ms);
+  ctx.font = `600 ${hud.font_size}px ${MONO_STACK}`;
+  const width = Math.min(Math.max(1, spec.width - 24), ctx.measureText(key.text).width + 24);
+  const height = hud.font_size + 16;
+  const space = spec.width - width;
+  const x = hud.position === "bottom_center" ? space / 2 : hud.position === "bottom_left" ? 12 : space - 12;
+  const y = Math.max(0, spec.height - height - 12);
+  roundedPath(ctx, { x, y, width, height }, height / 2);
+  ctx.fillStyle = "rgba(16,20,28,0.86)";
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(key.text, x + width / 2, y + height / 2, Math.max(1, width - 24));
+  ctx.restore();
 }

@@ -34,6 +34,34 @@ export function Segmented<T extends string>({
   );
 }
 
+export function RecordingTracks({ mask = 1, onChange, output = false }: {
+  mask?: number;
+  onChange: (mask: number) => void;
+  output?: boolean;
+}) {
+  return (
+    <fieldset className="col-span-full min-w-0">
+      <legend className="label">{output ? "録画オーディオトラック（マルチトラック録画）" : "録画トラック"}</legend>
+      <div className="grid grid-cols-6 gap-2 pointer-coarse:grid-cols-3 max-[480px]:grid-cols-3">
+        {[1, 2, 3, 4, 5, 6].map((track) => {
+          const bit = 1 << (track - 1);
+          const required = output && mask === bit;
+          return (
+            <button key={track} type="button" aria-label={`Track ${track}`}
+              aria-pressed={Boolean(mask & bit)} aria-disabled={required}
+              className="btn min-h-[28px] px-0 aria-pressed:border-select aria-pressed:bg-select/15 aria-pressed:font-bold aria-pressed:underline pointer-coarse:min-h-11"
+              onClick={() => { if (!required) onChange(mask ^ bit); }}>
+              {output ? `Track ${track}` : track}
+            </button>
+          );
+        })}
+      </div>
+      <p className="mt-1 text-xs text-muted">{output ? "1つ以上選択してください。" :
+        mask ? "録画バスと出力設定で有効なトラックに送ります。" : "この音源は録画されません。"}</p>
+    </fieldset>
+  );
+}
+
 const PILL_DOT = {
   idle: "bg-faint",
   wait: "bg-select",

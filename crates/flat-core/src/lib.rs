@@ -1,9 +1,11 @@
+mod highlight;
 pub mod magic_move;
 pub mod model;
 pub mod preset;
 pub mod probe;
 pub mod snap;
 
+pub use highlight::{HighlightDetector, HighlightTrigger};
 pub use magic_move::{
     interpolate_at_elapsed, interpolate_slides, interpolate_transform,
     interpolate_with_transition,

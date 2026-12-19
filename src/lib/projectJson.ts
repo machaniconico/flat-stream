@@ -1,8 +1,8 @@
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
-import { defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
-import { clamp, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
+import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
+import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
 import { RECORD_FORMATS } from "./types";
-import type { LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
+import type { DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
 
@@ -268,6 +268,7 @@ export function parseOutput(raw: Json): OutputConfig {
   return {
     width,
     height,
+    record_audio_tracks: (finiteOr(num(raw.record_audio_tracks ?? 1, "output.record_audio_tracks"), 1) & 0x3f) || 1,
     fps: u("fps", 1, 240),
     video_bitrate_kbps: u("video_bitrate_kbps", 100, 200000),
     audio_bitrate_kbps: u("audio_bitrate_kbps", 16, 2048),
@@ -283,6 +284,49 @@ export function parseOutput(raw: Json): OutputConfig {
     record_path: str(raw.record_path, "output.record_path", base.record_path),
     rtmp_url: optional(raw.rtmp_url, "output.rtmp_url"),
   };
+}
+
+export function parseDirector(raw: Json): DirectorConfig {
+  const { smart_zoom: zoom, keystroke_overlay: hud, auto_highlight: auto } = defaultDirector();
+  const z = object(raw.smart_zoom ?? {}, "smart_zoom");
+  const k = object(raw.keystroke_overlay ?? {}, "keystroke_overlay");
+  const a = object(raw.auto_highlight ?? {}, "auto_highlight");
+  const bounded = (value: unknown, key: string, fallback: number, min: number, max: number, invalid = fallback) =>
+    clamp(value === null ? invalid : finiteOr(num(value, key, fallback), invalid), min, max);
+  const position = str(k.position, "position", hud.position);
+  return {
+    smart_zoom: {
+      enabled: bool(z.enabled, "smart_zoom.enabled", false),
+      scale: bounded(z.scale, "scale", zoom.scale, 1, 3, 1),
+      focus_x: bounded(z.focus_x, "focus_x", zoom.focus_x, 0, 1),
+      focus_y: bounded(z.focus_y, "focus_y", zoom.focus_y, 0, 1),
+      smoothing: bounded(z.smoothing, "smoothing", zoom.smoothing, 0.05, 1),
+    },
+    keystroke_overlay: {
+      enabled: bool(k.enabled, "keystroke_overlay.enabled", false),
+      position: position === "bottom_left" || position === "bottom_right" ? position : hud.position,
+      font_size: Math.round(bounded(k.font_size, "font_size", hud.font_size, 14, 48)),
+      fade_ms: Math.round(bounded(k.fade_ms, "fade_ms", hud.fade_ms, 500, 5000)),
+    },
+    auto_highlight: {
+      enabled: bool(a.enabled, "auto_highlight.enabled", false),
+      audio_peak_db: bounded(a.audio_peak_db, "audio_peak_db", auto.audio_peak_db, -30, 0),
+      chat_rate_per_min: Math.round(bounded(a.chat_rate_per_min, "chat_rate_per_min", auto.chat_rate_per_min, 1, 300)),
+      cooldown_sec: Math.round(bounded(a.cooldown_sec, "cooldown_sec", auto.cooldown_sec, 5, 300)),
+    },
+  };
+}
+
+/** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
+export function serializeProject(project: Project): string {
+  const defaults = defaultDirector();
+  return JSON.stringify(project, (key, value) => {
+    if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
+    if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight") {
+      if (Object.entries(defaults[key]).every(([field, expected]) => value[field] === expected)) return undefined;
+    }
+    return value;
+  }, 2);
 }
 
 export function parseProject(json: string): Project {
@@ -319,6 +363,7 @@ export function parseProject(json: string): Project {
     int(raw.canvas_height, "canvas_height", base.canvas_height, 0, U32_MAX) || 1080,
   );
   const project: Project = {
+    ...parseDirector(raw),
     name: str(raw.name, "name", "Untitled").trim() || "Untitled",
     canvas_width: canvasWidth,
     canvas_height: canvasHeight,
@@ -327,6 +372,7 @@ export function parseProject(json: string): Project {
       const where = `audio_sources[${i}]`;
       const buses = s.buses === undefined ? {} : object(s.buses, `${where}.buses`);
       return sanitizeAudio({
+        record_tracks: num(s.record_tracks ?? 1, `${where}.record_tracks`),
         id: str(s.id, `${where}.id`),
         name: str(s.name, `${where}.name`),
         app_name: optional(s.app_name, `${where}.app_name`),

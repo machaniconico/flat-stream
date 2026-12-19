@@ -9,7 +9,7 @@ import { TopBar } from "./components/TopBar";
 import { actions, DEFAULT_HOTKEYS, formatEventCombo, isEditableTarget, loadHotkeys } from "./lib/hotkeys";
 import { clipPath, CLIP_FPS, nextClipFrame } from "./lib/clipBuffer";
 import { composeProgram } from "./lib/compositor";
-import { programSlide, isOnAir, needsLivePolling, useStudio } from "./store/studio";
+import { programSlide, isCapturing, isOnAir, needsLivePolling, useStudio } from "./store/studio";
 
 /** 前の呼び出しが終わるまで次を始めないポーリング */
 function usePolling(task: () => Promise<void> | void, interval: number, enabled: boolean) {
@@ -45,6 +45,7 @@ const captureProgram = () => {
   composeProgram(ctx, {
     project: state.project,
     slide: shown.slide,
+    keystroke: state.keystroke,
     subtitle: state.subtitle,
     subtitleEnabled: state.subtitleEnabled,
     vertical: false,
@@ -101,6 +102,9 @@ function handleHotkey(event: KeyboardEvent) {
       isEditableTarget(event.target) || document.querySelector('[aria-modal="true"]')) return;
   const combo = formatEventCombo(event);
   if (!combo) return;
+  if (s.project.keystroke_overlay?.enabled && !event.composedPath().some(isEditableTarget)) {
+    void s.pushKeystroke(combo);
+  }
   const bindings = loadHotkeys();
   let action = actions.find((key) => bindings[key] === combo);
   if (!action && bindings.undo === DEFAULT_HOTKEYS.undo && combo === "Meta+Z") action = "undo";
@@ -131,7 +135,8 @@ function handleHotkey(event: KeyboardEvent) {
     }
     case "undo":
     case "redo":
-      if (isOnAir(s.output)) s.notify("info", "録画・配信・リプレイ中は元に戻す／やり直すを使えません");
+      if (isOnAir(s.output)) s.notify("info", s.output?.virtualCameraLive
+        ? "仮想カメラ出力中は元に戻す／やり直すを使えません" : "録画・配信・リプレイ中は元に戻す／やり直すを使えません");
       else void s[action]();
       break;
     default: {
@@ -145,7 +150,16 @@ export default function App() {
   const status = useStudio((s) => s.status);
   const loadError = useStudio((s) => s.loadError);
   const ready = status === "ready";
-  const capturing = useStudio((s) => s.api.backend === "browser" && isOnAir(s.output));
+  const capturing = useStudio((s) => s.api.backend === "browser" && isCapturing(s.output));
+  const keystroke = useStudio((s) => s.keystroke);
+  const fade = useStudio((s) => s.project.keystroke_overlay?.fade_ms);
+  useEffect(() => {
+    if (!keystroke || !fade) return;
+    const timer = setTimeout(() => {
+      if (useStudio.getState().keystroke === keystroke) useStudio.setState({ keystroke: null });
+    }, Math.max(0, keystroke.timestamp + fade - Date.now()));
+    return () => clearTimeout(timer);
+  }, [keystroke, fade]);
   const metering = useStudio((s) => s.tab === "audio");
 
   useEffect(() => {

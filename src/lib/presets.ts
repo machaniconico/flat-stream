@@ -2,6 +2,7 @@
 import { defaultTransform } from "./scene";
 import type {
   AudioSourceConfig,
+  DirectorConfig,
   Easing,
   Layer,
   LayerKind,
@@ -12,6 +13,12 @@ import type {
   Transform,
 } from "./types";
 
+export const defaultDirector = (): DirectorConfig => ({
+  smart_zoom: { enabled: false, scale: 2, focus_x: 0.5, focus_y: 0.5, smoothing: 0.2 },
+  keystroke_overlay: { enabled: false, position: "bottom_center", font_size: 28, fade_ms: 1500 },
+  auto_highlight: { enabled: false, audio_peak_db: -6, chat_rate_per_min: 12, cooldown_sec: 30 },
+});
+
 export const defaultOutput = (): OutputConfig => ({
   width: 1920,
   height: 1080,
@@ -21,6 +28,7 @@ export const defaultOutput = (): OutputConfig => ({
   audio_sample_rate: 48000,
   audio_channels: 2,
   encoder: "auto",
+  record_audio_tracks: 1,
   record_format: "mp4",
   encoder_preset: "veryfast",
   keyframe_interval_secs: 2,
@@ -40,6 +48,7 @@ export const defaultDualCanvas = () => ({
 export const defaultAudioSource = (
   patch: Partial<AudioSourceConfig> & Pick<AudioSourceConfig, "id" | "name">,
 ): AudioSourceConfig => ({
+  record_tracks: 1,
   app_name: null,
   kind: "virtual",
   gain_db: 0,
@@ -57,6 +66,7 @@ export const emptyProject = (name = "Untitled"): Project => ({
   canvas_height: 1080,
   slides: [],
   audio_sources: [],
+  ...defaultDirector(),
   output: defaultOutput(),
   dual_canvas: defaultDualCanvas(),
   comments: [],

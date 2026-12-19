@@ -2,7 +2,7 @@ import { Copy, Download, Eye, EyeOff } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { validStreamUrl } from "../lib/browserEngine";
 import { downloadBlob } from "../lib/clipBuffer";
-import { useStudio } from "../store/studio";
+import { isOnAir, useStudio } from "../store/studio";
 import { Modal, Segmented } from "./ui";
 
 export function ExportModal({ onClose }: { onClose: () => void }) {
@@ -134,7 +134,7 @@ const SERVERS = {
 export function StreamModal({ onClose }: { onClose: () => void }) {
   const output = useStudio((s) => s.project.output);
   const busy = useStudio((s) => s.pending.streaming);
-  const onAir = useStudio((s) => Boolean(s.output?.recording.live || s.output?.replayBufferActive));
+  const onAir = useStudio((s) => isOnAir(s.output));
   const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url?.startsWith("srt://") ? "srt" : output.rtmp_url ? "custom" : "youtube");
   const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
   const [key, setKey] = useState("");
@@ -258,7 +258,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             </select>
           </div>
         </div>
-        {onAir && <p className="text-[11px] text-muted">録画・リプレイ中は映像設定を変更できません。</p>}
+        {onAir && <p className="text-[11px] text-muted">録画・仮想カメラ・リプレイ中は映像設定を変更できません。</p>}
         {error && (
           <p role="alert" className="text-rec">
             {error}

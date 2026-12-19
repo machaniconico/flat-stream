@@ -144,6 +144,7 @@ export function sanitizeLayer(layer: Layer): Layer {
 
 export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
   const { device_spec, ...rest } = source;
+  rest.record_tracks = finiteOr(source.record_tracks ?? 1, 1) & 0x3f;
   for (const key of ["sync_offset_ms", "balance", "eq_low_db", "eq_mid_db", "eq_high_db"] as const) {
     const value = finiteOr(source[key] ?? 0, 0);
     const limit = key === "balance" ? 1 : 12;

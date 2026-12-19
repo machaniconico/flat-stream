@@ -56,6 +56,9 @@ pub fn run() {
             commands::toggle_subtitle_overlay,
             commands::update_dual_canvas,
             commands::update_output_config,
+            commands::start_virtual_camera,
+            commands::stop_virtual_camera,
+            commands::push_keystroke,
             commands::start_recording,
             commands::pause_recording,
             commands::resume_recording,
@@ -73,6 +76,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();
+                let _ = studio.stop_virtual_camera();
                 let _ = studio.stop_replay_buffer();
                 for result in [studio.stop_recording(), studio.stop_streaming()] {
                     if let Err(error) = result {

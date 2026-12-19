@@ -12,7 +12,7 @@ import type {
   MeterReading,
 } from "../lib/types";
 import { useStudio } from "../store/studio";
-import { Disclosure, NumberField, Segmented, Slider } from "./ui";
+import { Disclosure, NumberField, RecordingTracks, Segmented, Slider } from "./ui";
 
 const BUSES: { bus: BusName; label: string; en: string; on: string }[] = [
   { bus: "monitor", label: "自分", en: "Monitor", on: "border-mon bg-mon/18 text-mon" },
@@ -183,6 +183,7 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
   return (
     <Disclosure title="詳細 DSP / 同期" status={<span className="num text-muted">{offset} ms</span>}>
       <div className="space-y-2">
+        <RecordingTracks mask={source.record_tracks} onChange={(record_tracks) => patch({ record_tracks })} />
         <NumberField label="同期オフセット (ms)" value={offset} min={-500} max={2000}
           onCommit={(ms) => patch({ sync_offset_ms: Math.round(ms) })} />
         {offset < 0 && <p className="text-warn">負の値は保存されますが、音声を早めることはできません。</p>}

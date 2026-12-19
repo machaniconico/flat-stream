@@ -10,6 +10,7 @@ import type {
   ChatConnectConfig,
   ChatStatus,
   CommentItem,
+  DirectorConfig,
   DualCanvasConfig,
   Easing,
   StudioModeState,
@@ -35,6 +36,11 @@ import type {
 
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
+  startVirtualCamera(device: string | null): Promise<void>;
+  stopVirtualCamera(): Promise<void>;
+  pushKeystroke(text: string): Promise<void>;
+  /** ブラウザ版ではプロジェクトを再読込せずに反映できる。 */
+  updateDirector?(config: DirectorConfig): Promise<void>;
   getStudioMode(): Promise<StudioModeState>;
   setStudioMode(enabled: boolean): Promise<StudioModeState>;
   transitionToProgram(durationMs?: number, easing?: Easing): Promise<StudioModeState>;
@@ -90,10 +96,18 @@ export interface StudioApi {
   listAudioTargets(): Promise<AudioCaptureTarget[]>;
 }
 
+export interface TauriStudioApi extends StudioApi {
+  readonly backend: "tauri";
+  getOutputStats(): Promise<OutputStatus & {
+    virtualCameraLive: boolean;
+    virtualCameraDevice: string | null;
+  }>;
+}
+
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
 // Tauri v2 はコマンド引数の snake_case を JS 側では camelCase で受ける
-export function createTauriApi(invoke: Invoke = tauriInvoke): StudioApi {
+export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
     getStudioMode: () => invoke("get_studio_mode"),
@@ -135,6 +149,9 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): StudioApi {
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),
     updateDualCanvas: (config) => invoke("update_dual_canvas", { config }),
     updateOutputConfig: (config) => invoke("update_output_config", { config }),
+    startVirtualCamera: (device) => invoke("start_virtual_camera", { device }),
+    stopVirtualCamera: () => invoke("stop_virtual_camera"),
+    pushKeystroke: (text) => invoke("push_keystroke", { text }),
     startRecording: (path) => invoke("start_recording", { path }),
     pauseRecording: () => invoke("pause_recording"),
     resumeRecording: () => invoke("resume_recording"),

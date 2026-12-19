@@ -106,7 +106,10 @@ impl MixerSource {
     }
 
     fn is_active_on(&self, bus: AudioBus) -> bool {
-        !self.config.muted && !self.bus_mutes[bus.index()] && bus.enabled_in(self.config.buses)
+        !self.config.muted
+            && !self.bus_mutes[bus.index()]
+            && bus.enabled_in(self.config.buses)
+            && (bus != AudioBus::Record || self.config.record_tracks != 0)
     }
 }
 
@@ -320,8 +323,36 @@ impl AudioMixer {
         Ok(out)
     }
 
+    pub fn active_record_tracks(mask: u8) -> Vec<u8> {
+        (1..=6)
+            .filter(|track| mask & (1 << (track - 1)) != 0)
+            .collect()
+    }
+
+    /// PCM blocks in ascending track order, using the mixer's channel count.
+    pub fn mix_record_tracks(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        track_mask: u8,
+    ) -> Result<Vec<Vec<f32>>, AudioError> {
+        self.mix_with_record_tracks(inputs, track_mask)
+            .map(|(_, tracks)| tracks)
+    }
+
     pub fn mix(&mut self, inputs: &[(&str, &[f32])]) -> Result<BusOutputs, AudioError> {
+        self.mix_with_record_tracks(inputs, 0)
+            .map(|(buses, _)| buses)
+    }
+
+    /// Fan out after DSP so delays and meters advance only once per block.
+    pub fn mix_with_record_tracks(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        track_mask: u8,
+    ) -> Result<(BusOutputs, Vec<Vec<f32>>), AudioError> {
         let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
+        let selected = Self::active_record_tracks(track_mask);
+        let mut tracks = vec![vec![0.0; max_len]; selected.len()];
         let mut outputs = BusOutputs {
             monitor: vec![0.0; max_len],
             stream: vec![0.0; max_len],
@@ -333,13 +364,28 @@ impl AudioMixer {
                 continue;
             };
             let source = &self.sources[index];
+            let add = |target: &mut [f32]| {
+                for (dst, src) in target.iter_mut().zip(&processed) {
+                    *dst += *src;
+                }
+            };
             for bus in AudioBus::ALL {
-                if source.is_active_on(bus) {
-                    let target = outputs.bus_mut(bus);
-                    for (dst, src) in target.iter_mut().zip(processed.iter()) {
-                        *dst += *src;
+                if !source.is_active_on(bus) {
+                    continue;
+                }
+                if bus == AudioBus::Record && !selected.is_empty() {
+                    let assigned = source.config.record_tracks & track_mask;
+                    if assigned == 0 {
+                        continue;
+                    }
+                    for (number, target) in selected.iter().zip(&mut tracks) {
+                        if assigned & (1 << (number - 1)) != 0 {
+                            add(target);
+                        }
                     }
                 }
+                // The highlight mix contains each selected source only once.
+                add(outputs.bus_mut(bus));
             }
         }
         for bus in AudioBus::ALL {
@@ -347,7 +393,10 @@ impl AudioMixer {
             finalize_bus(target);
             self.bus_meters[bus.index()].update(target);
         }
-        Ok(outputs)
+        for track in &mut tracks {
+            finalize_bus(track);
+        }
+        Ok((outputs, tracks))
     }
 
     /// Convenience wrapper around `mix` using owned sample buffers keyed by source id.
@@ -639,4 +688,34 @@ mod tests {
         assert!(mixer.remove_source("mic"));
         assert!(!mixer.remove_source("mic"));
     }
+}
+
+#[test]
+fn sparse_tracks_follow_routing_and_share_dsp() {
+    assert_eq!(AudioMixer::active_record_tracks(255), [1, 2, 3, 4, 5, 6]);
+    assert!(AudioMixer::active_record_tracks(192).is_empty());
+    let mut mixer = AudioMixer::new(8000, 2);
+    mixer.add_source(AudioSourceConfig::new("a", "A")).unwrap();
+    let inputs = [("a", &[0.25, -0.25][..])];
+    let (buses, tracks) = mixer.mix_with_record_tracks(&inputs, 1).unwrap();
+    assert_eq!(tracks[0], buses.record);
+    mixer.source_mut("a").unwrap().config.record_tracks = 33;
+    let mut b = AudioSourceConfig::new("b", "B");
+    b.record_tracks = 4;
+    mixer.add_source(b).unwrap();
+    let inputs = [inputs[0], ("b", &[0.5, 0.5][..])];
+    let tracks = mixer.mix_record_tracks(&inputs, 37).unwrap();
+    assert_eq!(
+        tracks,
+        [vec![0.25, -0.25], vec![0.5, 0.5], vec![0.25, -0.25]]
+    );
+    let (buses, tracks) = mixer.mix_with_record_tracks(&inputs, 33).unwrap();
+    assert_eq!(buses.record, tracks[0]);
+    assert_eq!(tracks[0], tracks[1]);
+    mixer.source_mut("a").unwrap().config.record_tracks = 0;
+    mixer.set_bus_mute("b", AudioBus::Record, true).unwrap();
+    let (buses, tracks) = mixer.mix_with_record_tracks(&inputs, 37).unwrap();
+    assert_eq!(tracks, vec![vec![0.0; 2]; 3]);
+    assert_eq!(buses.record, [0.0; 2]);
+    assert_ne!(buses.stream, [0.0; 2]);
 }
