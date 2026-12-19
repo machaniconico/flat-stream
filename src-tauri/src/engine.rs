@@ -12,12 +12,13 @@ use flat_core::{
     DualCanvasConfig, HighlightMarker, Layer, LayerKind, MagicMoveTransition, OutputConfig,
     PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem, Transform,
 };
+use flat_output::SubtitleCue;
 use flat_render::{Frame, SoftwareRenderer};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod capture;
@@ -25,6 +26,9 @@ use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
 pub use capture::{CaptureMode, CaptureStatus};
 
 pub type StudioResult<T> = Result<T, String>;
+
+const SUBTITLE_HISTORY_CAPACITY: usize = 200;
+const SUBTITLE_DISPLAY_MS: u64 = 3500;
 
 pub struct StudioEngine {
     // Keep discovery off the scene lock. Capabilities reuse the latest picker scan.
@@ -121,6 +125,7 @@ pub(crate) struct StudioState {
     active_topic: Option<String>,
     subtitle_overlay: bool,
     subtitle: SubtitleDisplay,
+    pub(crate) subtitle_history: VecDeque<SubtitleCue>,
     keystroke: Option<(String, Instant)>,
     detector: flat_core::HighlightDetector,
     recent_chat: Vec<u64>,
@@ -137,6 +142,18 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 pub(crate) fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+pub(crate) fn epoch_ms() -> u64 {
+    static CLOCK: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (start, epoch) = CLOCK.get_or_init(|| {
+        let start = Instant::now();
+        let epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64);
+        (start, epoch)
+    });
+    epoch.saturating_add(start.elapsed().as_millis() as u64)
 }
 
 impl Default for StudioEngine {
@@ -170,6 +187,7 @@ impl StudioEngine {
             active_topic: None,
             subtitle_overlay: true,
             subtitle: SubtitleDisplay::Slide,
+            subtitle_history: VecDeque::with_capacity(SUBTITLE_HISTORY_CAPACITY),
             started: Instant::now(),
             keystroke: None,
             detector: Default::default(),
@@ -672,11 +690,13 @@ impl StudioEngine {
     }
 
     pub fn push_subtitle(&self, subtitle: SubtitleEntry) -> SubtitleEntry {
-        lock(&self.scene).push_subtitle(subtitle)
+        lock(&self.scene).push_subtitle(subtitle, epoch_ms())
     }
 
     pub fn clear_subtitle(&self) {
-        lock(&self.scene).subtitle = SubtitleDisplay::Cleared;
+        let mut scene = lock(&self.scene);
+        scene.end_subtitle_cue(epoch_ms());
+        scene.subtitle = SubtitleDisplay::Cleared;
     }
 
     pub fn toggle_subtitle_overlay(&self, enabled: Option<bool>) -> bool {
@@ -714,7 +734,7 @@ impl StudioState {
         Ok(())
     }
 
-    pub(crate) fn push_whisper(&mut self, mut entry: SubtitleEntry) {
+    pub(crate) fn push_whisper(&mut self, mut entry: SubtitleEntry, confirmed_at_ms: u64) {
         loop {
             self.next_id += 1;
             entry.id = format!("whisper-{}", self.next_id);
@@ -722,11 +742,36 @@ impl StudioState {
                 break;
             }
         }
-        self.push_subtitle(entry);
+        self.push_subtitle(entry, confirmed_at_ms);
     }
 
-    pub(crate) fn push_subtitle(&mut self, mut subtitle: SubtitleEntry) -> SubtitleEntry {
+    fn end_subtitle_cue(&mut self, at_ms: u64) {
+        if let Some(last) = self.subtitle_history.back_mut() {
+            last.end_ms = last.end_ms.min(at_ms);
+            if last.end_ms <= last.start_ms {
+                self.subtitle_history.pop_back();
+            }
+        }
+    }
+
+    pub(crate) fn push_subtitle(
+        &mut self,
+        mut subtitle: SubtitleEntry,
+        confirmed_at_ms: u64,
+    ) -> SubtitleEntry {
         subtitle.sanitize();
+        self.end_subtitle_cue(confirmed_at_ms);
+        let text = subtitle.translation.as_ref().unwrap_or(&subtitle.text);
+        if !text.trim().is_empty() {
+            if self.subtitle_history.len() == SUBTITLE_HISTORY_CAPACITY {
+                self.subtitle_history.pop_front();
+            }
+            self.subtitle_history.push_back(SubtitleCue {
+                start_ms: confirmed_at_ms,
+                end_ms: confirmed_at_ms.saturating_add(SUBTITLE_DISPLAY_MS),
+                text: text.clone(),
+            });
+        }
         if let Some(existing) = self
             .project
             .subtitles
@@ -755,6 +800,7 @@ impl StudioState {
         self.video_sources.clear();
         self.active_topic = None;
         self.subtitle_overlay = true;
+        self.subtitle_history.clear();
         self.subtitle = project
             .subtitles
             .last()

@@ -1,16 +1,19 @@
-use crate::engine::{err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState};
+use crate::engine::{
+    epoch_ms, err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState,
+};
 use flat_audio::BusOutputs;
 use flat_core::{
     redact_sensitive_text, OutputConfig, Project, RecordFormat, Slide, VideoEncoderKind,
 };
 use flat_output::{
-    ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput, HighlightRingBuffer, OutputStats,
-    StreamUrl, VirtualCameraConfig, VirtualCameraOutput,
+    slice_cues_for_window, ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput,
+    HighlightRingBuffer, OutputStats, StreamUrl, SubtitleCue, VirtualCameraConfig,
+    VirtualCameraOutput,
 };
 use flat_render::Frame;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -545,10 +548,20 @@ impl StudioEngine {
         vertical: bool,
         marker_id: Option<&str>,
     ) -> StudioResult<ExportInfo> {
+        self.export_highlight_clip_with_options(path, vertical, marker_id, false)
+    }
+
+    pub fn export_highlight_clip_with_options(
+        &self,
+        path: PathBuf,
+        vertical: bool,
+        marker_id: Option<&str>,
+        include_subtitles: bool,
+    ) -> StudioResult<ExportInfo> {
         require_format(&path, RecordFormat::Mp4)?;
         let path = std::path::absolute(path).map_err(err)?;
         let _worker = lock(&self.worker);
-        let (ring, config) = {
+        let (ring, config, cues) = {
             let scene = lock(&self.scene);
             if scene
                 .output
@@ -586,17 +599,25 @@ impl StudioEngine {
             } else {
                 ring.clone()
             };
-            (
-                ring,
-                FfmpegConfig::from_output_config(&scene.project.output, "ffmpeg"),
-            )
+            let cues = if include_subtitles {
+                clip_subtitle_cues(&ring, &scene.subtitle_history)
+            } else {
+                Vec::new()
+            };
+            (ring, scene.project.output.clone(), cues)
         };
         let orientation = if vertical {
             ClipOrientation::Portrait
         } else {
             ClipOrientation::Landscape
         };
-        ring.export_mp4(path, orientation, &config).map_err(err)
+        if include_subtitles {
+            ring.export_mp4_with_subtitles(path, orientation, &config, &cues)
+        } else {
+            let config = FfmpegConfig::from_output_config(&config, "ffmpeg");
+            ring.export_mp4(path, orientation, &config)
+        }
+        .map_err(err)
     }
 
     pub fn get_system_capabilities(&self) -> SystemCapabilities {
@@ -729,6 +750,7 @@ impl OutputPipeline {
     }
 
     fn send(&mut self, frame: Frame, audio: BusOutputs, tracks: &[Vec<f32>]) -> StudioResult<()> {
+        let captured_at_ms = epoch_ms();
         let tracks: Vec<_> = tracks.iter().map(Vec::as_slice).collect();
         self.recording.write(&frame, &tracks);
         self.streaming.write(&frame, &[&audio.stream]);
@@ -739,7 +761,8 @@ impl OutputPipeline {
             } else {
                 frame.cover_resize(width, height)
             };
-            ring.push_frame_with_buses(frame, audio).map_err(err)?;
+            ring.push_captured_frame(frame, audio, captured_at_ms)
+                .map_err(err)?;
         }
         Ok(())
     }
@@ -877,6 +900,47 @@ impl Worker {
             .join()
             .map_err(|_| "The output worker panicked".into())
     }
+}
+
+fn clip_subtitle_cues(
+    ring: &HighlightRingBuffer,
+    history: &VecDeque<SubtitleCue>,
+) -> Vec<SubtitleCue> {
+    let Some(captured) = ring.capture_timestamps_ms().collect::<Option<Vec<_>>>() else {
+        return Vec::new();
+    };
+    let Some((&first, &last)) = captured.first().zip(captured.last()) else {
+        return Vec::new();
+    };
+    let fps = u64::from(ring.fps());
+    let frame_offset = |index: usize| (index as u64 * 1000 + fps / 2) / fps;
+    let frame_ms = frame_offset(1).max(1);
+
+    // Retiming is necessary when capture stalls or restarts. The exported video
+    // packs frames at a fixed FPS, so time between widely spaced frames is dropped.
+    let clip_offset = |relative: u64| {
+        let at = first + relative;
+        let next = captured.partition_point(|&timestamp| timestamp <= at);
+        let index = next - 1;
+        let start = captured[index];
+        let span = captured.get(next).map_or(frame_ms, |&end| end - start);
+        let span = if span > frame_ms * 2 { frame_ms } else { span };
+        let offset = frame_offset(index);
+        offset + (at - start).min(span) * (frame_offset(next) - offset) / span
+    };
+    let history: Vec<_> = history
+        .iter()
+        .take_while(|cue| cue.start_ms <= last)
+        .cloned()
+        .collect();
+    slice_cues_for_window(&history, first, last.saturating_add(frame_ms))
+        .into_iter()
+        .filter_map(|mut cue| {
+            cue.start_ms = clip_offset(cue.start_ms);
+            cue.end_ms = clip_offset(cue.end_ms);
+            (cue.end_ms > cue.start_ms).then_some(cue)
+        })
+        .collect()
 }
 
 fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<()> {
@@ -1043,6 +1107,155 @@ mod preflight_tests {
 mod tests {
     use super::*;
     use flat_core::HighlightMarker;
+
+    #[test]
+    fn retimes_subtitles_across_a_capture_gap() {
+        let mut ring = HighlightRingBuffer::new(1.0, 10, 48_000, 2);
+        for at in [1000, 1100, 5000, 5100] {
+            ring.push_captured_frame(
+                Frame::filled(16, 16, [0, 0, 0, 255]),
+                BusOutputs::default(),
+                at,
+            )
+            .unwrap();
+        }
+        let cue = |start_ms, end_ms, text: &str| SubtitleCue {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        };
+        let history = VecDeque::from([
+            cue(1050, 1150, "before the gap"),
+            cue(1210, 4500, "in the gap"),
+            cue(4900, 5050, "after the gap"),
+            cue(5150, 6000, "after the final frame"),
+        ]);
+        assert_eq!(
+            clip_subtitle_cues(&ring, &history),
+            [
+                cue(50, 150, "before the gap"),
+                cue(200, 250, "after the gap")
+            ]
+        );
+    }
+
+    #[test]
+    fn exports_subtitles_for_the_marked_frames_only_when_requested() {
+        use flat_core::SubtitleEntry;
+
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let config = OutputConfig {
+            width: 160,
+            height: 90,
+            fps: 10,
+            encoder: VideoEncoderKind::X264,
+            ..Default::default()
+        };
+        engine.update_output_config(config.clone()).unwrap();
+        {
+            let mut scene = lock(&engine.scene);
+            let mut ring = HighlightRingBuffer::new(1.0, 10, 48_000, 2);
+            let entry = |id: &str, text: &str| SubtitleEntry {
+                id: id.into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            scene.push_subtitle(entry("old", "範囲外"), 5_000);
+            scene.push_subtitle(entry("first", "最初の字幕 Hello"), 9_800);
+            scene.push_subtitle(entry("second", "次の字幕"), 10_200);
+            for at in (10_000..10_500).step_by(100) {
+                let audio = BusOutputs {
+                    record: vec![0.0; 9600],
+                    ..Default::default()
+                };
+                ring.push_captured_frame(Frame::filled(160, 90, [0, 0, 0, 255]), audio, at)
+                    .unwrap();
+            }
+            assert_eq!(
+                clip_subtitle_cues(&ring, &scene.subtitle_history),
+                [
+                    SubtitleCue {
+                        start_ms: 0,
+                        end_ms: 200,
+                        text: "最初の字幕 Hello".into()
+                    },
+                    SubtitleCue {
+                        start_ms: 200,
+                        end_ms: 500,
+                        text: "次の字幕".into()
+                    },
+                ]
+            );
+            scene.output.highlight = Some(ring);
+        }
+        engine
+            .add_highlight_marker(HighlightMarker {
+                id: "mark".into(),
+                duration_ms: 400,
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let mut scene = lock(&engine.scene);
+            scene.push_subtitle(
+                SubtitleEntry {
+                    id: "later".into(),
+                    text: "マーカーの後".into(),
+                    ..Default::default()
+                },
+                10_500,
+            );
+            let ring = scene.output.highlight.as_mut().unwrap();
+            let audio = BusOutputs {
+                record: vec![0.0; 9600],
+                ..Default::default()
+            };
+            ring.push_captured_frame(Frame::filled(160, 90, [0, 0, 0, 255]), audio, 10_500)
+                .unwrap();
+        }
+
+        let plain = dir.path().join("plain.mp4");
+        let info = engine
+            .export_highlight_clip(plain.clone(), true, Some("mark"))
+            .unwrap();
+        assert_eq!(info.subtitle_count, 0);
+        assert_eq!(info.subtitle_path, None);
+        assert!(!plain.with_extension("srt").exists());
+
+        let path = dir.path().join(r"ショート:it's [a,b];a.mp4");
+        let info = engine
+            .export_highlight_clip_with_options(path.clone(), true, Some("mark"), true)
+            .unwrap();
+        assert_eq!((info.width, info.height), (90, 160));
+        assert_eq!(info.duration_ms, 400);
+        assert_eq!(info.subtitle_count, 2);
+        assert_eq!(
+            std::fs::read_to_string(info.subtitle_path.unwrap()).unwrap(),
+            "1\n00:00:00,000 --> 00:00:00,100\n最初の字幕 Hello\n\n2\n00:00:00,100 --> 00:00:00,400\n次の字幕\n\n"
+        );
+        assert!(path.is_file());
+        let filters = Command::new("ffmpeg")
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&filters.stdout).contains(" subtitles ") {
+            // The source is black. A decoded bright pixel proves the filter ran
+            // and its quoted path worked, even though sidecar-only fallback also succeeds.
+            let frame = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(path)
+                .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                frame.status.success(),
+                "{}",
+                String::from_utf8_lossy(&frame.stderr)
+            );
+            assert!(frame.stdout.iter().any(|&pixel| pixel > 180));
+        }
+    }
 
     #[cfg(unix)]
     #[test]

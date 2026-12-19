@@ -524,8 +524,16 @@ pub struct FfmpegOutput {
 }
 
 impl FfmpegOutput {
+    pub fn new(config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
+        Self::new_filtered(config, target, None)
+    }
+
     #[cfg(not(unix))]
-    pub fn new(config: FfmpegConfig, _target: OutputTarget) -> Result<Self, OutputError> {
+    fn new_filtered(
+        config: FfmpegConfig,
+        _target: OutputTarget,
+        _video_filter: Option<&str>,
+    ) -> Result<Self, OutputError> {
         config.validate()?;
         Err(OutputError::InvalidConfig(
             "audio pipe output is currently supported on Unix only".to_string(),
@@ -533,7 +541,11 @@ impl FfmpegOutput {
     }
 
     #[cfg(unix)]
-    pub fn new(mut config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
+    fn new_filtered(
+        mut config: FfmpegConfig,
+        target: OutputTarget,
+        video_filter: Option<&str>,
+    ) -> Result<Self, OutputError> {
         config.validate()?;
         if !matches!(target, OutputTarget::File(_)) {
             config.record_format = RecordFormat::Flv;
@@ -570,7 +582,16 @@ impl FfmpegOutput {
         }
         command
             .args(config.encoding_args(&inputs))
-            .args(&config.extra_output_args)
+            .args(&config.extra_output_args);
+        if let Some(filter) = video_filter {
+            let chain = if config.encoder == Vaapi {
+                format!("{filter},format=nv12,hwupload")
+            } else {
+                filter.to_owned()
+            };
+            command.args(["-vf", &chain]);
+        }
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -670,12 +691,17 @@ impl FfmpegOutput {
         Ok(output)
     }
 
-    pub fn record_mp4(
+    pub fn record_mp4(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
+        Self::record_mp4_filtered(config, path.as_ref(), None)
+    }
+
+    pub(crate) fn record_mp4_filtered(
         mut config: FfmpegConfig,
-        path: impl AsRef<Path>,
+        path: &Path,
+        video_filter: Option<&str>,
     ) -> Result<Self, OutputError> {
         config.record_format = RecordFormat::Mp4;
-        Self::record_file(config, path)
+        Self::new_filtered(config, OutputTarget::File(path.to_path_buf()), video_filter)
     }
 
     pub fn stream_url(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {

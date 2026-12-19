@@ -78,7 +78,7 @@ export interface StudioApi {
   toggleTopic(topicId: string): Promise<string | null>;
   setActiveTopic(topicId: string | null): Promise<string | null>;
   addHighlightMarker(marker: HighlightMarker): Promise<HighlightMarker>;
-  exportHighlightClip(path: string, vertical: boolean, markerId: string | null): Promise<ExportInfo>;
+  exportHighlightClip(path: string, vertical: boolean, markerId: string | null, includeSubtitles?: boolean): Promise<ExportInfo>;
   pushSubtitle(subtitle: SubtitleEntry): Promise<SubtitleEntry>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(enabled: boolean | null): Promise<boolean>;
@@ -156,8 +156,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     toggleTopic: (topicId) => invoke("toggle_topic", { topicId }),
     setActiveTopic: (topicId) => invoke("set_active_topic", { topicId }),
     addHighlightMarker: (marker) => invoke("add_highlight_marker", { marker }),
-    exportHighlightClip: (path, vertical, markerId) =>
-      invoke("export_highlight_clip", { path, vertical, markerId }),
+    exportHighlightClip: (path, vertical, markerId, includeSubtitles) =>
+      invoke("export_highlight_clip", { path, vertical, markerId, includeSubtitles }),
     pushSubtitle: (subtitle) => invoke("push_subtitle", { subtitle }),
     clearSubtitle: () => invoke("clear_subtitle"),
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),

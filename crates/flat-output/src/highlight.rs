@@ -2,20 +2,23 @@ use crate::ffmpeg::{FfmpegConfig, FfmpegOutput};
 use crate::stats::OutputStats;
 use crate::OutputError;
 use flat_audio::BusOutputs;
+use flat_core::OutputConfig;
 use flat_render::Frame;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipOrientation {
     Landscape,
     Portrait,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportInfo {
     pub path: PathBuf,
     pub orientation: ClipOrientation,
@@ -24,12 +27,108 @@ pub struct ExportInfo {
     pub frame_count: usize,
     pub duration_ms: u64,
     pub stats: OutputStats,
+    #[serde(default, rename = "subtitleCount")]
+    pub subtitle_count: usize,
+    #[serde(default, rename = "subtitlePath")]
+    pub subtitle_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+pub fn format_srt(cues: &[SubtitleCue]) -> String {
+    render_srt(cues).0
+}
+
+fn render_srt(cues: &[SubtitleCue]) -> (String, usize) {
+    let mut srt = String::new();
+    let mut count = 0;
+    for cue in cues {
+        let text: String = cue
+            .text
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        let text = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.is_empty() {
+            continue;
+        }
+        let end_ms = if cue.end_ms <= cue.start_ms {
+            cue.start_ms.saturating_add(100)
+        } else {
+            cue.end_ms
+        };
+        count += 1;
+        let _ = writeln!(
+            srt,
+            "{count}\n{} --> {}\n{text}\n",
+            srt_timestamp(cue.start_ms),
+            srt_timestamp(end_ms)
+        );
+    }
+    (srt, count)
+}
+
+fn srt_timestamp(ms: u64) -> String {
+    let seconds = ms / 1000;
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        ms % 1000
+    )
+}
+
+pub fn slice_cues_for_window(
+    cues: &[SubtitleCue],
+    window_start_ms: u64,
+    window_end_ms: u64,
+) -> Vec<SubtitleCue> {
+    if window_end_ms < window_start_ms {
+        return Vec::new();
+    }
+    cues.iter()
+        .filter(|cue| cue.end_ms >= window_start_ms && cue.start_ms <= window_end_ms)
+        .map(|cue| {
+            let relative = |ms: u64| ms.clamp(window_start_ms, window_end_ms) - window_start_ms;
+            SubtitleCue {
+                start_ms: relative(cue.start_ms),
+                end_ms: relative(cue.end_ms),
+                text: cue.text.clone(),
+            }
+        })
+        .collect()
+}
+
+fn subtitles_filter(path: &str) -> String {
+    // Escape the filter's option value first, then quote it for the filtergraph parser.
+    let mut value = String::new();
+    for c in path.chars() {
+        if matches!(c, '\\' | ':' | '\'') {
+            value.push('\\');
+        }
+        value.push(c);
+    }
+    format!("subtitles=filename='{}'", value.replace('\'', "'\\''"))
 }
 
 struct RingEntry {
     frame: Frame,
     audio: BusOutputs,
     clocked: bool,
+    captured_at_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -110,7 +209,7 @@ impl HighlightRingBuffer {
     }
 
     pub fn push_frame(&mut self, frame: Frame) -> Result<(), OutputError> {
-        self.push_internal(frame, BusOutputs::default(), false)
+        self.push_internal(frame, BusOutputs::default(), false, None)
     }
 
     pub fn push_frame_with_audio(
@@ -126,7 +225,7 @@ impl HighlightRingBuffer {
             record: cleaned,
             ..BusOutputs::default()
         };
-        self.push_internal(frame, audio, false)
+        self.push_internal(frame, audio, false, None)
     }
 
     /// Stores all three buses. The recording bus must contain an interleaved,
@@ -136,7 +235,25 @@ impl HighlightRingBuffer {
         frame: Frame,
         audio: BusOutputs,
     ) -> Result<(), OutputError> {
-        self.push_internal(frame, audio, true)
+        self.push_internal(frame, audio, true, None)
+    }
+
+    /// Stores a clocked frame with its capture time in epoch milliseconds.
+    pub fn push_captured_frame(
+        &mut self,
+        frame: Frame,
+        audio: BusOutputs,
+        captured_at_ms: u64,
+    ) -> Result<(), OutputError> {
+        self.push_internal(frame, audio, true, Some(captured_at_ms))
+    }
+
+    pub fn capture_timestamps_ms(&self) -> impl Iterator<Item = Option<u64>> + '_ {
+        self.entries.iter().map(|entry| entry.captured_at_ms)
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        (self.entries.len() as u64 * 1000 + u64::from(self.fps) / 2) / u64::from(self.fps)
     }
 
     fn push_internal(
@@ -144,6 +261,7 @@ impl HighlightRingBuffer {
         frame: Frame,
         audio: BusOutputs,
         clocked: bool,
+        captured_at_ms: Option<u64>,
     ) -> Result<(), OutputError> {
         if !frame.is_valid() || frame.width == 0 || frame.height == 0 {
             return Err(OutputError::InvalidConfig(
@@ -166,6 +284,7 @@ impl HighlightRingBuffer {
             frame,
             audio,
             clocked,
+            captured_at_ms,
         }));
         self.total_pushed += 1;
         while self.entries.len() > self.capacity_frames {
@@ -240,14 +359,42 @@ impl HighlightRingBuffer {
         orientation: ClipOrientation,
         base_config: &FfmpegConfig,
     ) -> Result<ExportInfo, OutputError> {
+        self.export_mp4_impl(path.as_ref(), orientation, base_config, None)
+    }
+
+    /// Exports an MP4 (9:16 in portrait) and a sidecar for valid, clip-relative cues.
+    pub fn export_mp4_with_subtitles(
+        &self,
+        path: impl AsRef<Path>,
+        orientation: ClipOrientation,
+        config: &OutputConfig,
+        cues: &[SubtitleCue],
+    ) -> Result<ExportInfo, OutputError> {
+        let config = FfmpegConfig::from_output_config(config, "ffmpeg");
+        self.export_mp4_impl(path.as_ref(), orientation, &config, Some(cues))
+    }
+
+    fn export_mp4_impl(
+        &self,
+        path: &Path,
+        orientation: ClipOrientation,
+        base_config: &FfmpegConfig,
+        cues: Option<&[SubtitleCue]>,
+    ) -> Result<ExportInfo, OutputError> {
         if self.entries.is_empty() {
             return Err(OutputError::InvalidConfig(
                 "highlight ring buffer is empty".to_string(),
             ));
         }
-        let (target_w, target_h) = self.orientation_dimensions(orientation).ok_or_else(|| {
-            OutputError::InvalidConfig("ring buffer has no frame dimensions".to_string())
-        })?;
+        let (mut target_w, mut target_h) =
+            self.orientation_dimensions(orientation).ok_or_else(|| {
+                OutputError::InvalidConfig("ring buffer has no frame dimensions".to_string())
+            })?;
+        if cues.is_some() && orientation == ClipOrientation::Portrait {
+            // Both dimensions must be even for 4:2:0. Use multiples of 18 × 32.
+            let units = (target_h / 32).max(1);
+            (target_w, target_h) = (units * 18, units * 32);
+        }
         let mut config = base_config.clone();
         config.width = target_w;
         config.height = target_h;
@@ -257,9 +404,70 @@ impl HighlightRingBuffer {
         config.record_audio_tracks = 1;
         config.validate()?;
 
-        let path_buf = path.as_ref().to_path_buf();
-        let mut output = FfmpegOutput::record_mp4(config.clone(), &path_buf)?;
+        let (srt, subtitle_count) = render_srt(cues.unwrap_or_default());
+        let subtitle_path = if subtitle_count > 0 {
+            let sidecar = std::path::absolute(path.with_extension("srt")).map_err(srt_io)?;
+            if sidecar == std::path::absolute(path).map_err(srt_io)? {
+                return Err(OutputError::InvalidConfig(
+                    "MP4 and SRT paths must differ".into(),
+                ));
+            }
+            // Replace atomically so a pre-existing link cannot redirect the subtitle write.
+            let parent = sidecar.parent().ok_or_else(|| {
+                OutputError::InvalidConfig("SRT path must have a filename".into())
+            })?;
+            let mut file = tempfile::NamedTempFile::new_in(parent).map_err(srt_io)?;
+            file.write_all(srt.as_bytes()).map_err(srt_io)?;
+            file.persist(&sidecar)
+                .map_err(|error| srt_io(error.error))?;
+            Some(sidecar)
+        } else {
+            None
+        };
 
+        let stats = if let Some(path_str) = subtitle_path.as_deref().and_then(Path::to_str) {
+            // Publish the MP4 only after a complete encode, including when the retry is needed.
+            let destination = std::path::absolute(path).map_err(mp4_io)?;
+            let movie = tempfile::NamedTempFile::new_in(destination.parent().ok_or_else(|| {
+                OutputError::InvalidConfig("MP4 path must have a filename".into())
+            })?)
+            .map_err(mp4_io)?;
+            let stats = match self.encode(movie.path(), &config, Some(&subtitles_filter(path_str)))
+            {
+                Ok(stats) => stats,
+                Err(error) => {
+                    eprintln!("Subtitle burn-in failed, retrying with the SRT sidecar: {error}");
+                    self.encode(movie.path(), &config, None)?
+                }
+            };
+            movie
+                .persist(destination)
+                .map_err(|error| mp4_io(error.error))?;
+            stats
+        } else {
+            self.encode(path, &config, None)?
+        };
+        Ok(ExportInfo {
+            path: path.to_path_buf(),
+            orientation,
+            width: target_w,
+            height: target_h,
+            frame_count: self.len(),
+            duration_ms: self.duration_ms(),
+            stats,
+            subtitle_count,
+            subtitle_path: subtitle_path.map(|path| path.to_string_lossy().into_owned()),
+        })
+    }
+
+    fn encode(
+        &self,
+        path: &Path,
+        config: &FfmpegConfig,
+        video_filter: Option<&str>,
+    ) -> Result<OutputStats, OutputError> {
+        let (target_w, target_h) = (config.width, config.height);
+        let mut output = FfmpegOutput::record_mp4_filtered(config.clone(), path, video_filter)?;
         let samples_per_frame =
             ((self.sample_rate as f64 / self.fps as f64).round() as usize).max(1);
         let expected_audio = samples_per_frame * self.channels as usize;
@@ -284,18 +492,7 @@ impl HighlightRingBuffer {
             }
         }
 
-        let stats = output.finish()?;
-        let frame_count = self.entries.len();
-        let duration_ms = (frame_count as f64 * 1000.0 / self.fps as f64).round() as u64;
-        Ok(ExportInfo {
-            path: path_buf,
-            orientation,
-            width: target_w,
-            height: target_h,
-            frame_count,
-            duration_ms,
-            stats,
-        })
+        output.finish()
     }
 
     pub fn export_landscape_mp4(
@@ -320,5 +517,119 @@ fn make_even(value: u32) -> u32 {
         value.max(2)
     } else {
         value.saturating_sub(1).max(2)
+    }
+}
+
+fn srt_io(source: std::io::Error) -> OutputError {
+    OutputError::Io {
+        stream: "SRT sidecar",
+        source,
+    }
+}
+
+fn mp4_io(source: std::io::Error) -> OutputError {
+    OutputError::Io {
+        stream: "highlight MP4",
+        source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cue(start_ms: u64, end_ms: u64, text: &str) -> SubtitleCue {
+        SubtitleCue {
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn formats_numbered_utf8_srt_with_safe_lines_and_corrected_end_times() {
+        let cues = [
+            cue(0, 5, " \r\n\0\x1b"),
+            cue(
+                3_723_004,
+                3_723_004,
+                " こんにちは\r\n\r\n \0\t\r\n世界\x1b\rです ",
+            ),
+            cue(60_999, 1, "終了"),
+        ];
+        assert_eq!(
+            format_srt(&cues),
+            "1\n01:02:03,004 --> 01:02:03,104\nこんにちは\n世界\nです\n\n2\n00:01:00,999 --> 00:01:01,099\n終了\n\n"
+        );
+        assert!(format_srt(&[]).is_empty());
+    }
+
+    #[test]
+    fn slices_and_clamps_inclusive_window_boundaries() {
+        let cues = [
+            cue(10, 99, "before"),
+            cue(50, 100, "touches start"),
+            cue(75, 120, "left"),
+            cue(130, 140, "inside"),
+            cue(150, 250, "right"),
+            cue(200, 230, "touches end"),
+            cue(201, 250, "after"),
+        ];
+        assert_eq!(
+            slice_cues_for_window(&cues, 100, 200),
+            [
+                cue(0, 0, "touches start"),
+                cue(0, 20, "left"),
+                cue(30, 40, "inside"),
+                cue(50, 100, "right"),
+                cue(100, 100, "touches end"),
+            ]
+        );
+        assert!(slice_cues_for_window(&cues, 200, 100).is_empty());
+    }
+
+    #[test]
+    fn escapes_both_ffmpeg_filter_parsing_layers() {
+        assert_eq!(
+            subtitles_filter(r"C:\Clips\it's [a,b];clip.srt"),
+            r"subtitles=filename='C\:\\Clips\\it\'\''s [a,b];clip.srt'"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retry_keeps_sidecar_when_ffmpeg_cannot_burn_subtitles() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("ffmpeg-no-subtitles");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nfor arg do\n case \"$arg\" in subtitles=*) exit 1;; esac\ndone\nexec ffmpeg \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = FfmpegConfig::new(160, 90, 10);
+        config.encoder = flat_core::VideoEncoderKind::X264;
+        config.ffmpeg_bin = wrapper.display().to_string();
+        let mut ring = HighlightRingBuffer::new(1.0, 10, 48_000, 2);
+        ring.push_frame(Frame::filled(160, 90, [20, 30, 40, 255]))
+            .unwrap();
+        let path = dir.path().join("retry.mp4");
+        let info = ring
+            .export_mp4_impl(
+                &path,
+                ClipOrientation::Portrait,
+                &config,
+                Some(&[cue(0, 100, "再生")]),
+            )
+            .unwrap();
+        assert_eq!((info.width, info.height), (90, 160));
+        assert_eq!(info.subtitle_count, 1);
+        assert!(std::fs::metadata(path).unwrap().len() > 0);
+        assert_eq!(
+            std::fs::read_to_string(info.subtitle_path.unwrap()).unwrap(),
+            "1\n00:00:00,000 --> 00:00:00,100\n再生\n\n"
+        );
     }
 }

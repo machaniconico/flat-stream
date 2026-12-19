@@ -362,6 +362,12 @@ export interface PreflightReport {
   checks: PreflightCheckItem[];
 }
 
+export interface SubtitleCue {
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+
 export interface ExportInfo {
   path: string;
   orientation: "landscape" | "portrait";
@@ -370,6 +376,8 @@ export interface ExportInfo {
   frame_count: number;
   duration_ms: number;
   stats: OutputStats;
+  subtitleCount?: number;
+  subtitlePath?: string | null;
 }
 
 /** chat.rs / whisper.rs は camelCase */

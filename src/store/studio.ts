@@ -149,7 +149,7 @@ export interface StudioState {
   toggleActiveTopic(topicId: string): Promise<void>;
   toggleTopicDone(topicId: string): Promise<void>;
   addMarker(label: string): Promise<void>;
-  exportClip(vertical: boolean, markerId: string | null, path: string): Promise<void>;
+  exportClip(vertical: boolean, markerId: string | null, path: string, includeSubtitles?: boolean): Promise<void>;
   pushSubtitle(input: { speaker: string; text: string; translation: string }): Promise<boolean>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(): Promise<void>;
@@ -1329,13 +1329,14 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
-    async exportClip(vertical, markerId, path) {
+    async exportClip(vertical, markerId, path, includeSubtitles) {
       if (get().pending.exporting) return;
       setPending("exporting", true);
       try {
         // 書き出しは長いので書き込みキューを塞がない
-        const info = await api().exportHighlightClip(path, vertical, markerId);
-        notify("success", `クリップを書き出しました: ${info.path}`);
+        const info = await api().exportHighlightClip(path, vertical, markerId, includeSubtitles);
+        const subtitles = info.subtitleCount ? `（字幕 ${info.subtitleCount} 件）` : "";
+        notify("success", `クリップを書き出しました: ${info.path}${subtitles}`);
       } catch (error) {
         notify("error", `クリップを書き出せません: ${String(error)}`);
       } finally {

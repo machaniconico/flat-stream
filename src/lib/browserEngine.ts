@@ -1,5 +1,6 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
+import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseOutput, parseProject, serializeProject } from "./projectJson";
@@ -22,6 +23,7 @@ import type {
   Project,
   Slide,
   StudioModeState,
+  SubtitleCue,
   WhisperConfig,
   WhisperStatus,
 } from "./types";
@@ -33,10 +35,20 @@ export interface ClipSink {
     vertical: boolean;
     endAt: number;
     durationMs: number;
-  }): Promise<{ width: number; height: number; frameCount: number; durationMs: number } | null>;
+    subtitleHistory?: readonly SubtitleCue[];
+  }): Promise<{
+    width: number;
+    height: number;
+    frameCount: number;
+    durationMs: number;
+    subtitleCount?: number;
+    subtitlePath?: string | null;
+  } | null>;
 }
 
 const SILENCE_DB = -96;
+const SUBTITLE_HISTORY_CAPACITY = 200;
+const SUBTITLE_DISPLAY_MS = 3500;
 export function validStreamUrl(input: string) {
   if (/[\s\p{Cc}#]/u.test(input)) return false;
   const match = /^(?:rtmps?|srt):\/\/([a-z0-9._-]+|\[[\da-f:]+\])(?::(\d+))?(?:[/?].*)?$/i.exec(input);
@@ -162,6 +174,14 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let subtitleEnabled = true;
   // engine.rs の scene.subtitle と同じ。起動直後は slide、読込時は最後の字幕、push で live、clear で cleared
   let liveSubtitle: LiveSubtitleState = { state: "slide" };
+  const subtitleHistory: SubtitleCue[] = [];
+  const endSubtitleCue = (at: number) => {
+    const last = subtitleHistory.at(-1);
+    if (last) {
+      last.end_ms = Math.min(last.end_ms, at);
+      if (last.end_ms <= last.start_ms) subtitleHistory.pop();
+    }
+  };
   let nextComment = 0;
   let outputSince: number | null = null;
   let bufferedMs = 0;
@@ -242,6 +262,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     activeTopic = null;
     subtitleEnabled = true;
     liveSubtitle = initialSubtitle(next);
+    subtitleHistory.length = 0;
     marks.clear();
     arrivals.length = 0;
     lastTrigger = null;
@@ -583,7 +604,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         project.highlights.push(marker);
         return clone(marker);
       }),
-    exportHighlightClip: async (path, vertical, markerId) => {
+    exportHighlightClip: async (path, vertical, markerId, includeSubtitles) => {
       if (!/\.mp4$/i.test(path)) throw "Select an output path ending in .mp4";
       if (highlightSeconds() <= 0) throw "The highlight buffer has no captured frames";
       let endAt = capturing() ? now() : lastCapture;
@@ -597,7 +618,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (marker.duration_ms > 0) durationMs = Math.min(durationMs, marker.duration_ms);
       }
       const webm = path.replace(/\.mp4$/i, ".webm");
-      const result = await options.clip?.export({ path: webm, vertical, endAt, durationMs });
+      const history = includeSubtitles ? subtitleHistory.map((cue) => ({ ...cue })) : undefined;
+      const result = await options.clip?.export({
+        path: webm, vertical, endAt, durationMs,
+        ...(history && { subtitleHistory: history }),
+      });
       if (!result) throw "The highlight buffer has no captured frames";
       return {
         path: webm,
@@ -607,6 +632,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         frame_count: result.frameCount,
         duration_ms: result.durationMs,
         stats: { ...emptyStats(), video_frames: result.frameCount },
+        ...(history && {
+          subtitleCount: result.subtitleCount ??
+            sliceClipSubtitles(history, endAt - result.durationMs, endAt).length,
+          subtitlePath: result.subtitlePath ?? null,
+        }),
       } satisfies ExportInfo;
     },
     pushSubtitle: (input) =>
@@ -615,11 +645,19 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const index = project.subtitles.findIndex((item) => item.id === entry.id);
         if (index < 0) project.subtitles.push(entry);
         else project.subtitles[index] = entry;
+        const at = now();
+        endSubtitleCue(at);
+        const text = entry.translation ?? entry.text;
+        if (text.trim()) {
+          if (subtitleHistory.length === SUBTITLE_HISTORY_CAPACITY) subtitleHistory.shift();
+          subtitleHistory.push({ start_ms: at, end_ms: at + SUBTITLE_DISPLAY_MS, text });
+        }
         liveSubtitle = { state: "live", entry: clone(entry) };
         return clone(entry);
       }),
     clearSubtitle: () =>
       call(() => {
+        endSubtitleCue(now());
         liveSubtitle = { state: "cleared" };
       }),
     toggleSubtitleOverlay: (enabled) =>

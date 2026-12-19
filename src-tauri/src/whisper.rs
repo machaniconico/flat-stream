@@ -1,6 +1,6 @@
 use crate::{
     chat::loopback_authority,
-    engine::{err, lock, StudioResult, StudioState},
+    engine::{epoch_ms, err, lock, StudioResult, StudioState},
 };
 use flat_core::SubtitleEntry;
 use serde::{Deserialize, Serialize};
@@ -596,14 +596,17 @@ impl Session {
             return;
         }
         let end_ms = segment.end_ms;
-        scene.push_whisper(SubtitleEntry {
-            start_ms: end_ms.saturating_sub((config.segment_seconds * 1000.0).round() as u64),
-            end_ms,
-            text: text.clone(),
-            language: Some(config.language.clone()),
-            speaker: config.speaker.clone(),
-            ..Default::default()
-        });
+        scene.push_whisper(
+            SubtitleEntry {
+                start_ms: end_ms.saturating_sub((config.segment_seconds * 1000.0).round() as u64),
+                end_ms,
+                text: text.clone(),
+                language: Some(config.language.clone()),
+                speaker: config.speaker.clone(),
+                ..Default::default()
+            },
+            epoch_ms(),
+        );
         let mut status = lock(&self.status);
         status.last_transcript = Some(text);
         status.segments_processed += 1;

@@ -479,6 +479,7 @@ function Highlights() {
   const backend = useStudio((s) => s.api.backend);
   const [label, setLabel] = useState("");
   const [file, setFile] = useState("");
+  const [includeSubtitles, setIncludeSubtitles] = useState(false);
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -488,26 +489,26 @@ function Highlights() {
 
   const exportClip = (vertical: boolean, markerId: string | null) => {
     const path = clipPath(vertical, file);
-    void useStudio.getState().exportClip(vertical, markerId, path);
+    void useStudio.getState().exportClip(vertical, markerId, path, includeSubtitles);
   };
 
   const buttons = (markerId: string | null, name: string) => (
     <div className="flex gap-1">
       <button
         type="button"
-        className="btn !px-2"
+        className="btn !px-2 pointer-coarse:min-h-11"
         disabled={exporting || seconds <= 0}
-        aria-label={`${name}を縦型ショートで書き出し`}
+        aria-label={`${name}を${includeSubtitles ? "字幕付き 9:16 ショート" : "縦型ショート"}で書き出し`}
         onClick={() => exportClip(true, markerId)}
       >
-        <Smartphone size={13} />
-        縦型
+        <Smartphone size={13} aria-hidden="true" />
+        {includeSubtitles ? "字幕付き 9:16" : "縦型"}
       </button>
       <button
         type="button"
-        className="btn !px-2"
+        className="btn !px-2 pointer-coarse:min-h-11"
         disabled={exporting || seconds <= 0}
-        aria-label={`${name}を横型クリップで書き出し`}
+        aria-label={`${name}を${includeSubtitles ? "字幕付き " : ""}横型クリップで書き出し`}
         onClick={() => exportClip(false, markerId)}
       >
         <Clapperboard size={13} />
@@ -539,7 +540,16 @@ function Highlights() {
         value={file}
         onChange={(event) => setFile(event.target.value)}
       />
-      <div className="mt-2 flex items-center justify-between gap-2">
+      <label className="mt-1 flex min-h-8 items-center gap-2 pointer-coarse:min-h-11">
+        <input
+          type="checkbox"
+          checked={includeSubtitles}
+          disabled={exporting}
+          onChange={(event) => setIncludeSubtitles(event.target.checked)}
+        />
+        字幕を含める
+      </label>
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
         <span>
           直近の映像 <span className="num">{seconds.toFixed(1)} s</span>
         </span>
@@ -555,7 +565,7 @@ function Highlights() {
       )}
       <ul className="mt-2 space-y-1">
         {markers.map((marker) => (
-          <li key={marker.id} className="flex items-center justify-between gap-2">
+          <li key={marker.id} className="flex flex-wrap items-center justify-between gap-2">
             <span className="min-w-0 truncate" title={marker.label}>
               <span className="num mr-2 text-[11px] text-faint">{formatClock(marker.timestamp_ms)}</span>
               {marker.label}

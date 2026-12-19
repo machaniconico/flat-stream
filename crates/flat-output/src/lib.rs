@@ -8,7 +8,9 @@ pub use ffmpeg::{
     detect_available_encoders, parse_available_encoders, resolve_encoder, FfmpegConfig,
     FfmpegOutput, OutputTarget,
 };
-pub use highlight::{ClipOrientation, ExportInfo, HighlightRingBuffer};
+pub use highlight::{
+    format_srt, slice_cues_for_window, ClipOrientation, ExportInfo, HighlightRingBuffer, SubtitleCue,
+};
 pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
 pub use stats::OutputStats;
 pub use virtual_cam::{

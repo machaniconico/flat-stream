@@ -270,9 +270,14 @@ pub async fn export_highlight_clip(
     path: PathBuf,
     vertical: bool,
     marker_id: Option<String>,
+    include_subtitles: Option<bool>,
 ) -> StudioResult<ExportInfo> {
     blocking(studio, move |engine| {
-        engine.export_highlight_clip(path, vertical, marker_id.as_deref())
+        if include_subtitles.unwrap_or(false) {
+            engine.export_highlight_clip_with_options(path, vertical, marker_id.as_deref(), true)
+        } else {
+            engine.export_highlight_clip(path, vertical, marker_id.as_deref())
+        }
     })
     .await
 }
