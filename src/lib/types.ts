@@ -66,6 +66,17 @@ export interface MagicMoveTransition {
   easing: Easing;
 }
 
+export interface ObsWsStatus {
+  running: boolean;
+  port: number | null;
+  address: string | null;
+  authRequired: boolean;
+  connections: number;
+  identified: number;
+  revision: number;
+  lastError: string | null;
+}
+
 export interface StudioModeState {
   enabled: boolean;
   programSlideId: string;

@@ -1,6 +1,7 @@
 use crate::{
     chat::{ChatConnectConfig, ChatStatus},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
+    obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
     output::{OutputStatus, SystemCapabilities},
     whisper::{WhisperConfig, WhisperStatus},
 };
@@ -364,4 +365,29 @@ pub async fn stop_virtual_camera(studio: Studio<'_>) -> StudioResult<()> {
 #[tauri::command]
 pub fn push_keystroke(studio: Studio<'_>, text: String) {
     studio.push_keystroke(text);
+}
+
+type ObsManager<'a> = State<'a, Arc<ObsWsManager>>;
+type ObsStudio<'a> = State<'a, (Arc<StudioEngine>, Arc<ObsWsManager>)>;
+
+#[tauri::command]
+pub async fn start_obs_websocket(
+    studio: ObsStudio<'_>,
+    port: u16,
+    password: Option<String>,
+) -> StudioResult<ObsWsStatus> {
+    let config = ObsWsConfig::new(port, password)?;
+    let (engine, manager) = studio.inner().clone();
+    spawn_blocking(move || manager.start(engine, config)).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stop_obs_websocket(studio: ObsManager<'_>) -> StudioResult<ObsWsStatus> {
+    let manager = Arc::clone(studio.inner());
+    spawn_blocking(move || manager.stop()).await.map_err(err)
+}
+
+#[tauri::command]
+pub fn get_obs_websocket_status(studio: ObsManager<'_>) -> ObsWsStatus {
+    studio.status()
 }

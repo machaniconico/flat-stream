@@ -280,6 +280,10 @@ impl StudioEngine {
         Ok(scene.project.clone())
     }
 
+    pub fn selected_slide_id(&self) -> Option<String> {
+        lock(&self.scene).selected.clone()
+    }
+
     pub fn select_slide(&self, slide_id: &str) -> StudioResult<Slide> {
         let mut scene = lock(&self.scene);
         let target = scene
@@ -465,6 +469,19 @@ impl StudioEngine {
 
     pub fn get_audio_state(&self) -> Vec<AudioSourceConfig> {
         lock(&self.scene).project.audio_sources.clone()
+    }
+
+    pub fn set_audio_source_muted(&self, id: &str, muted: Option<bool>) -> StudioResult<bool> {
+        let mut scene = lock(&self.scene);
+        let StudioState { project, mixer, .. } = &mut *scene;
+        let source = project.audio_sources.iter_mut()
+            .find(|source| source.id == id)
+            .ok_or_else(|| missing("audio source", id))?;
+        let channel = mixer.source_mut(id).ok_or_else(|| missing("audio source", id))?;
+        let value = muted.unwrap_or(!source.muted);
+        source.muted = value;
+        channel.config.muted = value;
+        Ok(value)
     }
 
     pub fn update_audio_source(

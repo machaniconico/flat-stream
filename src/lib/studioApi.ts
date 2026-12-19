@@ -18,6 +18,7 @@ import type {
   HighlightMarker,
   Layer,
   MagicMoveTransition,
+  ObsWsStatus,
   OutputConfig,
   OutputStats,
   OutputStatus,
@@ -36,6 +37,9 @@ import type {
 
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
+  startObsWebsocket?(port: number, password: string | null): Promise<ObsWsStatus>;
+  stopObsWebsocket?(): Promise<ObsWsStatus>;
+  getObsWebsocketStatus?(): Promise<ObsWsStatus>;
   setGuestFrame?(roomId: string, jpeg: string | null): Promise<void>;
   startVirtualCamera(device: string | null): Promise<void>;
   stopVirtualCamera(): Promise<void>;
@@ -111,6 +115,9 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
+    startObsWebsocket: (port, password) => invoke("start_obs_websocket", { port, password }),
+    stopObsWebsocket: () => invoke("stop_obs_websocket"),
+    getObsWebsocketStatus: () => invoke("get_obs_websocket_status"),
     setGuestFrame: (roomId, jpeg) => invoke("set_guest_frame", { roomId, jpeg }),
     getStudioMode: () => invoke("get_studio_mode"),
     setStudioMode: (enabled) => invoke("set_studio_mode", { enabled }),

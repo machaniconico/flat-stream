@@ -1,6 +1,7 @@
 pub mod chat;
 mod commands;
 pub mod engine;
+pub mod obs_ws;
 mod output;
 pub mod whisper;
 
@@ -10,9 +11,15 @@ use std::sync::Arc;
 
 pub fn run() {
     let studio = Arc::new(engine::StudioEngine::new());
+    let obs = Arc::new(obs_ws::ObsWsManager::default());
     tauri::Builder::default()
         .manage(studio.clone())
+        .manage(obs.clone())
+        .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::start_obs_websocket,
+            commands::stop_obs_websocket,
+            commands::get_obs_websocket_status,
             commands::get_project,
             commands::get_studio_mode,
             commands::set_studio_mode,
@@ -75,6 +82,7 @@ pub fn run() {
         .expect("failed to build the Flat Stream desktop app")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                obs.stop();
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();
                 let _ = studio.stop_virtual_camera();
