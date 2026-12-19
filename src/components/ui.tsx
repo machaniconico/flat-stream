@@ -49,7 +49,7 @@ export function RecordingTracks({ mask = 1, onChange, output = false }: {
           return (
             <button key={track} type="button" aria-label={`Track ${track}`}
               aria-pressed={Boolean(mask & bit)} aria-disabled={required}
-              className="btn min-h-[28px] px-0 aria-pressed:border-select aria-pressed:bg-select/15 aria-pressed:font-bold aria-pressed:underline pointer-coarse:min-h-11"
+              className="btn min-h-[28px] px-0 aria-pressed:underline pointer-coarse:min-h-11"
               onClick={() => { if (!required) onChange(mask ^ bit); }}>
               {output ? `Track ${track}` : track}
             </button>

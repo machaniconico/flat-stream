@@ -313,7 +313,7 @@ function Comments() {
             <li
               key={comment.id}
               className={`enter flex items-start gap-2 rounded-md px-2 py-1 ${
-                comment.pinned ? "bg-raised ring-1 ring-mon/55 ring-inset" : "hover:bg-raised"
+                comment.pinned ? "selected-row border" : "border border-transparent hover:bg-raised"
               }`}
             >
               <div className="min-w-0 flex-1">
@@ -325,7 +325,7 @@ function Comments() {
               </div>
               <button
                 type="button"
-                className={`btn btn-icon ${comment.pinned ? "!border-mon text-mon" : "btn-quiet"}`}
+                className="btn btn-icon btn-quiet"
                 aria-pressed={comment.pinned}
                 aria-label={`${comment.author} のコメントを${comment.pinned ? "画面から外す" : "画面にピン留め"}`}
                 title={comment.pinned ? "画面から外す" : "画面にピン留め"}
@@ -425,7 +425,7 @@ function Topics() {
             return (
               <li
                 key={topic.id}
-                className={`flex items-center gap-2 rounded-md px-2 ${isActive ? "bg-raised ring-1 ring-select/60 ring-inset" : ""}`}
+                className={`flex items-center gap-2 rounded-md px-2 ${isActive ? "selected-row border" : "border border-transparent"}`}
               >
                 <input
                   type="checkbox"

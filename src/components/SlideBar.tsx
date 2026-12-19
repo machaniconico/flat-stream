@@ -37,29 +37,35 @@ export function SlideBar() {
   return (
     <section aria-label="Magic Move スライド" className="border-t border-line bg-panel">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-1.5">
+        {current && (
+          <div role="group" aria-label={`選択中のスライド: ${current.name}`}
+            className="flex items-center gap-1 rounded-md border border-line-strong pl-2">
+            {editing !== current.id && (
+              <span className="max-w-28 truncate text-xs font-medium" title={current.name}>{current.name}</span>
+            )}
+            {editing === current.id ? (
+              <input autoFocus className="field !w-32" aria-label="スライド名" defaultValue={current.name}
+                onFocus={(e) => e.target.select()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Escape") e.currentTarget.value = current.name;
+                  if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
+                }}
+                onBlur={(e) => {
+                  setEditing(null);
+                  void useStudio.getState().renameSlide(current.id, e.target.value);
+                }} />
+            ) : (
+              <button className="btn btn-icon btn-quiet" aria-label="スライド名を変更" title={`「${current.name}」の名前を変更`}
+                onClick={() => setEditing(current.id)}><Pencil size={14} /></button>
+            )}
+            <button className="btn btn-icon btn-quiet" aria-label="スライドを複製" title={`「${current.name}」を複製`}
+              onClick={() => void useStudio.getState().duplicateSlide()}><Copy size={14} /></button>
+          </div>
+        )}
         <h2 className="heading">Magic Move</h2>
         {current && (
           <>
-            <div className="flex items-center gap-1">
-              {editing === current.id ? (
-                <input autoFocus className="field !w-32" aria-label="スライド名" defaultValue={current.name}
-                  onFocus={(e) => e.target.select()}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing) return;
-                    if (e.key === "Escape") e.currentTarget.value = current.name;
-                    if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
-                  }}
-                  onBlur={(e) => {
-                    setEditing(null);
-                    void useStudio.getState().renameSlide(current.id, e.target.value);
-                  }} />
-              ) : (
-                <button className="btn btn-icon btn-quiet" aria-label="スライド名を変更" title="スライド名を変更"
-                  onClick={() => setEditing(current.id)}><Pencil size={14} /></button>
-              )}
-              <button className="btn btn-icon btn-quiet" aria-label="スライドを複製" title="スライドを複製"
-                onClick={() => void useStudio.getState().duplicateSlide()}><Copy size={14} /></button>
-            </div>
             <Segmented
               label="イージング"
               value={current.transition.easing}
@@ -116,13 +122,11 @@ export function SlideBar() {
                 onClick={() => void selectSlide(slide.id)}
                 onDoubleClick={() => setEditing(slide.id)}
                 onKeyDown={(e) => { if (active && e.key === "F2") setEditing(slide.id); }}
-                className={`block overflow-hidden rounded-md border ${
-                  active ? "border-select ring-1 ring-select" : "border-line hover:border-line-strong"
-                }`}
+                className="selectable block overflow-hidden rounded-md border"
               >
                 <Thumbnail slide={slide} />
-                <span className="flex w-28 gap-1.5 bg-raised px-1.5 text-[11px]">
-                  <span className="num text-faint">{index + 1}</span>
+                <span className="flex w-28 gap-1.5 px-1.5 text-[11px]">
+                  <span className={active ? "num text-select" : "num text-faint"}>{index + 1}</span>
                   <span className="truncate">{slide.name}</span>
                 </span>
               </button>

@@ -3,7 +3,11 @@ use crate::{FfmpegConfig, OutputError};
 use flat_render::Frame;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::{sync::mpsc, thread, time::Duration};
+use std::{
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone)]
 pub struct VirtualCameraConfig {
@@ -81,7 +85,7 @@ impl VirtualCameraOutput {
         // FFmpeg opens the device only after receiving video. Wait for its
         // first progress report before exposing a live camera to the studio.
         let child = Command::new("ffmpeg")
-            .args(["-progress", "pipe:1"])
+            .args(["-stats_period", "0.05", "-progress", "pipe:1"])
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -119,8 +123,23 @@ impl VirtualCameraOutput {
                 }
             })
             .map_err(io_error)?;
-        camera.write_frame(&Frame::new(camera.config.width, camera.config.height))?;
-        if rx.recv_timeout(Duration::from_secs(5)).is_err() || !camera.is_live() {
+        let frame = Frame::new(camera.config.width, camera.config.height);
+        camera.write_frame(&frame)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining.min(Duration::from_millis(150))) {
+                Ok(()) => {
+                    ready = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if camera.is_live() => {
+                    camera.write_frame(&frame)?;
+                }
+                Err(_) => break,
+            }
+        }
+        if !ready || !camera.is_live() {
             return Err(OutputError::InvalidConfig(format!(
                 "cannot output video to {} (check v4l2loopback and write permissions)",
                 camera.device()

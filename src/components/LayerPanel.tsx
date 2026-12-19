@@ -46,7 +46,6 @@ const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
   { type: "browser", label: "ブラウザ", Icon: Globe },
   { type: "text", label: "テキスト", Icon: Type },
   { type: "color_card", label: "カラー", Icon: Palette },
-  { type: "privacy", label: "目隠し", Icon: ShieldCheck },
 ];
 
 function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
@@ -59,7 +58,7 @@ function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
       transform: { ...l.transform, [key]: !l.transform[key] },
     }));
   return (
-    <li className={`rounded-md ${selected ? "bg-raised ring-1 ring-select/60 ring-inset" : ""}`}>
+    <li className={`rounded-md border ${selected ? "selected-row" : "border-transparent"}`}>
       <div className="flex items-center">
         <button
           type="button"
@@ -74,20 +73,20 @@ function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
         </button>
         <button
           type="button"
-          className="btn btn-quiet btn-icon"
+          className="btn btn-quiet btn-icon min-h-8 min-w-8 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
           aria-label={`${layer.name} を${visible ? "非表示にする" : "表示する"}`}
           onClick={() => toggle("visible")}
         >
-          {visible ? <Eye size={14} /> : <EyeOff size={14} />}
+          {visible ? <Eye size={16} /> : <EyeOff size={16} className="text-faint" />}
         </button>
         <button
           type="button"
-          className="btn btn-quiet btn-icon"
+          className="btn btn-quiet btn-icon min-h-8 min-w-8 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
           aria-label={`${layer.name} を${locked ? "ロック解除する" : "ロックする"}`}
           aria-pressed={locked}
           onClick={() => toggle("locked")}
         >
-          {locked ? <Lock size={14} className="text-warn" /> : <LockOpen size={14} />}
+          {locked ? <Lock size={16} className="text-select" /> : <LockOpen size={16} className="text-faint" />}
         </button>
       </div>
       {selected && (
@@ -147,13 +146,21 @@ export function LayerPanel() {
               type="button"
               className="btn !justify-start !px-2"
               onClick={() => void useStudio.getState().addLayer(type)}
-              title={type === "privacy" ? "不透明な目隠しを全スライドに追加" : undefined}
             >
-              <Icon size={14} className={type === "privacy" ? "text-warn" : "text-muted"} />
+              <Icon size={14} className="text-muted" />
               {label}
             </button>
           ))}
         </div>
+      </div>
+      <div className="section">
+        <h2 className="heading mb-2">プライバシー保護</h2>
+        <button type="button" className="btn w-full justify-start px-2"
+          title="不透明な目隠しを全スライドに追加"
+          onClick={() => void useStudio.getState().addLayer("privacy")}>
+          <ShieldCheck size={14} className="text-warn" />
+          目隠し
+        </button>
       </div>
       <div className="min-h-24 flex-1 overflow-y-auto p-2">
         <h2 className="heading px-1.5 pb-1">レイヤー一覧</h2>

@@ -480,7 +480,9 @@ export function Inspector() {
   const layer = useStudio((s) =>
     currentSlide(s)?.layers.find((l) => l.id === s.selectedLayerId),
   );
-  const autoReframe = useStudio((s) => s.project.dual_canvas.auto_reframe);
+  const canvas = useStudio((s) => s.project.dual_canvas);
+  const fps = useStudio((s) => s.project.output.fps);
+  const view = useStudio((s) => s.studioMode.enabled && s.viewMode === "dual" ? "landscape" : s.viewMode);
   if (layer) return <LayerForm key={layer.id} layer={layer} />;
   return (
     <div>
@@ -490,7 +492,10 @@ export function Inspector() {
         </h3>
         <div className="flex flex-col items-center gap-2 rounded-md border border-dashed border-line-strong px-3 py-5 text-center text-muted">
           <MousePointerClick size={18} aria-hidden />
-          <p>キャンバスかレイヤー一覧でレイヤーを選ぶと、座標や見た目を編集できます。</p>
+          <p className="leading-6 text-balance">
+            キャンバスか一覧でレイヤーを選ぶと、<br />
+            位置や見た目を編集できます。
+          </p>
         </div>
       </section>
       <section aria-labelledby="inspector-canvas" className="border-t-8 border-obsidian">
@@ -501,13 +506,27 @@ export function Inspector() {
           <Frame size={14} aria-hidden />
           キャンバス全体の設定
         </h3>
+        <dl className="section space-y-2 text-muted">
+          {(["landscape", "portrait"] as const).map((orientation) =>
+            (view === "dual" || view === orientation) && (
+              <div key={orientation} className="flex justify-between">
+                <dt>{orientation === "landscape" ? "横" : "縦"}の解像度</dt>
+                <dd className="num text-ink">{canvas[orientation].width} × {canvas[orientation].height} px</dd>
+              </div>
+            )
+          )}
+          <div className="flex justify-between">
+            <dt>出力フレームレート</dt>
+            <dd className="num text-ink">{fps} fps</dd>
+          </div>
+        </dl>
         <div className="section">
           <h4 className="heading mb-2">縦 9:16 の作り方</h4>
           <label className="flex items-start gap-2">
             <input
               type="checkbox"
               className="mt-[3px] flex-none"
-              checked={autoReframe}
+              checked={canvas.auto_reframe}
               onChange={(event) => useStudio.getState().setAutoReframe(event.target.checked)}
             />
             <span>自動リフレーム（中央を切り抜いて全面表示）</span>

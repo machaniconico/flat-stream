@@ -43,7 +43,7 @@ export function Sidebar() {
             onClick={() => setTab(id)}
             className={`flex min-h-10 flex-1 items-center justify-center gap-1.5 border-b-2 ${
               tab === id
-                ? "border-ink font-semibold text-ink"
+                ? "border-select font-semibold text-select"
                 : "border-transparent text-muted hover:text-ink"
             }`}
           >

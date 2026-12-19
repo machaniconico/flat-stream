@@ -22,8 +22,10 @@ export function StatusBar() {
       <span className={output?.replayBufferActive ? "text-mon" : ""}>
         REPLAY {output?.replayBufferActive ? "ON" : "OFF"} {(output?.highlightSeconds ?? 0).toFixed(1)} / {config.replay_buffer_seconds} s
       </span>
-      <span className="ml-auto text-ink">{encoder}</span>
-      <span title="出力設定">{config.fps} fps · {config.video_bitrate_kbps} kbps</span>
+      <span className="ml-auto" title="出力設定">
+        出力 <span className="text-ink">{encoder}</span>{" "}
+        <span>{config.fps} fps · {config.video_bitrate_kbps} kbps</span>
+      </span>
       <span className={dropped ? "text-warn" : ""}>DROP {dropped} ({(total ? dropped * 100 / total : 0).toFixed(1)}%)</span>
     </footer>
   );

@@ -545,7 +545,7 @@ export function CanvasStage() {
       )}
       <dl className="num flex flex-wrap items-center gap-x-4 border-t border-line px-3 py-1 text-[11px] text-muted [&_dd]:inline [&_dd]:text-ink [&_dt]:mr-1 [&_dt]:inline">
         <div>
-          <dt>{studio ? "プレビュー" : "PREVIEW"}</dt>
+          <dt>プレビュー</dt>
           <dd>{fps} fps</dd>
         </div>
         {backend === "browser" && (

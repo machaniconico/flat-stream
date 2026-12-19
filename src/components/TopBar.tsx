@@ -24,6 +24,7 @@ const VIEWS: { value: ViewMode; label: string }[] = [
 
 export function TopBar() {
   const name = useStudio((s) => s.project.name);
+  const preset = PRESETS.find((p) => p.name === name);
   const studioMode = useStudio((s) => s.studioMode);
   const viewMode = useStudio((s) => s.viewMode);
   const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
@@ -58,16 +59,14 @@ export function TopBar() {
   const blockedReason = "この環境では利用できません（FFmpeg と映像エンコーダー が必要です）";
 
   return (
-    <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-panel px-3 py-2">
-      <div className="mr-1 min-w-0 leading-tight">
-        <h1 className="text-[13px] font-semibold tracking-tight">
+    <header className="flex flex-none flex-wrap items-center gap-1.5 border-b border-line bg-panel p-2 text-xs min-[1440px]:flex-nowrap pointer-coarse:py-1 [&_.seg>button]:px-1 2xl:[&_.seg>button]:px-1.5">
+      <div className="shrink-0 leading-tight">
+        <h1 className="text-[13px] font-semibold tracking-tight" title={name}>
           flat-stream <span className="font-normal text-muted">Studio</span>
         </h1>
-        <p className="max-w-40 truncate text-[11px] text-muted" title={name}>
-          {name}
-        </p>
+        {!preset && <p className="max-w-28 truncate text-xs text-muted" title={name}>{name}</p>}
       </div>
-      <div className="flex gap-1">
+      <div className="flex">
         <button className="btn btn-icon btn-quiet" aria-label="編集を元に戻す"
           title={onAir ? `${liveReason}は元に戻すを使えません` : `元に戻す ${bindings.undo}`.trim()} disabled={!canUndo || historyBlocked}
           onClick={() => void useStudio.getState().undo()}><Undo2 size={15} /></button>
@@ -75,10 +74,10 @@ export function TopBar() {
           title={onAir ? `${liveReason}はやり直すを使えません` : `やり直す ${bindings.redo}`.trim()} disabled={!canRedo || historyBlocked}
           onClick={() => void useStudio.getState().redo()}><Redo2 size={15} /></button>
       </div>
-      <span title={onAir ? `${liveReason}はプリセットを切り替えられません` : undefined}>
+      <span className="flex" title={onAir ? `${liveReason}はプリセットを切り替えられません` : undefined}>
         <Segmented
           label="プリセット"
-          value={PRESETS.find((p) => p.name === name)?.value ?? null}
+          value={preset?.value ?? null}
           options={PRESETS}
           onChange={(preset) => void applyPreset(preset)}
           disabled={onAir || pending.project}
@@ -87,63 +86,64 @@ export function TopBar() {
       <Segmented label="プレビュー画角" value={viewMode} options={VIEWS} onChange={setViewMode} />
       <button
         type="button"
-        className="btn aria-pressed:border-select aria-pressed:bg-select/15"
+        className="btn px-1.5"
         aria-pressed={studioMode.enabled}
         disabled={pending.studio || pending.project}
         title={studioMode.enabled ? "解除するとプレビューがそのまま出力されます" : "プレビューと番組出力を分けて編集"}
         onClick={() => void useStudio.getState().toggleStudioMode()}
       >
-        <Columns2 size={15} aria-hidden="true" />
+        <Columns2 size={15} aria-hidden="true" className="hidden 2xl:block" />
         スタジオモード
       </button>
       <button
         type="button"
-        className="btn"
+        className="btn px-1.5"
         aria-pressed={subtitleEnabled}
         onClick={() => void toggleSubtitleOverlay()}
       >
         {subtitleEnabled ? (
-          <Captions size={15} className="text-mon" />
+          <Captions size={15} className="hidden 2xl:block" />
         ) : (
-          <CaptionsOff size={15} className="text-faint" />
+          <CaptionsOff size={15} className="hidden text-faint 2xl:block" />
         )}
         AI字幕 {subtitleEnabled ? "ON" : "OFF"}
       </button>
 
-      <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
-        className="btn aria-pressed:border-mon aria-pressed:bg-mon/10 pointer-coarse:min-h-11"
-        disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
-        onClick={() => void useStudio.getState().toggleVirtualCamera()}>
-        <Video size={15} aria-hidden />
-        仮想カメラ{simulated && "（デモ）"} {pending.virtualCamera ? "処理中…" : virtualCameraLive ? "ON" : "OFF"}
-      </button>
-      <div className="ml-auto flex flex-wrap items-center gap-2">
-        <button type="button" className="btn btn-quiet" onClick={() => setModal("collections")}>
-          <Library size={15} />コレクション
+      <div role="group" aria-label="プロジェクト操作" className="ml-auto flex gap-0.5">
+        <button type="button" className="btn btn-icon btn-quiet" aria-label="コレクション" title="コレクション" onClick={() => setModal("collections")}>
+          <Library size={16} />
         </button>
-        <button type="button" className="btn btn-quiet" onClick={() => setModal("settings")}>
-          <Settings size={15} />設定
+        <button type="button" className="btn btn-icon btn-quiet" aria-label="設定" title="設定" onClick={() => setModal("settings")}>
+          <Settings size={16} />
         </button>
-        <button type="button" className="btn btn-quiet" onClick={() => setModal("export")}>
-          <Save size={15} />
-          保存
+        <button type="button" className="btn btn-icon btn-quiet" aria-label="保存" title="保存" onClick={() => setModal("export")}>
+          <Save size={16} />
         </button>
-        <button type="button" className="btn btn-quiet" onClick={() => setModal("import")}>
-          <FolderOpen size={15} />
-          読込
+        <button type="button" className="btn btn-icon btn-quiet" aria-label="読込" title="読込" onClick={() => setModal("import")}>
+          <FolderOpen size={16} />
         </button>
-        <button type="button" className="btn" aria-pressed={replay} disabled={pending.replay}
+      </div>
+      <div role="group" aria-label="出力操作" className="flex flex-wrap items-center gap-1 min-[1440px]:flex-nowrap border-l border-line-strong pl-2">
+        <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
+          title={simulated ? "仮想カメラ（デモ）" : "仮想カメラ"}
+          className="btn px-1.5 pointer-coarse:min-h-11"
+          disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
+          onClick={() => void useStudio.getState().toggleVirtualCamera()}>
+          <Video size={15} aria-hidden className="hidden 2xl:block" />
+          VCAM{simulated && " デモ"} {pending.virtualCamera ? "…" : virtualCameraLive ? "ON" : "OFF"}
+        </button>
+        <button type="button" className="btn px-1.5" aria-pressed={replay} disabled={pending.replay}
           onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>
-          <History size={15} className={replay ? "text-mon" : ""} />リプレイ
+          <History size={15} />リプレイ
         </button>
-        <button type="button" className="btn btn-icon" aria-label="リプレイを保存" title="リプレイを保存"
+        <button type="button" className="btn btn-icon" aria-label="リプレイを保存" title="直近リプレイを書き出し"
           disabled={pending.exporting || !output?.highlightSeconds}
           onClick={() => void exportClip(false, null, clipPath(false))}>
           <Download size={15} />
         </button>
         <button
           type="button"
-          className={`btn min-w-32 ${recording ? "!border-rec !bg-rec/15" : ""}`}
+          className={`btn min-w-28 px-2 ${recording ? "!border-rec !bg-rec/15" : ""}`}
           onClick={() => void toggleRecording()}
           disabled={pending.recording || recordBlocked}
           title={recordBlocked ? blockedReason : undefined}
@@ -166,7 +166,7 @@ export function TopBar() {
         </button>}
         <button
           type="button"
-          className={`btn min-w-32 font-semibold ${
+          className={`btn min-w-28 px-2 font-semibold ${
             streaming ? "!border-live !bg-live !text-obsidian" : "!border-live/60 !text-live"
           }`}
           disabled={pending.streaming || streamBlocked}

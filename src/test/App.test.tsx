@@ -19,6 +19,20 @@ beforeEach(async () => {
 });
 
 describe("flat-stream Studio", () => {
+  it("プロジェクト操作と出力操作を分け、選択中のスライドに編集操作をまとめる", async () => {
+    await setup();
+    const project = within(screen.getByRole("group", { name: "プロジェクト操作" }));
+    for (const name of ["コレクション", "設定", "保存", "読込"]) {
+      expect(project.getByRole("button", { name })).toHaveAttribute("title", name);
+    }
+    const output = within(screen.getByRole("group", { name: "出力操作" }));
+    expect(output.getByRole("button", { name: "リプレイを保存" }))
+      .toHaveAttribute("title", "直近リプレイを書き出し");
+    const slide = within(screen.getByRole("group", { name: /^選択中のスライド:/ }));
+    expect(slide.getByRole("button", { name: "スライド名を変更" })).toBeEnabled();
+    expect(slide.getByRole("button", { name: "スライドを複製" })).toBeEnabled();
+  });
+
   it("プリセットを切り替える", async () => {
     const user = await setup();
     await user.click(screen.getByRole("button", { name: "雑談・カメラ" }));
@@ -65,6 +79,24 @@ describe("flat-stream Studio", () => {
     expect(second).toHaveAttribute("aria-pressed", "true");
     await user.click(screen.getByRole("button", { name: "Linear" }));
     expect(useStudio.getState().project.slides[1]!.transition.easing).toBe("linear");
+  });
+
+  it("プレビューと出力の区別を示し、画角に合わせて解像度を切り替える", async () => {
+    const user = await setup();
+    const summary = within(screen.getByRole("region", { name: "キャンバス全体の設定" }));
+    const { landscape, portrait } = useStudio.getState().project.dual_canvas;
+    const horizontal = `${landscape.width} × ${landscape.height} px`;
+    const vertical = `${portrait.width} × ${portrait.height} px`;
+    expect(summary.getByText(horizontal)).toBeVisible();
+    expect(summary.queryByText(vertical)).toBeNull();
+    expect(within(screen.getByLabelText("キャンバス")).getByText("プレビュー")).toBeVisible();
+    expect(screen.getByLabelText("出力ステータス")).toHaveTextContent("出力 AUTO 60 fps");
+    await user.click(screen.getByRole("button", { name: "縦 9:16" }));
+    expect(summary.getByText(vertical)).toBeVisible();
+    expect(summary.queryByText(horizontal)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "デュアル" }));
+    expect(summary.getByText(horizontal)).toBeVisible();
+    expect(summary.getByText(vertical)).toBeVisible();
   });
 
   it("デュアルプレビューは 2 枚並ぶ", async () => {
@@ -327,6 +359,9 @@ describe("SettingsModal / StatusBar", () => {
     expect(project.output).toMatchObject({ record_format: "mkv", encoder: "x264", fps: 24, replay_buffer_seconds: 45 });
     expect(project.dual_canvas).toMatchObject({ landscape: { width: 1280, height: 720 }, auto_reframe: false });
     expect(screen.getByLabelText("出力ステータス")).toHaveTextContent("24 fps · 6000 kbps");
+    const summary = within(screen.getByRole("region", { name: "キャンバス全体の設定" }));
+    expect(summary.getByText("1280 × 720 px")).toBeVisible();
+    expect(summary.getByText("24 fps")).toBeVisible();
   });
 
   it("リプレイと録画の状態を表示し、SRT はキーなしで開始できる", async () => {

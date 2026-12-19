@@ -14,10 +14,10 @@ import type {
 import { useStudio } from "../store/studio";
 import { Disclosure, NumberField, RecordingTracks, Segmented, Slider } from "./ui";
 
-const BUSES: { bus: BusName; label: string; en: string; on: string }[] = [
-  { bus: "monitor", label: "自分", en: "Monitor", on: "border-mon bg-mon/18 text-mon" },
-  { bus: "stream", label: "配信", en: "Stream", on: "border-live bg-live/18 text-live" },
-  { bus: "record", label: "録画", en: "Record", on: "border-rcd bg-rcd/18 text-rcd" },
+const BUSES: { bus: BusName; label: string; en: string; tone: string }[] = [
+  { bus: "monitor", label: "自分", en: "Monitor", tone: "text-mon" },
+  { bus: "stream", label: "配信", en: "Stream", tone: "text-live" },
+  { bus: "record", label: "録画", en: "Record", tone: "text-rcd" },
 ];
 
 const DSP: { value: DspPreset; label: string }[] = [
@@ -239,7 +239,7 @@ function Channel({ source }: { source: AudioSourceConfig }) {
       </div>
       <InputBinding source={source} />
       <div className="grid grid-cols-3 gap-1.5">
-        {BUSES.map(({ bus, label, en, on }) => (
+        {BUSES.map(({ bus, label, en }) => (
           <button
             key={bus}
             type="button"
@@ -248,9 +248,7 @@ function Channel({ source }: { source: AudioSourceConfig }) {
             onClick={() =>
               patchAudio(source.id, { buses: { ...source.buses, [bus]: !source.buses[bus] } })
             }
-            className={`rounded-md border py-1 font-medium ${
-              source.buses[bus] ? on : "border-line text-faint hover:bg-hover"
-            }`}
+            className="selectable rounded-md border py-1"
           >
             {label}
           </button>
@@ -306,9 +304,9 @@ export function AudioMatrix() {
     <div>
       <div className="section space-y-1.5">
         <h3 className="heading">3 バス出力</h3>
-        {BUSES.map(({ bus, label, en, on }) => (
+        {BUSES.map(({ bus, label, en, tone }) => (
           <div key={bus} className="flex items-center gap-2">
-            <span className={`w-20 flex-none text-[11px] ${on.split(" ").at(-1)}`}>
+            <span className={`w-20 flex-none text-[11px] ${tone}`}>
               {label} <span className="text-faint">{en}</span>
             </span>
             <div className="flex-1">
