@@ -75,6 +75,7 @@ export interface StudioState {
   toggleVirtualCamera(device?: string | null): Promise<void>;
   updateSmartZoom(patch: Partial<DirectorConfig["smart_zoom"]>): void;
   updateKeystrokeOverlay(patch: Partial<DirectorConfig["keystroke_overlay"]>): void;
+  updatePrivacyGuard(patch: Partial<DirectorConfig["privacy_guard"]>): void;
   updateAutoHighlight(patch: Partial<DirectorConfig["auto_highlight"]>): void;
   output: OutputStatus | null;
   recordingPath: string | null;
@@ -1408,6 +1409,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     updateSmartZoom: (patch) => updateDirector("smart_zoom", patch),
     updateKeystrokeOverlay: (patch) => updateDirector("keystroke_overlay", patch),
+    updatePrivacyGuard: (patch) => updateDirector("privacy_guard", patch),
     updateAutoHighlight: (patch) => updateDirector("auto_highlight", patch),
     toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", () =>
       get().output?.virtualCameraLive ? api().stopVirtualCamera() : api().startVirtualCamera(device)),

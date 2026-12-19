@@ -570,6 +570,40 @@ function Highlights() {
 
 const defaults = defaultDirector();
 
+function PrivacyGuard() {
+  const config = useStudio((s) => s.project.privacy_guard ?? defaults.privacy_guard);
+  const update = useStudio((s) => s.updatePrivacyGuard);
+  const hint = useId();
+  // Keep separators and IME input intact until the field loses focus.
+  const [draft, setDraft] = useState<string>();
+  return (
+    <div className="space-y-2 border-t border-line pt-2">
+      <label className="flex min-h-8 items-center gap-2 font-medium pointer-coarse:min-h-11">
+        <input type="checkbox" checked={config.enabled} onChange={(e) => update({ enabled: e.target.checked })} />
+        自動プライバシー保護
+      </label>
+      <p className="text-xs text-warn">現在は設定の保存のみです。配信・録画の映像にぼかしはかかりません。</p>
+      <label className="flex min-h-8 items-center gap-2 pointer-coarse:min-h-11">
+        <input type="checkbox" checked={config.blur_notifications}
+          onChange={(e) => update({ blur_notifications: e.target.checked })} />
+        通知をぼかす
+      </label>
+      <label className="block">
+        <span className="label">機密ウィンドウキーワード</span>
+        <input className="field" aria-describedby={hint} value={draft ?? config.sensitive_window_keywords.join(", ")}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            update({ sensitive_window_keywords: e.target.value.split(/[,，]/) });
+          }}
+          onBlur={() => setDraft(undefined)} />
+      </label>
+      <p id={hint} className="text-xs text-muted">カンマ区切りで最大32件、各64文字まで。空欄でタイトル判定を解除します。</p>
+      <Slider label="ぼかし強度" min={4} max={48} value={config.blur_strength}
+        display={String(config.blur_strength)} onChange={(blur_strength) => update({ blur_strength })} />
+    </div>
+  );
+}
+
 function Director() {
   const zoom = useStudio((s) => s.project.smart_zoom ?? defaults.smart_zoom);
   const hud = useStudio((s) => s.project.keystroke_overlay ?? defaults.keystroke_overlay);
@@ -577,7 +611,8 @@ function Director() {
   const locked = useStudio((s) => !s.api.updateDirector && (isOnAir(s.output) || s.studioMode.enabled || s.pending.studio));
   const busy = useStudio((s) => s.pending.project);
   const { updateSmartZoom, updateKeystrokeOverlay, updateAutoHighlight } = useStudio.getState();
-  const count = [zoom, hud, auto].filter((c) => c.enabled).length;
+  const guard = useStudio((s) => s.project.privacy_guard ?? defaults.privacy_guard);
+  const count = [zoom, hud, auto, guard].filter((c) => c.enabled).length;
   return (
     <div className="p-3">
       <Disclosure title="解説・AI ディレクター"
@@ -620,6 +655,7 @@ function Director() {
             <NumberField label="チャット急増 (件/分)" min={1} max={300} value={auto.chat_rate_per_min}
               onCommit={(chat_rate_per_min) => updateAutoHighlight({ chat_rate_per_min })} />
           </div>
+          <PrivacyGuard />
         </fieldset>
       </Disclosure>
     </div>

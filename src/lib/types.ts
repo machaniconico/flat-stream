@@ -219,13 +219,21 @@ export interface AutoHighlightConfig {
   cooldown_sec: number;
 }
 
-export type DirectorConfig = Required<Pick<Project, "smart_zoom" | "keystroke_overlay" | "auto_highlight">>;
+export interface PrivacyGuardConfig {
+  enabled: boolean;
+  blur_notifications: boolean;
+  sensitive_window_keywords: string[];
+  blur_strength: number;
+}
+
+export type DirectorConfig = Required<Pick<Project, "smart_zoom" | "keystroke_overlay" | "auto_highlight" | "privacy_guard">>;
 export interface Keystroke { text: string; timestamp: number }
 
 export interface Project {
   smart_zoom?: SmartZoomConfig;
   keystroke_overlay?: KeystrokeOverlayConfig;
   auto_highlight?: AutoHighlightConfig;
+  privacy_guard?: PrivacyGuardConfig;
   name: string;
   canvas_width: number;
   canvas_height: number;

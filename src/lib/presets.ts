@@ -16,6 +16,12 @@ import type {
 export const defaultDirector = (): DirectorConfig => ({
   smart_zoom: { enabled: false, scale: 2, focus_x: 0.5, focus_y: 0.5, smoothing: 0.2 },
   keystroke_overlay: { enabled: false, position: "bottom_center", font_size: 28, fade_ms: 1500 },
+  privacy_guard: {
+    enabled: false,
+    blur_notifications: true,
+    sensitive_window_keywords: ["1Password", "Bitwarden", ".env", "Keychain", "Stripe", "AWS"],
+    blur_strength: 24,
+  },
   auto_highlight: { enabled: false, audio_peak_db: -6, chat_rate_per_min: 12, cooldown_sec: 30 },
 });
 

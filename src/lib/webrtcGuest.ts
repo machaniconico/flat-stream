@@ -29,9 +29,26 @@ export function registerGuestVideo(roomId: string, video: HTMLVideoElement | nul
 }
 export const getGuestVideo = (roomId: string) => videos.get(roomId);
 
+export function guestVideoAvailable(video: HTMLVideoElement) {
+  const stream = video.srcObject as MediaStream | null;
+  return !video.ended && (!stream || stream.getVideoTracks().some((track) => track.readyState !== "ended" && !track.muted));
+}
+
+// Fit the entire camera frame, including portrait phones, into the output rectangle.
+export function drawGuestVideo(ctx: CanvasRenderingContext2D, video: HTMLVideoElement,
+  x: number, y: number, width: number, height: number) {
+  const scale = Math.min(width / video.videoWidth, height / video.videoHeight);
+  const w = video.videoWidth * scale;
+  const h = video.videoHeight * scale;
+  ctx.fillStyle = "#000";
+  ctx.fillRect(x, y, width, height);
+  ctx.drawImage(video, x + (width - w) / 2, y + (height - h) / 2, w, h);
+}
+
 // Textarea paste normalizes line breaks. Restore SDP's CRLF before parsing.
 function pastedSdp(value: string) {
-  return value.includes("\n") ? value.trimEnd().replace(/\r?\n/g, "\r\n") + "\r\n" : value;
+  const trimmed = value.trim();
+  return value.includes("\n") ? trimmed.replace(/\r?\n/g, "\r\n") + "\r\n" : trimmed;
 }
 
 // Manual signalling exchanges a single SDP per side, including gathered ICE candidates.

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { GuestPeerSession, registerGuestVideo } from "../lib/webrtcGuest";
+import { drawGuestVideo, GuestPeerSession, guestVideoAvailable, registerGuestVideo } from "../lib/webrtcGuest";
 import type { LayerKind } from "../lib/types";
 import { currentSlide, useStudio } from "./studio";
 
@@ -54,10 +54,19 @@ function upload(id: string, video: HTMLVideoElement) {
   canvas.height = 360;
   const ctx = canvas.getContext("2d");
   let pending: Promise<void> | undefined;
+  let waiting = false;
   const timer = setInterval(() => {
-    if (!ctx || pending || video.readyState < 2) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    pending = send(id, canvas.toDataURL("image/jpeg", 0.82).split(",")[1]!)
+    if (pending) return;
+    const available = guestVideoAvailable(video);
+    if (!available && waiting) return;
+    let jpeg: string | null = null;
+    if (available) {
+      if (!ctx || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+      drawGuestVideo(ctx, video, 0, 0, canvas.width, canvas.height);
+      jpeg = canvas.toDataURL("image/jpeg", 0.82).split(",")[1]!;
+    }
+    waiting = !available;
+    pending = send(id, jpeg)
       .catch(() => {
         clearInterval(timer);
         useStudio.getState().notify("error", "ゲスト映像を出力できません。切断して再接続してください。");

@@ -2,6 +2,7 @@ mod highlight;
 pub mod magic_move;
 pub mod model;
 pub mod preset;
+mod privacy;
 pub mod probe;
 pub mod snap;
 
@@ -12,6 +13,7 @@ pub use magic_move::{
 };
 pub use model::*;
 pub use preset::{preset_project, PresetKind};
+pub use privacy::{redact_sensitive_text, should_mask_window_title};
 pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};
 
 #[cfg(test)]

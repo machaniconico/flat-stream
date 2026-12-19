@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     io::{ErrorKind, Read, Write},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -401,6 +401,20 @@ impl Client {
         }
         if let Err(code) = self.session() {
             let _ = self.send(8, &code.to_be_bytes());
+            let _ = self.stream.shutdown(Shutdown::Write);
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut buf = [0; 4096];
+            let mut drained = 0;
+            while drained < buf.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || self.stream.set_read_timeout(Some(remaining)).is_err() {
+                    break;
+                }
+                match self.stream.read(&mut buf[drained..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
         }
     }
 

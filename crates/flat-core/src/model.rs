@@ -1327,6 +1327,46 @@ impl AutoHighlightConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct PrivacyGuardConfig {
+    pub enabled: bool,
+    pub blur_notifications: bool,
+    pub sensitive_window_keywords: Vec<String>,
+    pub blur_strength: u8,
+}
+
+impl Default for PrivacyGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            blur_notifications: true,
+            sensitive_window_keywords: ["1Password", "Bitwarden", ".env", "Keychain", "Stripe", "AWS"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            blur_strength: 24,
+        }
+    }
+}
+
+impl PrivacyGuardConfig {
+    pub fn sanitize(&mut self) {
+        self.blur_strength = self.blur_strength.clamp(4, 48);
+        self.sensitive_window_keywords = self
+            .sensitive_window_keywords
+            .drain(..)
+            .filter_map(|mut word| {
+                word.retain(|c| !c.is_control());
+                let mut clean: String = word.trim_start().chars().take(64).collect();
+                clean.truncate(clean.trim_end().len());
+                (!clean.is_empty()).then_some(clean)
+            })
+            .take(32)
+            .collect();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Project {
     pub name: String,
     pub canvas_width: u32,
@@ -1339,6 +1379,8 @@ pub struct Project {
     pub keystroke_overlay: KeystrokeOverlayConfig,
     #[serde(default, skip_serializing_if = "is_default")]
     pub auto_highlight: AutoHighlightConfig,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub privacy_guard: PrivacyGuardConfig,
     pub output: OutputConfig,
     pub dual_canvas: DualCanvasConfig,
     pub comments: Vec<CommentItem>,
@@ -1358,6 +1400,7 @@ impl Default for Project {
             smart_zoom: SmartZoomConfig::default(),
             keystroke_overlay: KeystrokeOverlayConfig::default(),
             auto_highlight: AutoHighlightConfig::default(),
+            privacy_guard: PrivacyGuardConfig::default(),
             output: OutputConfig::default(),
             dual_canvas: DualCanvasConfig::default(),
             comments: Vec::new(),
@@ -1400,6 +1443,7 @@ impl Project {
         self.smart_zoom.sanitize();
         self.keystroke_overlay.sanitize();
         self.auto_highlight.sanitize();
+        self.privacy_guard.sanitize();
         self.output.sanitize();
         self.dual_canvas.sanitize();
     }

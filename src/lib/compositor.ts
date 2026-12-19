@@ -9,7 +9,7 @@ import {
   type StackItem,
   type SubtitleDisplay,
 } from "./scene";
-import { getGuestVideo } from "./webrtcGuest";
+import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
 import { filterPixels } from "./filters";
 import type { Keystroke, Layer, Project, Rect, Slide } from "./types";
 
@@ -196,8 +196,8 @@ function drawContent(
       break;
     case "guest": {
       const video = getGuestVideo(kind.room_id);
-      if (video && video.readyState >= 2 && !video.ended) {
-        ctx.drawImage(video, r.x, r.y, r.width, r.height);
+      if (video && video.readyState >= 2 && guestVideoAvailable(video)) {
+        drawGuestVideo(ctx, video, r.x, r.y, r.width, r.height);
         break;
       }
       const unit = Math.min(r.height, r.width * 0.7);

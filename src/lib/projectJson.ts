@@ -292,10 +292,18 @@ export function parseOutput(raw: Json): OutputConfig {
 }
 
 export function parseDirector(raw: Json): DirectorConfig {
-  const { smart_zoom: zoom, keystroke_overlay: hud, auto_highlight: auto } = defaultDirector();
+  const { smart_zoom: zoom, keystroke_overlay: hud, auto_highlight: auto, privacy_guard: guard } = defaultDirector();
   const z = object(raw.smart_zoom ?? {}, "smart_zoom");
   const k = object(raw.keystroke_overlay ?? {}, "keystroke_overlay");
   const a = object(raw.auto_highlight ?? {}, "auto_highlight");
+  const g = raw.privacy_guard === undefined ? {} : object(raw.privacy_guard, "privacy_guard");
+  const words = g.sensitive_window_keywords === undefined ? guard.sensitive_window_keywords : g.sensitive_window_keywords;
+  if (!Array.isArray(words)) return fail("sensitive_window_keywords must be an array");
+  const keywords = words.map((word, i) => {
+    const clean = str(word, `sensitive_window_keywords[${i}]`).replace(/\p{Cc}/gu, "")
+      .replace(/^\p{White_Space}+/u, "");
+    return Array.from(clean).slice(0, 64).join("").replace(/\p{White_Space}+$/u, "");
+  }).filter(Boolean).slice(0, 32);
   const bounded = (value: unknown, key: string, fallback: number, min: number, max: number, invalid = fallback) =>
     clamp(value === null ? invalid : finiteOr(num(value, key, fallback), invalid), min, max);
   const position = str(k.position, "position", hud.position);
@@ -313,6 +321,12 @@ export function parseDirector(raw: Json): DirectorConfig {
       font_size: Math.round(bounded(k.font_size, "font_size", hud.font_size, 14, 48)),
       fade_ms: Math.round(bounded(k.fade_ms, "fade_ms", hud.fade_ms, 500, 5000)),
     },
+    privacy_guard: {
+      enabled: bool(g.enabled, "privacy_guard.enabled", guard.enabled),
+      blur_notifications: bool(g.blur_notifications, "blur_notifications", guard.blur_notifications),
+      sensitive_window_keywords: keywords,
+      blur_strength: clamp(integer(g.blur_strength, "blur_strength", guard.blur_strength, 255), 4, 48),
+    },
     auto_highlight: {
       enabled: bool(a.enabled, "auto_highlight.enabled", false),
       audio_peak_db: bounded(a.audio_peak_db, "audio_peak_db", auto.audio_peak_db, -30, 0),
@@ -327,8 +341,9 @@ export function serializeProject(project: Project): string {
   const defaults = defaultDirector();
   return JSON.stringify(project, (key, value) => {
     if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
-    if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight") {
-      if (Object.entries(defaults[key]).every(([field, expected]) => value[field] === expected)) return undefined;
+    if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight" || key === "privacy_guard") {
+      if (Object.entries(defaults[key]).every(([field, expected]) =>
+        Array.isArray(expected) ? JSON.stringify(value[field]) === JSON.stringify(expected) : value[field] === expected)) return undefined;
     }
     return value;
   }, 2);

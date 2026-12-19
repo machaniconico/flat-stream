@@ -1,3 +1,4 @@
+import { disconnectGuest, startGuest } from "../store/guests";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import App from "../App";
@@ -61,8 +62,8 @@ it("generates distinct rooms and encodes names without leaking the host query or
 
 function media() {
   const audio = { enabled: true, stop: vi.fn() };
-  const video = { enabled: true, stop: vi.fn() };
-  const stream = { getTracks: () => [audio, video], getAudioTracks: () => [audio] } as unknown as MediaStream;
+  const video = { enabled: true, muted: false, readyState: "live", stop: vi.fn() };
+  const stream = { getTracks: () => [audio, video], getAudioTracks: () => [audio], getVideoTracks: () => [video] } as unknown as MediaStream;
   return { stream, audio, video };
 }
 
@@ -111,6 +112,20 @@ it("negotiates manual Offer/Answer and stops local and remote tracks once", asyn
   expect(Peer.last.close).toHaveBeenCalledOnce();
 });
 
+it("trims pasted Offer and Answer before restoring SDP line endings", async () => {
+  vi.stubGlobal("RTCPeerConnection", Peer);
+  const host = new GuestPeerSession();
+  await host.createOfferSdp();
+  const pasted = "  \r\n\n   v=0\ns=test\r\n  \t";
+  await host.acceptAnswerSdp(pasted);
+  expect(Peer.last.setRemoteDescription).toHaveBeenCalledWith({ type: "answer", sdp: "v=0\r\ns=test\r\n" });
+  const guest = new GuestPeerSession();
+  await guest.acceptOfferAndCreateAnswer(pasted);
+  expect(Peer.last.setRemoteDescription).toHaveBeenCalledWith({ type: "offer", sdp: "v=0\r\ns=test\r\n" });
+  host.disconnect();
+  guest.disconnect();
+});
+
 it("reports missing WebRTC and permits cleanup", async () => {
   vi.stubGlobal("RTCPeerConnection", undefined);
   const peer = new GuestPeerSession();
@@ -129,10 +144,19 @@ it("renders a waiting card until a video is ready", () => {
   draw();
   expect(ctx.fillText.mock.calls.map(([text]) => text)).toEqual(["GUEST / room1", "Bob", "接続待機中"]);
   const video = document.createElement("video");
-  Object.defineProperty(video, "readyState", { value: 2 });
+  Object.defineProperties(video, { readyState: { value: 2 }, videoWidth: { value: 360 }, videoHeight: { value: 640 } });
   registerGuestVideo("room1", video);
   draw();
   expect(ctx.drawImage.mock.calls[0]![0]).toBe(video);
+  const remote = media();
+  video.srcObject = remote.stream;
+  remote.video.muted = true;
+  draw();
+  expect(ctx.drawImage).toHaveBeenCalledOnce();
+  expect(ctx.fillText.mock.calls.at(-1)?.[0]).toBe("接続待機中");
+  remote.video.muted = false;
+  draw();
+  expect(ctx.drawImage).toHaveBeenCalledTimes(2);
 });
 
 it("invites, recovers from invalid answers, keeps the peer across tabs and releases it on deletion", async () => {
@@ -174,7 +198,7 @@ it("invites, recovers from invalid answers, keeps the peer across tabs and relea
   fireEvent.click(button("Alice のミュート"));
   expect(remote.audio.enabled).toBe(false);
   expect(getGuestVideo(room)?.muted).toBe(true);
-  fireEvent.click(button("Alice を一覧から削除"));
+  fireEvent.click(button("Alice のレイヤーを削除して切断"));
   await waitFor(() => expect(Peer.last.close).toHaveBeenCalledOnce());
   expect(getGuestVideo(room)).toBeUndefined();
   expect(currentSlide(state())!.layers.some((l) => l.kind.kind === "guest")).toBe(false);
@@ -265,4 +289,42 @@ it("rejects unsafe published pages, remembers a valid page and selects text on c
   expect(next).toMatch(/^https:\/\/live\.example\/app\?guest=/);
   expect(next).not.toBe(first);
   localStorage.clear();
+});
+
+it("letterboxes phone frames and clears native output once per interruption", async () => {
+  vi.stubGlobal("RTCPeerConnection", Peer);
+  const setGuestFrame = vi.fn(async (_room: string, _jpeg: string | null) => {});
+  await resetStudio({ ...createBrowserApi(), setGuestFrame });
+  await state().addLayer("guest");
+  const guest = currentSlide(state())!.layers.find((layer) => layer.kind.kind === "guest")!.kind;
+  if (guest.kind !== "guest") throw Error("missing guest");
+  const room = guest.room_id;
+  const remote = media();
+  const ctx = { drawImage: vi.fn(), fillRect: vi.fn() };
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/jpeg;base64,frame");
+  vi.useFakeTimers();
+  try {
+    await startGuest(room);
+    Peer.last.connectionState = "connected";
+    Peer.last.ontrack!({ streams: [remote.stream], track: remote.video });
+    const video = getGuestVideo(room)!;
+    Object.defineProperties(video, { readyState: { value: 2 }, videoWidth: { value: 360 }, videoHeight: { value: 640 } });
+    await vi.advanceTimersByTimeAsync(66);
+    expect(ctx.fillRect).toHaveBeenCalledWith(0, 0, 640, 360);
+    expect(ctx.drawImage).toHaveBeenCalledWith(video, 218.75, 0, 202.5, 360);
+    remote.video.muted = true;
+    await vi.advanceTimersByTimeAsync(198);
+    remote.video.muted = false;
+    await vi.advanceTimersByTimeAsync(66);
+    remote.video.readyState = "ended";
+    await vi.advanceTimersByTimeAsync(198);
+    expect(setGuestFrame.mock.calls).toEqual([[room, "frame"], [room, null], [room, "frame"], [room, null]]);
+    expect(ctx.drawImage).toHaveBeenCalledTimes(2);
+  } finally {
+    disconnectGuest(room);
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  }
 });
