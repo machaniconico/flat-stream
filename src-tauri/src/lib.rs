@@ -27,6 +27,7 @@ pub fn run() {
             commands::apply_preset,
             commands::export_project_json,
             commands::import_project_json,
+            commands::import_obs_collection,
             commands::select_slide,
             commands::replace_slides,
             commands::add_slide,

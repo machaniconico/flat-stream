@@ -416,3 +416,15 @@ export interface AudioCaptureTarget {
   appName: string | null;
   pid: number | null;
 }
+
+export interface ObsImportReport {
+  imported_slides: number;
+  imported_layers: number;
+  warnings: string[];
+  unsupported_sources: string[];
+}
+
+export interface ObsImportResult {
+  project: Project;
+  report: ObsImportReport;
+}

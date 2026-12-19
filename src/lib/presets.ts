@@ -89,7 +89,7 @@ const layer = (id: string, name: string, kind: LayerKind, transform: Partial<Tra
   transform: defaultTransform(transform),
 });
 
-const slide = (
+export const slide = (
   id: string,
   name: string,
   background: string,

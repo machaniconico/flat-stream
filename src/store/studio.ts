@@ -31,6 +31,7 @@ import type {
   StudioModeState,
   Layer,
   MagicMoveTransition,
+  ObsImportReport,
   OutputConfig,
   OutputStatus,
   PresetKind,
@@ -112,6 +113,7 @@ export interface StudioState {
 
   applyPreset(preset: PresetKind): Promise<void>;
   exportJson(): Promise<string | null>;
+  importObsCollection(json: string, success?: Pick<Toast, "message" | "action">): Promise<ObsImportReport>;
   importJson(json: string, success?: Pick<Toast, "message" | "action">): Promise<string | null>;
 
   selectSlide(slideId: string): Promise<void>;
@@ -418,9 +420,9 @@ export const useStudio = create<StudioState>()((set, get) => {
    * 切替より前に積まれてまだ実行されていない旧プロジェクトの書き込みを write の判定で無効にする。
    * label を渡すと失敗時は write と同じく通知・巻き戻しして undefined を返し、省略時は例外をそのまま投げる
    */
-  function switchProject(task: () => Promise<Project>): Promise<Project>;
+  function switchProject<T>(task: () => Promise<T>): Promise<T>;
   function switchProject(task: () => Promise<Project>, label: string): Promise<Project | undefined>;
-  function switchProject(task: () => Promise<Project>, label?: string) {
+  function switchProject<T>(task: () => Promise<T>, label?: string) {
     return enqueue(async () => {
       try {
         const project = await task();
@@ -800,6 +802,19 @@ export const useStudio = create<StudioState>()((set, get) => {
         null,
         2,
       );
+    },
+
+    async importObsCollection(json, success) {
+      if (isOnAir(get().output)) throw new Error("録画・配信・仮想カメラ・リプレイを停止してから読み込んでください");
+      setPending("project", true);
+      try {
+        const { project, report } = await switchProject(() => api().importObsCollection(json));
+        loadProject(project);
+        notify("success", success?.message ?? `「${project.name}」を読み込みました`, success?.action);
+        return report;
+      } finally {
+        setPending("project", false);
+      }
     },
 
     async importJson(json, success) {

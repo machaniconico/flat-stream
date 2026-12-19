@@ -553,3 +553,21 @@ fn guest_frame_reaches_preview_and_disconnect_restores_card() {
     engine.set_guest_frame("demo".into(), None).unwrap();
     assert_eq!(preview().data_url, card.data_url);
 }
+
+#[test]
+fn obs_import_selects_current_scene_and_respects_replay() {
+    let engine = StudioEngine::new();
+    let json = include_str!("../../../src/test/fixtures/obs-collection.json");
+    let original = engine.get_project();
+    engine.start_replay_buffer().unwrap();
+    let error = engine.import_obs_collection(json).unwrap_err();
+    assert!(error.contains("Stop recording"));
+    engine.stop_replay_buffer().unwrap();
+    assert_eq!(engine.get_project(), original);
+    assert!(engine.import_obs_collection("{").is_err());
+    assert_eq!(engine.get_project(), original);
+    let result = engine.import_obs_collection(json).unwrap();
+    assert_eq!(result.project, engine.get_project());
+    assert_eq!(result.project.slides[0].name, "本番");
+    assert_eq!(engine.selected_slide_id(), Some(result.project.slides[0].id.clone()));
+}

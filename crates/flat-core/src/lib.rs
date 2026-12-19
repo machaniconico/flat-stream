@@ -1,6 +1,7 @@
 mod highlight;
 pub mod magic_move;
 pub mod model;
+pub mod obs_import;
 pub mod preset;
 mod privacy;
 pub mod probe;
@@ -12,6 +13,7 @@ pub use magic_move::{
     interpolate_with_transition,
 };
 pub use model::*;
+pub use obs_import::{import_obs_scene_collection, ObsImportReport, ObsImportResult};
 pub use preset::{preset_project, PresetKind};
 pub use privacy::{redact_sensitive_text, should_mask_window_title};
 pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};

@@ -1,5 +1,6 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
+import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
@@ -402,6 +403,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     getProject: () => call(() => clone(project)),
     applyPreset: (preset) => call(() => replaceProject(presetProject(preset))),
     exportProjectJson: () => call(() => serializeProject(project)),
+    importObsCollection: (json) => call(() => {
+      const { project, report } = parseObsSceneCollection(json);
+      return { project: replaceProject(project), report };
+    }),
     importProjectJson: (json) => call(() => replaceProject(parseProject(json))),
     selectSlide: (slideId) =>
       call(() => {

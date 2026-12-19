@@ -8,6 +8,7 @@ use crate::{
 use flat_audio::AudioCaptureTarget;
 use flat_capture::VideoCaptureTarget;
 use flat_core::{
+    ObsImportResult,
     AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer, MagicMoveTransition,
     OutputConfig, PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem,
 };
@@ -66,6 +67,11 @@ pub fn apply_preset(studio: Studio<'_>, preset: PresetKind) -> StudioResult<Proj
 #[tauri::command]
 pub fn export_project_json(studio: Studio<'_>) -> StudioResult<String> {
     studio.export_project_json()
+}
+
+#[tauri::command]
+pub fn import_obs_collection(studio: Studio<'_>, json: String) -> StudioResult<ObsImportResult> {
+    studio.import_obs_collection(&json)
 }
 
 #[tauri::command]

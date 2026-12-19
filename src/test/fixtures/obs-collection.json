@@ -1,0 +1,26 @@
+{
+  "name": "配信セット",
+  "current_scene": "本番",
+  "sources": [
+    {"id":"scene","name":"待機","settings":{"items":[{"name":"字幕"},{"name":"字幕"}]}},
+    {"id":"scene","name":"本番","settings":{"items":[
+      {"name":"画面","pos":{"x":-10,"y":50},"scale":{"x":0.5,"y":0.25},"rot":15,"visible":false,"locked":true,"crop_left":192,"crop_right":384,"crop_top":108,"crop_bottom":216},
+      {"name":"ゲーム","bounds":{"x":800,"y":450}},
+      {"name":"カメラ"},
+      {"name":"背景"},
+      {"name":"旧名","source_uuid":"caption"},
+      {"name":"音声"},
+      {"name":"動画"},
+      {"name":"ウェブ"},
+      {"name":"削除済み"}
+    ]}},
+    {"id":"monitor_capture","name":"画面"},
+    {"id":"game_capture","name":"ゲーム"},
+    {"id":"macos-avcapture","name":"カメラ"},
+    {"id":"image_source","name":"背景","settings":{"file":"bg.png"}},
+    {"id":"text_ft2_source_v2","name":"字幕","uuid":"caption","settings":{"text":"こんにちは"}},
+    {"id":"wasapi_input_capture","name":"音声"},
+    {"id":"vlc_source","name":"動画","settings":{"input":"clip.mp4"}},
+    {"id":"browser_source","name":"ウェブ","settings":{"url":"https://example.org"}}
+  ]
+}

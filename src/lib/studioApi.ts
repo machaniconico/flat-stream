@@ -18,6 +18,7 @@ import type {
   HighlightMarker,
   Layer,
   MagicMoveTransition,
+  ObsImportResult,
   ObsWsStatus,
   OutputConfig,
   OutputStats,
@@ -52,6 +53,7 @@ export interface StudioApi {
   getProject(): Promise<Project>;
   applyPreset(preset: PresetKind): Promise<Project>;
   exportProjectJson(): Promise<string>;
+  importObsCollection(json: string): Promise<ObsImportResult>;
   importProjectJson(json: string): Promise<Project>;
   selectSlide(slideId: string): Promise<Slide>;
   replaceSlides(slides: Slide[], slideId: string): Promise<void>;
@@ -126,6 +128,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     getProject: () => invoke("get_project"),
     applyPreset: (preset) => invoke("apply_preset", { preset }),
     exportProjectJson: () => invoke("export_project_json"),
+    importObsCollection: (json) => invoke("import_obs_collection", { json }),
     importProjectJson: (json) => invoke("import_project_json", { json }),
     selectSlide: (slideId) => invoke("select_slide", { slideId }),
     replaceSlides: (slides, slideId) => invoke("replace_slides", { slides, slideId }),

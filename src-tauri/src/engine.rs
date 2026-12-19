@@ -6,6 +6,7 @@ use flat_audio::{
     discover_audio_targets, AudioBus, AudioCaptureTarget, AudioMixer, BusOutputs, MeterReading,
 };
 use flat_core::{
+    ObsImportResult,
     interpolate_at_elapsed, interpolate_with_transition, snap_rect_to_canvas, AudioSourceConfig,
     CommentItem, Easing,
     DualCanvasConfig, HighlightMarker, Layer, LayerKind, MagicMoveTransition, OutputConfig,
@@ -267,6 +268,12 @@ impl StudioEngine {
 
     pub fn export_project_json(&self) -> StudioResult<String> {
         lock(&self.scene).project.to_json().map_err(err)
+    }
+
+    pub fn import_obs_collection(&self, json: &str) -> StudioResult<ObsImportResult> {
+        let mut result = flat_core::import_obs_scene_collection(json)?;
+        result.project = self.replace_project(result.project)?;
+        Ok(result)
     }
 
     pub fn import_project_json(&self, json: &str) -> StudioResult<Project> {
