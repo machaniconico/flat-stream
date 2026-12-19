@@ -5,7 +5,9 @@ pub mod obs_ws;
 mod output;
 pub mod whisper;
 
-pub use output::{OutputStatus, SystemCapabilities};
+pub use output::{
+    OutputStatus, PreflightCheckItem, PreflightReport, PreflightSeverity, SystemCapabilities,
+};
 
 use std::sync::Arc;
 
@@ -78,6 +80,7 @@ pub fn run() {
             commands::stop_streaming,
             commands::get_output_stats,
             commands::get_system_capabilities,
+            commands::run_preflight_check,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the Flat Stream desktop app")

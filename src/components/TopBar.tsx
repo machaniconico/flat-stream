@@ -1,4 +1,4 @@
-import { Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, Square } from "lucide-react";
+import { Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
 import { useEffect, useState } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
@@ -7,6 +7,7 @@ import { formatClock } from "../lib/format";
 import type { PresetKind } from "../lib/types";
 import { isOnAir, useStudio, type ViewMode } from "../store/studio";
 import { ExportModal, ImportModal, StreamModal } from "./Modals";
+import { PreflightModal } from "./PreflightModal";
 import { SettingsModal } from "./SettingsModal";
 import { Segmented } from "./ui";
 
@@ -33,7 +34,7 @@ export function TopBar() {
   const capabilities = useStudio((s) => s.capabilities);
   const { applyPreset, setViewMode, toggleSubtitleOverlay, toggleRecording, stopStreaming, pauseRecording, resumeRecording, startReplayBuffer, stopReplayBuffer, exportClip } =
     useStudio.getState();
-  const [modal, setModal] = useState<"collections" | "settings" | "export" | "import" | "stream" | null>(null);
+  const [modal, setModal] = useState<"collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
   const streaming = output?.streaming.live ?? false;
@@ -110,6 +111,9 @@ export function TopBar() {
       </button>
 
       <div role="group" aria-label="プロジェクト操作" className="ml-auto flex gap-0.5">
+        <button type="button" className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11" aria-label="配信前診断" title="配信前診断" aria-haspopup="dialog" onClick={() => setModal("preflight")}>
+          <ShieldCheck size={16} aria-hidden="true" />
+        </button>
         <button type="button" className="btn btn-icon btn-quiet" aria-label="コレクション" title="コレクション" onClick={() => setModal("collections")}>
           <Library size={16} />
         </button>
@@ -198,6 +202,7 @@ export function TopBar() {
       {modal === "export" && <ExportModal onClose={() => setModal(null)} />}
       {modal === "import" && <ImportModal onClose={() => setModal(null)} />}
       {modal === "stream" && <StreamModal onClose={() => setModal(null)} />}
+      {modal === "preflight" && <PreflightModal onClose={() => setModal(null)} />}
     </header>
   );
 }

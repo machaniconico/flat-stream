@@ -2,7 +2,7 @@ use crate::{
     chat::{ChatConnectConfig, ChatStatus},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
-    output::{OutputStatus, SystemCapabilities},
+    output::{OutputStatus, PreflightReport, SystemCapabilities},
     whisper::{WhisperConfig, WhisperStatus},
 };
 use flat_audio::AudioCaptureTarget;
@@ -356,6 +356,17 @@ pub fn get_output_stats(studio: Studio<'_>) -> OutputStatus {
 #[tauri::command]
 pub async fn get_system_capabilities(studio: Studio<'_>) -> StudioResult<SystemCapabilities> {
     blocking(studio, |engine| Ok(engine.get_system_capabilities())).await
+}
+
+#[tauri::command]
+pub async fn run_preflight_check(
+    studio: Studio<'_>,
+    stream_url: Option<String>,
+) -> StudioResult<PreflightReport> {
+    blocking(studio, move |engine| {
+        Ok(engine.run_preflight_check(stream_url.as_deref()))
+    })
+    .await
 }
 
 #[tauri::command]

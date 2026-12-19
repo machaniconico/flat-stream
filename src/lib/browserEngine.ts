@@ -17,6 +17,8 @@ import type {
   LiveSubtitleState,
   MeterReading,
   OutputStats,
+  PreflightCheckItem,
+  PreflightReport,
   Project,
   Slide,
   StudioModeState,
@@ -705,6 +707,62 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         audioBuses: ["monitor", "stream", "record"],
         capture: captureStatus(),
       })),
+    runPreflightCheck: (streamUrl) =>
+      call<PreflightReport>(() => {
+        const { rtmp_url, fps, video_bitrate_kbps } = project.output;
+        const target = streamUrl?.trim() || rtmp_url?.trim();
+        const checks: PreflightCheckItem[] = [
+          {
+            id: "ffmpeg", label: "FFmpeg / ffprobe", severity: "fail",
+            detail: "ブラウザのデモ環境では FFmpeg / ffprobe を使用できません",
+            hint: "実際の配信環境はデスクトップ版で診断してください",
+          },
+          {
+            id: "encoder", label: "映像エンコーダー", severity: "warn",
+            detail: "デモでは libx264 相当のエンコーダーをシミュレートします",
+            hint: "実際に使えるエンコーダーはデスクトップ版で確認してください",
+          },
+        ];
+        const add = (id: string, label: string, severity: PreflightCheckItem["severity"], detail: string, hint: string | null = null) => {
+          checks.push({ id, label, severity, detail, hint });
+        };
+        // Report the protocol and validation result only. The URL can contain credentials.
+        if (!target) {
+          add("stream_url", "配信先 URL", "warn", "配信先URL未設定", "配信先の URL を入力して再診断してください");
+        } else if (!validStreamUrl(target)) {
+          add("stream_url", "配信先 URL", "fail", "配信先 URL の形式が無効です", "RTMPS、RTMP、SRT の URL を確認してください");
+        } else if (/^rtmp:/i.test(target)) {
+          add("stream_url", "配信先 URL", "warn", "RTMP は平文で送信します", "配信先が対応している場合は RTMPS を使用してください");
+        } else {
+          add("stream_url", "配信先 URL", "pass", /^srt:/i.test(target) ? "SRT の URL 形式は有効です" : "RTMPS の URL 形式は有効です");
+        }
+
+        if (project.audio_sources.some((channel) => channel.buses.stream && !channel.muted)) {
+          add("audio_stream_bus", "配信音声", "pass", "配信バスに有効な音声チャンネルがあります");
+        } else {
+          add("audio_stream_bus", "配信音声", "warn", "配信バスへ出力される有効な音声がありません", "音声ミキサーで配信バスを有効にし、ミュートを解除してください");
+        }
+        if (selected?.layers.some((layer) => layer.transform.visible)) {
+          add("active_scene", "アクティブシーン", "pass", "アクティブシーンに可視レイヤーがあります");
+        } else {
+          add("active_scene", "アクティブシーン", "warn", "アクティブシーンに可視レイヤーがありません", "シーンを選択し、配信に使うレイヤーを表示してください");
+        }
+
+        const detail = `${fps} fps / ${video_bitrate_kbps} kbps`;
+        if (fps >= 1 && fps <= 120 && video_bitrate_kbps >= 500) {
+          add("bitrate_fps", "ビットレート / FPS", "pass", detail);
+        } else {
+          add("bitrate_fps", "ビットレート / FPS", "warn", detail, "出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+        }
+
+        const failCount = checks.filter((check) => check.severity === "fail").length;
+        const warnCount = checks.filter((check) => check.severity === "warn").length;
+        return {
+          overall: failCount > 0 ? "fail" : warnCount > 0 ? "warn" : "pass",
+          passCount: checks.length - failCount - warnCount,
+          warnCount, failCount, checks,
+        };
+      }),
     connectChat: (config) =>
       call(() => {
         // Rust と同じく、検証に失敗しても前の接続は切れる

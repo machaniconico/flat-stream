@@ -344,6 +344,24 @@ export interface SystemCapabilities {
   capture: CaptureStatus;
 }
 
+export type PreflightSeverity = "pass" | "warn" | "fail";
+
+export interface PreflightCheckItem {
+  id: string;
+  label: string;
+  severity: PreflightSeverity;
+  detail: string;
+  hint: string | null;
+}
+
+export interface PreflightReport {
+  overall: PreflightSeverity;
+  passCount: number;
+  warnCount: number;
+  failCount: number;
+  checks: PreflightCheckItem[];
+}
+
 export interface ExportInfo {
   path: string;
   orientation: "landscape" | "portrait";

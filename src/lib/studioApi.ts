@@ -23,6 +23,7 @@ import type {
   OutputConfig,
   OutputStats,
   OutputStatus,
+  PreflightReport,
   PresetKind,
   PreviewFrame,
   Project,
@@ -93,6 +94,7 @@ export interface StudioApi {
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
+  runPreflightCheck(streamUrl?: string): Promise<PreflightReport>;
   connectChat(config: ChatConnectConfig): Promise<ChatStatus>;
   disconnectChat(): Promise<ChatStatus>;
   getChatStatus(): Promise<ChatStatus>;
@@ -174,6 +176,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
+    runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),
     connectChat: (config) => invoke("connect_chat", { config }),
     disconnectChat: () => invoke("disconnect_chat"),
     getChatStatus: () => invoke("get_chat_status"),

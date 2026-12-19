@@ -844,7 +844,7 @@ impl StudioState {
             .ok_or_else(|| missing("slide", id))
     }
 
-    fn selected_slide(&self) -> Option<&Slide> {
+    pub(crate) fn selected_slide(&self) -> Option<&Slide> {
         self.selected.as_deref().and_then(|id| self.project.slide(id))
     }
 

@@ -1,12 +1,14 @@
 use crate::engine::{err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState};
 use flat_audio::BusOutputs;
-use flat_core::{OutputConfig, RecordFormat, VideoEncoderKind};
+use flat_core::{
+    redact_sensitive_text, OutputConfig, Project, RecordFormat, Slide, VideoEncoderKind,
+};
 use flat_output::{
     ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput, HighlightRingBuffer, OutputStats,
-    VirtualCameraConfig, VirtualCameraOutput,
+    StreamUrl, VirtualCameraConfig, VirtualCameraOutput,
 };
 use flat_render::Frame;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -74,6 +76,214 @@ pub struct SystemCapabilities {
     pub video_sources: Vec<String>,
     pub audio_buses: [&'static str; 3],
     pub capture: CaptureStatus,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PreflightSeverity {
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightCheckItem {
+    pub id: String,
+    pub label: String,
+    pub severity: PreflightSeverity,
+    pub detail: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightReport {
+    pub overall: PreflightSeverity,
+    pub pass_count: usize,
+    pub warn_count: usize,
+    pub fail_count: usize,
+    pub checks: Vec<PreflightCheckItem>,
+}
+
+fn evaluate_preflight(
+    project: &Project,
+    active_slide: Option<&Slide>,
+    stream_url: Option<&str>,
+    ffmpeg: bool,
+    ffprobe: bool,
+    encoders: &[VideoEncoderKind],
+) -> PreflightReport {
+    use PreflightSeverity::{Fail, Pass, Warn};
+
+    let mut checks = Vec::with_capacity(6);
+    let mut add = |id: &str, label: &str, (severity, detail, hint): (_, &str, Option<&str>)| {
+        checks.push(PreflightCheckItem {
+            id: id.into(),
+            label: label.into(),
+            severity,
+            detail: redact_sensitive_text(detail),
+            hint: hint.map(redact_sensitive_text),
+        });
+    };
+
+    add(
+        "ffmpeg",
+        "FFmpeg / ffprobe",
+        match (ffmpeg, ffprobe) {
+            (false, _) => (
+                Fail,
+                "FFmpeg が見つかりません",
+                Some("FFmpeg をインストールし、PATH を確認してください"),
+            ),
+            (true, false) => (
+                Warn,
+                "ffprobe が見つかりません",
+                Some("ffprobe をインストールし、PATH を確認してください"),
+            ),
+            (true, true) => (Pass, "FFmpeg と ffprobe を使用できます", None),
+        },
+    );
+
+    let available: Vec<_> = encoders
+        .iter()
+        .filter(|&&encoder| encoder != VideoEncoderKind::Auto)
+        .collect();
+    let names = available
+        .iter()
+        .map(|&&encoder| match encoder {
+            VideoEncoderKind::X264 => "libx264".into(),
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    add(
+        "encoder",
+        "映像エンコーダー",
+        if available.is_empty() {
+            (
+                Fail,
+                "利用可能な映像エンコーダーがありません",
+                Some("H.264 エンコーダーを含む FFmpeg を使用してください"),
+            )
+        } else if available
+            .iter()
+            .all(|&&encoder| encoder == VideoEncoderKind::X264)
+        {
+            (
+                Warn,
+                "利用可能なエンコーダーは libx264 のみです",
+                Some("CPU 負荷を確認してください"),
+            )
+        } else {
+            (Pass, names.as_str(), None)
+        },
+    );
+
+    let target = stream_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            project
+                .output
+                .rtmp_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+        });
+    // Parser errors may quote input (for example, an invalid host or port).
+    add(
+        "stream_url",
+        "配信先 URL",
+        match target.map(StreamUrl::parse) {
+            None => (
+                Warn,
+                "配信先URL未設定",
+                Some("配信先の URL を入力して再診断してください"),
+            ),
+            Some(Err(_)) => (
+                Fail,
+                "配信先 URL の形式が無効です",
+                Some("RTMPS、RTMP、SRT の URL を確認してください"),
+            ),
+            Some(Ok(url)) if url.is_secure() => (Pass, "RTMPS の URL 形式は有効です", None),
+            Some(Ok(url)) if url.is_srt() => (Pass, "SRT の URL 形式は有効です", None),
+            Some(Ok(_)) => (
+                Warn,
+                "RTMP は平文で送信します",
+                Some("配信先が対応している場合は RTMPS を使用してください"),
+            ),
+        },
+    );
+
+    add(
+        "audio_stream_bus",
+        "配信音声",
+        if project
+            .audio_sources
+            .iter()
+            .any(|channel| channel.buses.stream && !channel.muted)
+        {
+            (Pass, "配信バスに有効な音声チャンネルがあります", None)
+        } else {
+            (
+                Warn,
+                "配信バスへ出力される有効な音声がありません",
+                Some("音声ミキサーで配信バスを有効にし、ミュートを解除してください"),
+            )
+        },
+    );
+    add(
+        "active_scene",
+        "アクティブシーン",
+        if active_slide
+            .is_some_and(|slide| slide.layers.iter().any(|layer| layer.transform.visible))
+        {
+            (Pass, "アクティブシーンに可視レイヤーがあります", None)
+        } else {
+            (
+                Warn,
+                "アクティブシーンに可視レイヤーがありません",
+                Some("シーンを選択し、配信に使うレイヤーを表示してください"),
+            )
+        },
+    );
+
+    let OutputConfig {
+        fps,
+        video_bitrate_kbps,
+        ..
+    } = project.output;
+    let detail = format!("{fps} fps / {video_bitrate_kbps} kbps");
+    add(
+        "bitrate_fps",
+        "ビットレート / FPS",
+        if (1..=120).contains(&fps) && video_bitrate_kbps >= 500 {
+            (Pass, detail.as_str(), None)
+        } else {
+            (
+                Warn,
+                detail.as_str(),
+                Some("出力設定を 1〜120 fps、500 kbps 以上に調整してください"),
+            )
+        },
+    );
+
+    let fail_count = checks.iter().filter(|check| check.severity == Fail).count();
+    let warn_count = checks.iter().filter(|check| check.severity == Warn).count();
+    PreflightReport {
+        overall: if fail_count > 0 {
+            Fail
+        } else if warn_count > 0 {
+            Warn
+        } else {
+            Pass
+        },
+        pass_count: checks.len() - warn_count - fail_count,
+        warn_count,
+        fail_count,
+        checks,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -407,6 +617,21 @@ impl StudioEngine {
             capture: lock(&self.scene).capture_status(),
         }
     }
+
+    pub fn run_preflight_check(&self, stream_url: Option<&str>) -> PreflightReport {
+        let ffmpeg = tool_available("ffmpeg");
+        let ffprobe = tool_available("ffprobe");
+        let encoders = flat_output::detect_available_encoders("ffmpeg");
+        let scene = lock(&self.scene);
+        evaluate_preflight(
+            &scene.project,
+            scene.selected_slide(),
+            stream_url,
+            ffmpeg,
+            ffprobe,
+            &encoders,
+        )
+    }
 }
 
 impl Drop for StudioEngine {
@@ -679,6 +904,139 @@ fn tool_available(tool: &str) -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use flat_core::PresetKind;
+    use PreflightSeverity::{Fail, Pass, Warn};
+    use VideoEncoderKind::{Nvenc, X264};
+
+    fn project() -> Project {
+        let mut project = Project::from_preset(PresetKind::GameStream);
+        project.output.rtmp_url = Some("rtmps://example.test/live".into());
+        project
+    }
+
+    fn report(project: &Project, url: Option<&str>) -> PreflightReport {
+        evaluate_preflight(project, project.slides.first(), url, true, true, &[Nvenc])
+    }
+
+    fn severity(report: &PreflightReport, id: &str) -> PreflightSeverity {
+        report
+            .checks
+            .iter()
+            .find(|check| check.id == id)
+            .unwrap()
+            .severity
+    }
+
+    #[test]
+    fn preflight_all_pass_and_camel_case_wire_contract() {
+        let report = report(&project(), Some("  "));
+        assert_eq!(report.overall, Pass);
+        assert_eq!(
+            (report.pass_count, report.warn_count, report.fail_count),
+            (6, 0, 0)
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["overall"], "pass");
+        assert_eq!(json["passCount"], 6);
+        assert_eq!(
+            serde_json::from_value::<PreflightReport>(json).unwrap(),
+            report
+        );
+    }
+
+    #[test]
+    fn preflight_tool_and_encoder_availability() {
+        let project = project();
+        for (ffmpeg, ffprobe, encoders, tool, encoder, overall) in [
+            (false, true, &[][..], Fail, Fail, Fail),
+            (true, true, &[][..], Pass, Fail, Fail),
+            (true, false, &[Nvenc][..], Warn, Pass, Warn),
+            (true, true, &[X264][..], Pass, Warn, Warn),
+            (true, true, &[Nvenc, X264][..], Pass, Pass, Pass),
+        ] {
+            let report = evaluate_preflight(
+                &project,
+                project.slides.first(),
+                None,
+                ffmpeg,
+                ffprobe,
+                encoders,
+            );
+            assert_eq!(severity(&report, "ffmpeg"), tool);
+            assert_eq!(severity(&report, "encoder"), encoder);
+            assert_eq!(report.overall, overall);
+        }
+    }
+
+    #[test]
+    fn preflight_url_override_protocol_and_secret_redaction() {
+        let mut project = project();
+        for (url, expected) in [
+            ("https://example.test/live/very-secret", Fail),
+            ("rtmp://example.test:very-secret/live", Fail),
+            (
+                "rtmps://example.test/live/very-secret?token=private-query",
+                Pass,
+            ),
+            ("rtmp://example.test/live/very-secret", Warn),
+            ("SRT://[::1]:9000?passphrase=very-secret", Pass),
+        ] {
+            let report = report(&project, Some(url));
+            assert_eq!(severity(&report, "stream_url"), expected);
+            assert_eq!(report.overall, expected);
+            let json = serde_json::to_string(&report).unwrap();
+            assert!(!json.contains("very-secret"));
+            assert!(!json.contains("private-query"));
+        }
+        project.output.rtmp_url = Some("rtmp://example.test/live/saved-secret".into());
+        let saved = report(&project, None);
+        assert_eq!(severity(&saved, "stream_url"), Warn);
+        assert!(!serde_json::to_string(&saved)
+            .unwrap()
+            .contains("saved-secret"));
+        project.output.rtmp_url = None;
+        assert_eq!(severity(&report(&project, Some("")), "stream_url"), Warn);
+    }
+
+    #[test]
+    fn preflight_warns_for_inactive_audio_and_empty_or_hidden_scene() {
+        let mut project = project();
+        for channel in &mut project.audio_sources {
+            channel.muted = true;
+        }
+        for layer in &mut project.slides[0].layers {
+            layer.transform.visible = false;
+        }
+        let result = report(&project, None);
+        assert_eq!(severity(&result, "audio_stream_bus"), Warn);
+        assert_eq!(severity(&result, "active_scene"), Warn);
+        assert_eq!((result.overall, result.warn_count), (Warn, 2));
+        let result = evaluate_preflight(&project, None, None, true, true, &[Nvenc]);
+        assert_eq!(severity(&result, "active_scene"), Warn);
+    }
+
+    #[test]
+    fn preflight_checks_bitrate_and_fps_boundaries() {
+        let mut project = project();
+        for (fps, bitrate, expected) in [
+            (0, 500, Warn),
+            (1, 500, Pass),
+            (120, 500, Pass),
+            (121, 500, Warn),
+            (60, 499, Warn),
+        ] {
+            project.output.fps = fps;
+            project.output.video_bitrate_kbps = bitrate;
+            let result = report(&project, None);
+            assert_eq!(severity(&result, "bitrate_fps"), expected);
+            assert_eq!(result.overall, expected);
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
