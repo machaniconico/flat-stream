@@ -6,6 +6,8 @@ export function StatusBar() {
   const config = useStudio((s) => s.project.output);
   const rec = output?.recording;
   const live = output?.streaming;
+  const targets = output?.streamTargets ?? [];
+  const errors = targets.filter((t) => t.last_error).length;
   const sinks = [rec, live].filter((sink) => sink?.live);
   const dropped = sinks.reduce((sum, sink) => sum + (sink?.dropped_frames ?? 0), 0);
   const total = sinks.reduce((sum, sink) => sum + (sink?.video_frames ?? 0), dropped);
@@ -15,7 +17,8 @@ export function StatusBar() {
     <footer aria-label="出力ステータス" className="num flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-3 py-1.5 text-xs text-muted">
       {output?.virtualCameraLive && <span role="status" title={output.virtualCameraDevice ?? undefined}
         className="rounded border border-mon px-1.5 font-semibold text-mon">VCAM</span>}
-      {live?.live && <span className="font-semibold text-live">LIVE {formatClock(live.elapsed_ms)}</span>}
+      {live?.live && <span className="font-semibold text-live">LIVE {targets.length > 0 && `${targets.filter((t) => t.live).length}/${targets.length} `}{formatClock(live.elapsed_ms)}</span>}
+      {errors > 0 && <span role="status" className="text-rec">配信エラー {errors}</span>}
       {rec?.live && <span className={output?.recordingPaused ? "text-warn" : "text-rec"}>
         {output?.recordingPaused ? "PAUSED" : "REC"} {formatClock(rec.elapsed_ms)}
       </span>}

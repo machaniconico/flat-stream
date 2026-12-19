@@ -20,7 +20,17 @@ pub use virtual_cam::{
 
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+impl std::fmt::Debug for OutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FfmpegFailed { .. } => f.write_str("FfmpegFailed(***)"),
+            Self::InvalidRtmpUrl(_) => f.write_str("InvalidRtmpUrl(***)"),
+            other => std::fmt::Display::fmt(other, f),
+        }
+    }
+}
+
+#[derive(Error)]
 pub enum OutputError {
     #[error("invalid RTMP URL: {0}")]
     InvalidRtmpUrl(String),

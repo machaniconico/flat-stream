@@ -126,3 +126,58 @@ it("filter stacks round-trip with Rust defaults and bounds, omitting empty stack
   expect(() => parse([{ id: "x", kind: { type: "unknown" } }])).toThrow();
   expect(() => parse([{ id: "x", kind: { type: "flip", horizontal: 1 } }])).toThrow();
 });
+
+describe("配信コマンドの契約", () => {
+  const handler = read("src-tauri/src/lib.rs").match(/tauri::generate_handler!\[([\s\S]*?)\]/)?.[1];
+  const commands = read("src-tauri/src/commands.rs");
+
+  function expectCommand(name: string, args: string[]) {
+    expect(handler).toMatch(new RegExp("\\bcommands::" + name + "\\b"));
+    const signature = new RegExp("#\\[tauri::command\\]\\s*pub (?:async )?fn " + name + "\\(([^)]*)\\)");
+    const parameters = commands.match(signature)?.[1]?.split(",")
+      .map((part) => part.split(":")[0]!.trim())
+      .filter((arg) => arg && arg !== "studio");
+    expect(parameters, name).toEqual(args);
+  }
+
+  it("start_multi_stream / stop_stream_target / set_stream_targets が登録され引数名が一致する", async () => {
+    expectCommand("start_multi_stream", ["targets"]);
+    expectCommand("stop_stream_target", ["id"]);
+    expectCommand("set_stream_targets", ["targets"]);
+
+    const invoke = vi.fn().mockResolvedValue(null);
+    const api = createTauriApi(invoke);
+    const target = {
+      id: "main", platform: "custom", name: "Main", url_base: "rtmp://example.test/live",
+      orientation: "landscape", enabled: true,
+    } as const;
+    const requests = [{ ...target, stream_key: "test-key" }];
+    await api.startMultiStream(requests);
+    await api.stopStreamTarget(target.id);
+    await api.setStreamTargets([target]);
+    expect(invoke.mock.calls).toStrictEqual([
+      ["start_multi_stream", { targets: requests }],
+      ["stop_stream_target", { id: target.id }],
+      ["set_stream_targets", { targets: [target] }],
+    ]);
+  });
+
+  it("start_streaming と stop_streaming のコマンド契約が変わっていない", async () => {
+    expectCommand("start_streaming", ["url"]);
+    expectCommand("stop_streaming", []);
+
+    const invoke = vi.fn().mockResolvedValue(null);
+    const api = createTauriApi(invoke);
+    const url = "rtmp://example.test/live/test-key";
+    await api.startStreaming(url);
+    await api.stopStreaming();
+    expect(invoke.mock.calls).toStrictEqual([["start_streaming", { url }], ["stop_streaming"]]);
+  });
+});
+
+it("fixtures/rust-core.json のプリセットに stream_targets が存在しない", () => {
+  expect(Object.keys(fixture.presets).length).toBeGreaterThan(0);
+  for (const [kind, project] of Object.entries(fixture.presets)) {
+    expect(project, kind).not.toHaveProperty("stream_targets");
+  }
+});

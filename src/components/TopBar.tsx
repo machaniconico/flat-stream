@@ -37,6 +37,7 @@ export function TopBar() {
   const [modal, setModal] = useState<"collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
+  const targets = output?.streamTargets ?? [];
   const streaming = output?.streaming.live ?? false;
   const virtualCameraLive = output?.virtualCameraLive ?? false;
   const simulated = useStudio((s) => s.api.backend === "browser");
@@ -195,6 +196,10 @@ export function TopBar() {
             </>
           )}
         </button>
+        {targets.length > 0 && <button type="button" className="btn num !text-live"
+          aria-label="配信ターゲットの状態を表示" aria-haspopup="dialog" onClick={() => setModal("stream")}>
+          · {targets.filter((t) => t.live).length}/{targets.length}
+        </button>}
       </div>
 
       {modal === "collections" && <CollectionsModal onClose={() => setModal(null)} />}

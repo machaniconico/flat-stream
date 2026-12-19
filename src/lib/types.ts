@@ -296,6 +296,7 @@ export interface StudioMacro {
 export interface Project {
   soundboard?: SoundPad[];
   macros?: StudioMacro[];
+  stream_targets?: StreamTarget[];
   smart_zoom?: SmartZoomConfig;
   keystroke_overlay?: KeystrokeOverlayConfig;
   auto_highlight?: AutoHighlightConfig;
@@ -349,6 +350,24 @@ export interface PreviewFrame {
   interpolating: boolean;
 }
 
+export type StreamPlatform = "youtube" | "youtube_shorts" | "twitch" | "tiktok" | "kick"
+  | "niconico" | "twitcasting" | "x" | "facebook" | "bilibili" | "custom";
+export type StreamOrientation = "landscape" | "portrait";
+export interface StreamTarget {
+  id: string; platform: StreamPlatform; name: string; url_base: string;
+  orientation: StreamOrientation; enabled: boolean; video_bitrate_kbps?: number;
+}
+export interface StreamTargetRequest {
+  id: string; platform: StreamPlatform; name: string; orientation: StreamOrientation; enabled: boolean;
+  url_base?: string; stream_key?: string; url?: string; video_bitrate_kbps?: number;
+}
+export interface StreamTargetStatus {
+  id: string; name: string; platform: StreamPlatform; orientation: StreamOrientation;
+  endpoint: string; width: number; height: number; video_bitrate_kbps: number;
+  live: boolean; frames_written: number; dropped_frames: number; elapsed_ms: number;
+  last_error: string | null;
+}
+
 export interface OutputStats {
   video_frames: number;
   audio_blocks: number;
@@ -391,6 +410,7 @@ export interface OutputStatus {
   activeEncoder: VideoEncoderKind;
   recording: OutputStats;
   streaming: OutputStats;
+  streamTargets?: StreamTargetStatus[];
   recordingError: string | null;
   streamingError: string | null;
   highlightSeconds: number;

@@ -1,4 +1,5 @@
 use crate::{
+    StreamTargetRequest, StreamTargetStatus,
     chat::{ChatConnectConfig, ChatStatus},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
@@ -8,7 +9,7 @@ use crate::{
 use flat_audio::AudioCaptureTarget;
 use flat_capture::VideoCaptureTarget;
 use flat_core::{
-    ObsImportResult,
+    ObsImportResult, StreamTarget,
     AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer, MagicMoveTransition,
     OutputConfig, PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem,
 };
@@ -341,6 +342,25 @@ pub async fn stop_replay_buffer(studio: Studio<'_>) -> StudioResult<()> {
 #[tauri::command]
 pub async fn stop_recording(studio: Studio<'_>) -> StudioResult<OutputStats> {
     blocking(studio, StudioEngine::stop_recording).await
+}
+
+#[tauri::command]
+pub async fn start_multi_stream(
+    studio: Studio<'_>, targets: Vec<StreamTargetRequest>,
+) -> StudioResult<Vec<StreamTargetStatus>> {
+    blocking(studio, move |engine| engine.start_multi_stream(targets)).await
+}
+
+#[tauri::command]
+pub async fn stop_stream_target(studio: Studio<'_>, id: String) -> StudioResult<StreamTargetStatus> {
+    blocking(studio, move |engine| engine.stop_stream_target(&id)).await
+}
+
+#[tauri::command]
+pub async fn set_stream_targets(
+    studio: Studio<'_>, targets: Vec<StreamTarget>,
+) -> StudioResult<Vec<StreamTarget>> {
+    blocking(studio, move |engine| engine.set_stream_targets(targets)).await
 }
 
 #[tauri::command]

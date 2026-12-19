@@ -4,6 +4,173 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
+pub const MAX_STREAM_TARGETS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamPlatform {
+    Youtube,
+    YoutubeShorts,
+    Twitch,
+    Tiktok,
+    Kick,
+    Niconico,
+    Twitcasting,
+    X,
+    Facebook,
+    Bilibili,
+    #[default]
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+}
+
+impl StreamPlatform {
+    pub const ALL: [Self; 11] = [
+        Self::Youtube,
+        Self::YoutubeShorts,
+        Self::Twitch,
+        Self::Tiktok,
+        Self::Kick,
+        Self::Niconico,
+        Self::Twitcasting,
+        Self::X,
+        Self::Facebook,
+        Self::Bilibili,
+        Self::Custom,
+    ];
+    pub fn default_url_base(self) -> &'static str {
+        match self {
+            Self::Youtube | Self::YoutubeShorts => "rtmp://a.rtmp.youtube.com/live2",
+            Self::Twitch => "rtmp://live.twitch.tv/app",
+            Self::Facebook => "rtmps://live-api-s.facebook.com:443/rtmp",
+            _ => "",
+        }
+    }
+    pub fn allowed_orientations(self) -> &'static [StreamOrientation] {
+        use StreamOrientation::*;
+        match self {
+            Self::YoutubeShorts | Self::Tiktok => &[Portrait],
+            Self::Custom | Self::Twitcasting => &[Landscape, Portrait],
+            _ => &[Landscape],
+        }
+    }
+    pub fn requires_stream_key(self) -> bool {
+        self != Self::Custom
+    }
+}
+/// 永続化される定義。ストリームキーのフィールドを持たない。
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamTarget {
+    pub id: String,
+    pub platform: StreamPlatform,
+    pub name: String,
+    #[serde(serialize_with = "serialize_base")]
+    pub url_base: String,
+    pub orientation: StreamOrientation,
+    pub enabled: bool, // Default 実装は true
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_bitrate_kbps: Option<u32>,
+}
+
+fn serialize_base<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&stream_url_base_for_storage(value))
+}
+impl std::fmt::Debug for StreamTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamTarget")
+            .field("id", &self.id)
+            .field("url_base", &stream_url_base_for_storage(&self.url_base))
+            .finish_non_exhaustive()
+    }
+}
+impl Default for StreamTarget {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            platform: StreamPlatform::Custom,
+            name: String::new(),
+            url_base: String::new(),
+            orientation: StreamOrientation::Landscape,
+            enabled: true,
+            video_bitrate_kbps: None,
+        }
+    }
+}
+impl StreamTarget {
+    pub fn sanitize(&mut self) {
+        self.name.retain(|c| !c.is_control());
+        self.name = self.name.trim().chars().take(64).collect();
+        self.url_base = stream_url_base_for_storage(&self.url_base);
+        let allowed = self.platform.allowed_orientations();
+        if !allowed.contains(&self.orientation) {
+            self.orientation = allowed[0];
+        }
+        self.video_bitrate_kbps = self.video_bitrate_kbps.map(|v| v.clamp(100, 200_000));
+    }
+}
+pub fn valid_stream_target_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+pub fn stream_url_base_for_storage(input: &str) -> String {
+    fn reduce(input: &str) -> Option<String> {
+        let (scheme, rest) = input.trim().split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "rtmp" | "rtmps" | "srt") {
+            return None;
+        }
+        let mut parts = rest.split(['?', '#']).next()?.split('/');
+        let authority = parts.next()?.rsplit('@').next()?;
+        let (host, port) = if authority.starts_with('[') {
+            let (host, tail) = authority.split_once(']')?;
+            host[1..].parse::<std::net::Ipv6Addr>().ok()?;
+            (
+                host,
+                if tail.is_empty() {
+                    None
+                } else {
+                    Some(tail.strip_prefix(':')?)
+                },
+            )
+        } else {
+            authority
+                .split_once(':')
+                .map_or((authority, None), |(h, p)| (h, Some(p)))
+        };
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        if let Some(p) = port {
+            if !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().ok()? == 0 {
+                return None;
+            }
+        }
+        let mut base = format!("{scheme}://{authority}");
+        if scheme != "srt" {
+            if let Some(app) = parts.find(|p| !p.is_empty()) {
+                let app = app.trim_end();
+                if !app.is_empty() {
+                    base.push('/');
+                    base.push_str(app);
+                }
+            }
+        }
+        Some(base)
+    }
+    reduce(input).unwrap_or_default()
+}
+
 pub const DEFAULT_CANVAS_WIDTH: u32 = 1920;
 pub const DEFAULT_CANVAS_HEIGHT: u32 = 1080;
 pub const DEFAULT_FPS: u32 = 60;
@@ -1260,7 +1427,19 @@ pub enum VideoEncoderKind {
     VideoToolbox,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+impl std::fmt::Debug for OutputConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutputConfig")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("fps", &self.fps)
+            .field("encoder", &self.encoder)
+            .field("rtmp_url", &self.rtmp_url.as_ref().map(|_| "***"))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OutputConfig {
     #[serde(
@@ -1534,6 +1713,8 @@ pub struct Project {
     pub soundboard: Vec<SoundPad>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<StudioMacro>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_targets: Vec<StreamTarget>,
     pub name: String,
     pub canvas_width: u32,
     pub canvas_height: u32,
@@ -1563,6 +1744,7 @@ impl Default for Project {
             canvas_height: DEFAULT_CANVAS_HEIGHT,
             soundboard: Vec::new(),
             macros: Vec::new(),
+            stream_targets: Vec::new(),
             slides: Vec::new(),
             audio_sources: Vec::new(),
             smart_zoom: SmartZoomConfig::default(),
@@ -1632,6 +1814,12 @@ impl Project {
                 pad.name.clone_from(&pad.id);
             }
             pad.gain_db = finite_or(pad.gain_db, 0.0).clamp(-60.0, 12.0);
+        }
+        let mut ids = HashSet::new();
+        self.stream_targets.retain(|t| valid_stream_target_id(&t.id) && ids.insert(t.id.clone()));
+        self.stream_targets.truncate(MAX_STREAM_TARGETS);
+        for target in &mut self.stream_targets {
+            target.sanitize();
         }
         self.macros.truncate(32);
         for (index, item) in self.macros.iter_mut().enumerate() {

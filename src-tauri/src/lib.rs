@@ -2,6 +2,9 @@ pub mod chat;
 mod commands;
 pub mod engine;
 pub mod obs_ws;
+#[doc(hidden)]
+pub mod multistream;
+pub use multistream::{StreamTargetRequest, StreamTargetStatus};
 mod output;
 pub mod whisper;
 
@@ -82,6 +85,9 @@ pub fn run() {
             commands::start_replay_buffer,
             commands::stop_replay_buffer,
             commands::stop_recording,
+            commands::start_multi_stream,
+            commands::stop_stream_target,
+            commands::set_stream_targets,
             commands::start_streaming,
             commands::stop_streaming,
             commands::get_output_stats,

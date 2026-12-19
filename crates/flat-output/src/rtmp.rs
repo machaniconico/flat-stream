@@ -24,7 +24,7 @@ pub fn validate_stream_url(input: &str) -> Result<StreamUrl, OutputError> {
     StreamUrl::parse(input)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StreamUrl {
     srt: bool,
     raw: String,
@@ -32,6 +32,12 @@ pub struct StreamUrl {
     host: String,
     port: Option<u16>,
     path: String,
+}
+
+impl std::fmt::Debug for StreamUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StreamUrl").field(&self.host).finish()
+    }
 }
 
 impl StreamUrl {
@@ -111,7 +117,7 @@ impl StreamUrl {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
         {
-            return Err(OutputError::InvalidRtmpUrl(format!("invalid host: {host}")));
+            return Err(OutputError::InvalidRtmpUrl("invalid host".into()));
         }
         let port = match port_str {
             Some("") => {
@@ -121,17 +127,13 @@ impl StreamUrl {
             }
             Some(p) => {
                 if !p.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(OutputError::InvalidRtmpUrl(format!(
-                        "port must be numeric: {p}"
-                    )));
+                    return Err(OutputError::InvalidRtmpUrl("port must be numeric".into()));
                 }
                 let value: u32 = p
                     .parse()
-                    .map_err(|_| OutputError::InvalidRtmpUrl(format!("invalid port: {p}")))?;
+                    .map_err(|_| OutputError::InvalidRtmpUrl("invalid port".into()))?;
                 if value == 0 || value > 65_535 {
-                    return Err(OutputError::InvalidRtmpUrl(format!(
-                        "port out of range: {p}"
-                    )));
+                    return Err(OutputError::InvalidRtmpUrl("port out of range".into()));
                 }
                 Some(value as u16)
             }

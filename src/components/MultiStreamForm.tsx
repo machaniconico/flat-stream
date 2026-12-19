@@ -1,0 +1,195 @@
+import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { validStreamUrl } from "../lib/browserEngine";
+import { MAX_STREAM_TARGETS, presetFor, STREAM_PLATFORMS } from "../lib/streamPlatforms";
+import type { StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest, StreamTargetStatus } from "../lib/types";
+import { PrivateInput } from "./PrivateInput";
+import { makeId, useStudio } from "../store/studio";
+
+function newTarget(): StreamTarget {
+  return { id: makeId("stream"), platform: "custom", name: "", orientation: "landscape", enabled: true, url_base: "" };
+}
+
+function SecretField({ id, disabled, invalid }: { id: string; disabled: boolean; invalid: boolean }) {
+  const key = useStudio((s) => Object.hasOwn(s.streamSecrets, id) ? s.streamSecrets[id] : "");
+  const [visible, setVisible] = useState(false);
+  useEffect(() => { if (disabled) setVisible(false); }, [disabled]);
+  return <div>
+    <label className="label" htmlFor={`key-${id}`}>ストリームキー（プロジェクトには保存しません）</label>
+    <div className="flex gap-2">
+      <PrivateInput value={key ?? ""} id={`key-${id}`} className="field num min-w-0" autoComplete="off"
+        type={visible ? "text" : "password"} disabled={disabled} aria-invalid={invalid}
+        aria-describedby={invalid ? "target-error" : undefined}
+        onChange={(e) => useStudio.getState().setStreamSecret(id, e.target.value)} />
+      <button type="button" className="btn btn-icon pointer-coarse:min-h-11 pointer-coarse:w-11"
+        disabled={disabled} onClick={() => setVisible(!visible)} aria-label={visible ? "キーを隠す" : "キーを表示"}>
+        {visible ? <EyeOff size={14} /> : <Eye size={14} />}
+      </button>
+    </div>
+  </div>;
+}
+
+function TargetStats({ status, stop }: { status: StreamTargetStatus; stop: () => void }) {
+  const busy = useStudio((s) => s.pending.streaming);
+  return <div className="space-y-1 text-xs">
+    <div className="flex flex-wrap items-center gap-2">
+      <strong aria-live="polite" className={status.live ? "text-live" : "text-rec"}>
+        {status.live ? "LIVE" : status.last_error ? "エラー" : "停止"}
+      </strong>
+      <span className="num">{status.frames_written} フレーム · DROP {status.dropped_frames}</span>
+      <button type="button" className="btn ml-auto" disabled={busy} onClick={stop}>このターゲットを停止</button>
+    </div>
+    <p className="num break-all text-muted">{status.endpoint}</p>
+    {status.last_error && <p role="alert" className="text-rec">{status.last_error}</p>}
+  </div>;
+}
+
+export function MultiStreamForm({ onClose }: { onClose: () => void }) {
+  const saved = useStudio((s) => s.project.stream_targets);
+  const statuses = useStudio((s) => s.output?.streamTargets);
+  const busy = useStudio((s) => s.pending.streaming);
+  const rate = useStudio((s) => s.project.output.video_bitrate_kbps);
+  const [rows, setRows] = useState<StreamTarget[]>(() => {
+    const definitions = [...(saved ?? [])];
+    // Definitions may be edited separately from a running session.
+    for (const status of statuses ?? []) {
+      if (!definitions.some((t) => t.id === status.id)) {
+        const { id, name, platform, orientation, endpoint, video_bitrate_kbps } = status;
+        definitions.push({ id, name, platform, orientation, url_base: endpoint, video_bitrate_kbps, enabled: true });
+      }
+    }
+    return definitions.length ? definitions : [newTarget()];
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [invalid, setInvalid] = useState("");
+  const active = Boolean(statuses?.length);
+  const wasActive = useRef(active);
+  useEffect(() => {
+    if (wasActive.current && !active) setRows(saved ?? []);
+    wasActive.current = active;
+  }, [active, saved]);
+  const locked = active || busy;
+  const full = rows.length >= MAX_STREAM_TARGETS;
+  const { startMultiStream, stopStreamTarget, stopStreaming, setStreamSecret, saveStreamTargets } = useStudio.getState();
+  const update = (id: string, patch: Partial<StreamTarget>) => {
+    setRows((old) => old.map((row) => row.id === id ? { ...row, ...patch } : row));
+    setError(null);
+    setInvalid("");
+  };
+  const remove = (id: string) => {
+    const next = rows.filter((row) => row.id !== id);
+    setStreamSecret(id, "");
+    setRows(next);
+    setError(null);
+    if (saved?.some((row) => row.id === id)) void saveStreamTargets(saved.filter((t) => t.id !== id)).then(setError);
+  };
+  const fail = (field: string, message: string) => {
+    setInvalid(field);
+    setError(message);
+    document.getElementById(field)?.focus();
+  };
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (locked) return;
+    if (!rows.some((row) => row.enabled)) return fail(rows[0] ? `enable-${rows[0].id}` : "add-target", "配信ターゲットを1件以上有効にしてください");
+    const requests: StreamTargetRequest[] = [];
+    const { streamSecrets } = useStudio.getState();
+    for (const t of rows) {
+      const preset = presetFor(t.platform);
+      const base = t.url_base.trim();
+      const key = Object.hasOwn(streamSecrets, t.id) ? streamSecrets[t.id]?.trim() : "";
+      const srt = /^srt:\/\//i.test(base);
+      if (t.enabled) {
+        if (!preset.orientations.includes(t.orientation)) return fail(`orientation-${t.id}`, "対応する向きを選択してください");
+        if (!validStreamUrl(base)) return fail(`url-${t.id}`, "有効なサーバー URL を入力してください");
+        if (!srt && preset.keyRequired && !key) return fail(`key-${t.id}`, "ストリームキーを入力してください");
+        if (srt && key) return fail(`key-${t.id}`, "SRT の認証情報はサーバー URL に入力してください");
+      }
+      requests.push(srt ? { ...t, url_base: undefined, url: base } : { ...t, url_base: base, stream_key: t.enabled ? key : undefined });
+    }
+    const failure = await startMultiStream(requests);
+    setError(failure);
+    if (!failure) {
+      const stored = useStudio.getState().project.stream_targets;
+      if (stored) setRows(stored);
+    }
+  };
+
+  return <form className="space-y-3" onSubmit={(event) => void submit(event)}>
+    {error && <p id="target-error" role="alert" className="text-rec">{error}</p>}
+    <ul aria-label="配信ターゲット" className="divide-y divide-line">
+      {rows.map((t, index) => {
+        const preset = presetFor(t.platform);
+        const status = statuses?.find((s) => s.id === t.id);
+        const label = t.name || `ターゲット ${index + 1}`;
+        const change = (patch: Partial<StreamTarget>) => update(t.id, patch);
+        return <li key={t.id} role="group" aria-label={`ターゲット ${index + 1}`} className="space-y-2 py-3">
+          <div className="flex items-center gap-3">
+            <strong className="min-w-0 flex-1 truncate text-sm">{index + 1}. {label}</strong>
+            <label className="flex items-center gap-1.5 text-xs">
+              <input type="checkbox" id={`enable-${t.id}`} checked={t.enabled} disabled={locked}
+                onChange={(e) => change({ enabled: e.target.checked })} />有効
+            </label>
+            <button className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11" type="button"
+              aria-label={`${label} を削除`} disabled={locked} onClick={() => remove(t.id)}><Trash2 size={15} /></button>
+          </div>
+          {status ? <TargetStats status={status} stop={() => void stopStreamTarget(t.id).then(setError)} />
+            : active && <span className="text-xs text-muted">停止</span>}
+          <div className="grid grid-cols-2 gap-2 max-[440px]:grid-cols-1">
+            <div>
+              <label className="label" htmlFor={`platform-${t.id}`}>プラットフォーム</label>
+              <select className="field" id={`platform-${t.id}`} disabled={locked} value={t.platform}
+                onChange={(e) => {
+                  const next = presetFor(e.target.value as StreamPlatform);
+                  setStreamSecret(t.id, "");
+                  change({ platform: next.id, name: t.name.trim() ? t.name : next.label,
+                    orientation: next.orientations[0]!, url_base: next.urlBase });
+                }}>
+                {STREAM_PLATFORMS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor={`name-${t.id}`}>名前</label>
+              <input id={`name-${t.id}`} className="field" disabled={locked} value={t.name}
+                onChange={(e) => change({ name: [...e.target.value].slice(0, 64).join("") })} />
+            </div>
+            <div>
+              <label className="label" htmlFor={`orientation-${t.id}`}>向き</label>
+              <select className="field" id={`orientation-${t.id}`} disabled={locked} value={t.orientation}
+                onChange={(e) => change({ orientation: e.target.value as StreamOrientation })}>
+                <option value="landscape" disabled={!preset.orientations.includes("landscape")}>横 16:9</option>
+                <option value="portrait" disabled={!preset.orientations.includes("portrait")}>縦 9:16</option>
+              </select>
+            </div>
+            <div>
+              <label className="label" htmlFor={`rate-${t.id}`}>映像ビットレート (kbps)</label>
+              <input className="field num" id={`rate-${t.id}`} type="number" min={100} max={200000}
+                disabled={locked} placeholder={String(rate)} value={t.video_bitrate_kbps ?? ""}
+                onChange={(e) => change({ video_bitrate_kbps: e.target.value ? Number(e.target.value) : undefined })} />
+            </div>
+          </div>
+          <div>
+            <label className="label" htmlFor={`url-${t.id}`}>サーバー URL</label>
+            <PrivateInput id={`url-${t.id}`} className="field num" value={t.url_base} disabled={locked}
+              aria-invalid={invalid === `url-${t.id}`} aria-describedby={invalid === `url-${t.id}` ? "target-error" : undefined}
+              autoComplete="off" placeholder="rtmp://example.com/live" onChange={(e) => change({ url_base: e.target.value })} />
+          </div>
+          <SecretField id={t.id} disabled={locked} invalid={invalid === `key-${t.id}`} />
+        </li>;
+      })}
+    </ul>
+    <div className="flex flex-wrap items-center gap-2">
+      <button id="add-target" type="button" className="btn" disabled={locked || full}
+        onClick={() => setRows([...rows, newTarget()])}><Plus size={14} />ターゲットを追加</button>
+      {full && <p className="text-xs text-muted">同時配信は最大 4 件までです</p>}
+    </div>
+    <div className="flex flex-wrap justify-end gap-2">
+      <button type="button" className="btn" onClick={onClose}>{active ? "閉じる" : "やめる"}</button>
+      {active ? <button type="button" className="btn !text-rec" disabled={busy}
+        onClick={() => void stopStreaming()}>すべての配信を停止</button>
+        : <button type="submit" className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
+          {busy ? "接続中..." : "同時配信を開始する"}
+        </button>}
+    </div>
+  </form>;
+}

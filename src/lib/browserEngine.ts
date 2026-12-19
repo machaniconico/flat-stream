@@ -1,9 +1,10 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
+import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
-import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
+import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -24,6 +25,8 @@ import type {
   Project,
   Slide,
   StudioModeState,
+  StreamTargetRequest,
+  StreamTargetStatus,
   SubtitleCue,
   WhisperConfig,
   WhisperStatus,
@@ -254,7 +257,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let lastTrigger: number | null = null;
   let nextMarker = 0;
   const arrivals: number[] = [];
-  const capturing = () => replayBufferActive || sinks.recording.stats.live || sinks.streaming.stats.live;
+  type Target = Sink & { status: StreamTargetStatus; invalid: boolean; secrets: string[] };
+  let targets: Target[] = [];
+  const streamLive = () => sinks.streaming.stats.live || targets.some((t) => t.stats.live);
+  const capturing = () => replayBufferActive || sinks.recording.stats.live || streamLive();
 
   const captureStatus = (): CaptureStatus => {
     const layers = project.slides.flatMap((slide) => slide.layers);
@@ -303,12 +309,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     arrivals.length = 0;
     lastTrigger = null;
     bufferedMs = 0;
+    targets = [];
     sinks.recording = { stats: emptyStats(), startedAt: 0 };
     sinks.streaming = { stats: emptyStats(), startedAt: 0 };
     return clone(project);
   };
 
-  const snapshot = (sink: Sink): OutputStats => {
+  const snapshot = (sink: Sink, rate = project.output.video_bitrate_kbps): OutputStats => {
     const stats = { ...sink.stats };
     if (stats.live) {
       const elapsed = Math.max(0, (sink === sinks.recording ? pausedAt ?? now() : now()) - sink.startedAt);
@@ -316,11 +323,70 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       stats.elapsed_ms = elapsed;
       stats.video_frames = frames;
       stats.audio_blocks = frames;
-      stats.video_bytes = Math.floor((elapsed * project.output.video_bitrate_kbps) / 8);
+      stats.video_bytes = Math.floor((elapsed * rate) / 8);
       stats.audio_bytes = Math.floor((elapsed * project.output.audio_bitrate_kbps) / 8);
       stats.bytes_written = stats.video_bytes + stats.audio_bytes;
     }
     return stats;
+  };
+
+  const resolveTarget = (t: StreamTargetRequest, at: number): Target => {
+    validateOrientation(t);
+    const { id, platform, orientation, url = "", stream_key: key = "" } = t;
+    const base = (t.url_base ?? "").trim();
+    const label = `Stream target '${id}'`;
+    const srt = /^srt:\/\//i.test(base);
+    if ((url && (base || key)) || (srt && key)) throw `${label} must use either url or url_base with stream_key`;
+    if (!url && !base) throw `${label} requires a stream URL`;
+    if (!url && !srt && presetFor(platform).keyRequired && !key) throw `${label} requires a stream key`;
+    const raw = url || (key ? base.replace(/\/+$/, "") + "/" + key.replace(/^\/+/, "") : base);
+    if (!validStreamUrl(raw)) throw `${label} has an invalid stream URL`;
+    validateBitrate(t);
+    const { width, height } = project.dual_canvas[orientation];
+    if (!canvasSizeSupported(width, height) || width % 2 || height % 2) {
+      throw `${label}: ${orientation} canvas ${width}x${height} is not a supported output size`;
+    }
+    const parsed = new URL(raw);
+    return {
+      startedAt: at, stats: { ...emptyStats(), live: true, started_at_ms: at },
+      secrets: [key, ...parsed.pathname.split("/").filter(Boolean).slice(1),
+        ...parsed.searchParams.values()].filter(Boolean),
+      invalid: parsed.hostname.toLowerCase().endsWith(".invalid"),
+      status: {
+        id, platform, orientation, width, height, name: sanitizeTargets([t])[0]!.name,
+        endpoint: streamUrlBaseForStorage(url || base),
+        video_bitrate_kbps: t.video_bitrate_kbps ?? project.output.video_bitrate_kbps,
+        live: true, frames_written: 0, dropped_frames: 0, elapsed_ms: 0, last_error: null,
+      },
+    };
+  };
+
+  const refreshTarget = (t: Target, stopping = false) => {
+    const stats = snapshot(t, t.status.video_bitrate_kbps);
+    if (t.invalid && !stopping) t.status.last_error = "Connection failed";
+    stats.live = !stopping && !t.invalid && stats.live;
+    t.stats = stats;
+    t.status = {
+      ...t.status, live: stats.live, frames_written: stats.video_frames,
+      dropped_frames: stats.dropped_frames, elapsed_ms: stats.elapsed_ms,
+    };
+    return { ...t.status };
+  };
+
+  const aggregate = (stopping = false) => {
+    const sum = emptyStats();
+    sum.started_at_ms = Math.min(...targets.map((t) => t.startedAt));
+    for (const t of targets) {
+      refreshTarget(t, stopping);
+      sum.live ||= t.stats.live;
+      sum.elapsed_ms = Math.max(sum.elapsed_ms, t.stats.elapsed_ms);
+      for (const key of ["video_frames", "audio_blocks", "video_bytes", "audio_bytes", "bytes_written", "dropped_frames"] as const) {
+        sum[key] += t.stats[key];
+      }
+    }
+    project.output.stream_enabled = sum.live;
+    freezeBufferIfIdle();
+    return sum;
   };
 
   const start = (mode: "recording" | "streaming") => {
@@ -404,7 +470,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     const readings = project.audio_sources.map(meterFor);
     const peak = (route: (source: AudioSourceConfig) => boolean) =>
       busMeter(readings.filter((_, i) => route(project.audio_sources[i]!))).peak_db;
-    const db = sinks.streaming.stats.live ? peak((s) => s.buses.stream)
+    const db = streamLive() ? peak((s) => s.buses.stream)
       : sinks.recording.stats.live
         ? Math.max(...[1, 2, 4, 8, 16, 32].filter((bit) => bit & (project.output.record_audio_tracks ?? 1))
             .map((bit) => peak((s) => routedToRecord(s, bit))))
@@ -822,28 +888,71 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       freezeBufferIfIdle();
     }),
     stopRecording: () => call(() => stop("recording")),
+    setStreamTargets: (values) => call(() => {
+      validateIds(values);
+      for (const value of values) {
+        validateOrientation(value);
+        validateBitrate(value);
+      }
+      project.stream_targets = sanitizeTargets(values);
+      return clone(project.stream_targets);
+    }),
+    startMultiStream: (requests) => call(() => {
+      if (!requests.length) throw "At least one stream target is required";
+      validateIds(requests);
+      const enabled = requests.filter((t) => t.enabled !== false);
+      if (!enabled.length) throw "At least one enabled stream target is required";
+      if (streamLive()) throw "Output is already running";
+      const at = now();
+      const resolved = enabled.map((t) => resolveTarget(t, at));
+      if (!capturing()) outputSince = at;
+      sinks.streaming = { stats: emptyStats(), startedAt: 0 };
+      targets = resolved;
+      project.output.stream_enabled = true;
+      return targets.map((t) => ({ ...t.status }));
+    }),
+    stopStreamTarget: (id) => call(() => {
+      const target = targets.find((t) => t.status.id === id);
+      if (!target) {
+        const hidden = targets.some((t) => t.secrets.some((secret) => id.includes(secret))) || !validStreamTargetId(id);
+        throw missing("stream target", hidden ? "***" : id);
+      }
+      targets = targets.filter((t) => t !== target);
+      project.output.stream_enabled = streamLive();
+      freezeBufferIfIdle();
+      return refreshTarget(target, true);
+    }),
     startStreaming: (url) =>
       call(() => {
+        if (streamLive()) throw "Output is already running";
         const target = url ?? project.output.rtmp_url;
         if (!target) throw "An RTMP URL is required";
         if (!validStreamUrl(target)) throw "Invalid RTMP or SRT URL";
+        targets = [];
         return start("streaming");
       }),
-    stopStreaming: () => call(() => stop("streaming")),
+    stopStreaming: () => call(() => {
+      if (!targets.length) return stop("streaming");
+      const stats = aggregate(true);
+      targets = [];
+      return stats;
+    }),
     getOutputStats: () =>
       call(() => {
+        const streaming = targets.length ? aggregate() : snapshot(sinks.streaming);
         detectHighlight();
         return {
+          ...(targets.length && { streamTargets: targets.map((t) => ({ ...t.status })) }),
           virtualCameraLive: virtualCameraDevice !== null,
           virtualCameraDevice,
           recordingPaused: pausedAt !== null,
           replayBufferActive,
-          activeEncoder: project.output.encoder === "auto" && (sinks.streaming.stats.live || sinks.recording.stats.live)
+          activeEncoder: project.output.encoder === "auto" && (streaming.live || sinks.recording.stats.live)
             ? "x264" : project.output.encoder,
           recording: snapshot(sinks.recording),
-          streaming: snapshot(sinks.streaming),
+          streaming,
           recordingError: null,
-          streamingError: null,
+          streamingError: targets.length && !streaming.live ? "All stream targets failed" : null,
           highlightSeconds: highlightSeconds(),
           capture: captureStatus(),
         };

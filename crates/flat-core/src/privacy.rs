@@ -69,6 +69,35 @@ pub fn redact_sensitive_text(text: &str) -> String {
     out
 }
 
+/// Remove credentials before applying the general diagnostic filters.
+pub fn redact_stream_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut masked = text.to_owned();
+    let mut secrets = secrets.to_vec();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    for secret in secrets {
+        if !secret.is_empty() {
+            masked = masked.replace(secret, "***");
+        }
+    }
+    let lower = masked.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(offset) = ["rtmp://", "rtmps://", "srt://"].iter()
+        .filter_map(|scheme| lower[pos..].find(scheme)).min() {
+        let start = pos + offset;
+        out.push_str(&masked[pos..start]);
+        let url = masked[start..].split(|c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>')).next().unwrap_or_default();
+        let base = crate::stream_url_base_for_storage(url);
+        out.push_str(&base);
+        if base != url && !base.ends_with("***") {
+            out.push_str(" ***");
+        }
+        pos = start + url.len();
+    }
+    out.push_str(&masked[pos..]);
+    redact_sensitive_text(&out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

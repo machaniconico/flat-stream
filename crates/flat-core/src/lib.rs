@@ -15,12 +15,23 @@ pub use magic_move::{
 pub use model::*;
 pub use obs_import::{import_obs_scene_collection, ObsImportReport, ObsImportResult};
 pub use preset::{preset_project, PresetKind};
-pub use privacy::{redact_sensitive_text, should_mask_window_title};
+pub use privacy::{redact_sensitive_text, redact_stream_secrets, should_mask_window_title};
 pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_stream_url_round_trips_with_key_or_stream_id() {
+        for url in ["rtmp://a.rtmp.youtube.com/live2/KEY", "srt://h:9000?streamid=abc"] {
+            let input = serde_json::json!({"output": {"rtmp_url": url}});
+            let project = Project::from_json(&input.to_string()).unwrap();
+            assert_eq!(project.output.rtmp_url.as_deref(), Some(url));
+            let saved: serde_json::Value = serde_json::from_str(&project.to_json().unwrap()).unwrap();
+            assert_eq!(saved["output"]["rtmp_url"], url);
+        }
+    }
 
     #[test]
     fn legacy_presets_reproduce_identical_json_bytes() {

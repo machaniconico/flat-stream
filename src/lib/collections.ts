@@ -1,5 +1,5 @@
 import { localSettings } from "./localSettings";
-import { parseProject } from "./projectJson";
+import { parseProject, serializeProject } from "./projectJson";
 
 interface Collection {
   name: string;
@@ -27,7 +27,8 @@ export function loadCollection(name: string): string {
 export function saveCollection(rawName: string, json: string): boolean {
   const name = rawName.trim();
   if (!name) throw new Error("名前を入力してください。");
-  parseProject(json);
+  const project = parseProject(json);
+  if (project.stream_targets) json = serializeProject(project);
   return storage.write([{ name, json }, ...entries().filter((entry) => entry.name !== name)]);
 }
 

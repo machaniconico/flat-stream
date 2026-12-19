@@ -25,6 +25,7 @@ import type {
   OptimizeGoal,
   OutputOptimization,
   OutputConfig,
+  StreamTarget, StreamTargetRequest, StreamTargetStatus,
   OutputStats,
   OutputStatus,
   PreflightReport,
@@ -101,6 +102,9 @@ export interface StudioApi {
   startReplayBuffer(): Promise<void>;
   stopReplayBuffer(): Promise<void>;
   stopRecording(): Promise<OutputStats>;
+  startMultiStream(targets: StreamTargetRequest[]): Promise<StreamTargetStatus[]>;
+  stopStreamTarget(id: string): Promise<StreamTargetStatus>;
+  setStreamTargets(targets: StreamTarget[]): Promise<StreamTarget[]>;
   startStreaming(url: string | null): Promise<OutputStats>;
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
@@ -190,6 +194,9 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     startReplayBuffer: () => invoke("start_replay_buffer"),
     stopReplayBuffer: () => invoke("stop_replay_buffer"),
     stopRecording: () => invoke("stop_recording"),
+    startMultiStream: (targets) => invoke("start_multi_stream", { targets }),
+    stopStreamTarget: (id) => invoke("stop_stream_target", { id }),
+    setStreamTargets: (targets) => invoke("set_stream_targets", { targets }),
     startStreaming: (url) => invoke("start_streaming", { url }),
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),

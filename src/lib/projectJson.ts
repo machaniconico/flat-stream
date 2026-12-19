@@ -1,3 +1,4 @@
+import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
@@ -337,8 +338,15 @@ export function parseDirector(raw: Json): DirectorConfig {
 
 /** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
 export function serializeProject(project: Project): string {
+  const { stream_targets, ...rest } = project;
+  const targets = sanitizeTargets(stream_targets);
+  const entries: [string, unknown][] = Object.entries(rest);
+  if (targets.length) {
+    const index = entries.findIndex(([key]) => key === "macros");
+    entries.splice(index < 0 ? entries.length : index + 1, 0, ["stream_targets", targets]);
+  }
   const defaults = defaultDirector();
-  return JSON.stringify(project, (key, value) => {
+  return JSON.stringify(Object.fromEntries(entries), (key, value) => {
     if ((key === "soundboard" || key === "macros") && !value?.length) return undefined;
     if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
     if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight" || key === "privacy_guard") {
@@ -426,6 +434,7 @@ export function parseProject(json: string): Project {
     ...parseDirector(raw),
     ...(raw.soundboard !== undefined && { soundboard: list(raw.soundboard, "soundboard").slice(0, 32).map(parsePad) }),
     ...(raw.macros !== undefined && { macros: list(raw.macros, "macros").slice(0, 32).map(parseMacro) }),
+    ...(raw.stream_targets !== undefined && { stream_targets: sanitizeTargets(raw.stream_targets) }),
     name: str(raw.name, "name", "Untitled").trim() || "Untitled",
     canvas_width: canvasWidth,
     canvas_height: canvasHeight,

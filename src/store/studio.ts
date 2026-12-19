@@ -1,3 +1,5 @@
+import { definition, streamError } from "../lib/streamPlatforms";
+import type { StreamTarget, StreamTargetRequest } from "../lib/types";
 import { defaultInvite, createRoomId } from "../lib/webrtcGuest";
 import { create } from "zustand";
 import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
@@ -57,6 +59,11 @@ export interface Toast {
 }
 
 export interface StudioState {
+  streamSecrets: Record<string, string>;
+  setStreamSecret(id: string, key: string): void;
+  saveStreamTargets(targets: StreamTarget[]): Promise<string | null>;
+  startMultiStream(requests: StreamTargetRequest[], config?: { fps?: number }): Promise<string | null>;
+  stopStreamTarget(id: string): Promise<string | null>;
   api: StudioApi;
   status: "loading" | "ready" | "failed";
   loadError: string | null;
@@ -239,6 +246,7 @@ let subtitleBeforeClear: SubtitleDisplay | null = null;
 let liveSubtitleSkipped = false;
 
 const initialData = () => ({
+  streamSecrets: {} as Record<string, string>,
   status: "loading" as const,
   loadError: null,
   canUndo: false,
@@ -575,6 +583,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     subtitleBeforeClear = null;
     set((s) => ({
       project,
+      streamSecrets: {},
       keystroke: null,
       currentSlideId: project.slides[0]?.id ?? "",
       programTransition: null,
@@ -594,6 +603,15 @@ export const useStudio = create<StudioState>()((set, get) => {
       viewMode: get().viewMode,
       // 旧プロジェクトの「元に戻す」(削除の復元など)は新しいプロジェクトに混入させない
       toasts: s.toasts.filter((t) => !t.action),
+    }));
+  };
+
+  const persistTargets = async (targets: StreamTargetRequest[]) => {
+    const saved = await api().setStreamTargets(targets.map(definition));
+    set((s) => ({
+      project: { ...s.project, stream_targets: saved },
+      streamSecrets: Object.fromEntries(Object.entries(s.streamSecrets)
+        .filter(([id]) => saved.some((t) => t.id === id))),
     }));
   };
 
@@ -1561,6 +1579,59 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
+    setStreamSecret(id, key) {
+      set((s) => {
+        const streamSecrets = { ...s.streamSecrets, [id]: key };
+        if (!key) delete streamSecrets[id];
+        return { streamSecrets };
+      });
+    },
+
+    async saveStreamTargets(targets) {
+      try {
+        await enqueue(() => persistTargets(targets));
+        return null;
+      } catch (error) {
+        return streamError(error, targets);
+      }
+    },
+
+    async startMultiStream(requests, config) {
+      if (get().pending.streaming) return "配信処理中です";
+      setPending("streaming", true);
+      try {
+        await enqueue(async () => {
+          await persistTargets(requests);
+          if (config?.fps !== undefined && !isOnAir(get().output)) {
+            const output = await api().updateOutputConfig({ ...get().project.output, fps: config.fps });
+            patchProject(() => ({ output }));
+          }
+          await api().startMultiStream(requests);
+        });
+        return null;
+      } catch (error) {
+        return streamError(error, requests);
+      } finally {
+        await get().pollOutput();
+        setPending("streaming", false);
+      }
+    },
+
+    async stopStreamTarget(id) {
+      if (get().pending.streaming) return "配信処理中です";
+      setPending("streaming", true);
+      try {
+        const stopped = await enqueue(() => api().stopStreamTarget(id));
+        get().setStreamSecret(id, "");
+        return stopped.last_error;
+      } catch (error) {
+        return streamError(error, [{ stream_key: get().streamSecrets[id] }]);
+      } finally {
+        await get().pollOutput();
+        setPending("streaming", false);
+      }
+    },
+
     async startStreaming(url, config) {
       setPending("streaming", true);
       try {
@@ -1574,7 +1645,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         await enqueue(() => api().startStreaming(url));
         return null;
       } catch (error) {
-        return String(error);
+        return streamError(error, [{ url }]);
       } finally {
         await get().pollOutput();
         setPending("streaming", false);
@@ -1585,6 +1656,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       setPending("streaming", true);
       try {
         await enqueue(() => api().stopStreaming());
+        set({ streamSecrets: {} });
       } catch (error) {
         notify("error", `配信の停止: ${String(error)}`);
       } finally {
@@ -1600,9 +1672,21 @@ export const useStudio = create<StudioState>()((set, get) => {
         const before = get().output;
         const output = await api().getOutputStats();
         if (epoch !== projectEpoch || seq !== outputSeq) return;
-        set({ output });
+        const ended = before?.streamTargets?.filter((old) => !output.streamTargets?.some((t) => t.id === old.id));
+        if (ended?.length) {
+          const streamSecrets = { ...get().streamSecrets };
+          for (const { id } of ended) delete streamSecrets[id];
+          set({ output, streamSecrets });
+        } else {
+          set({ output });
+        }
         if (output.recordingError && output.recordingError !== before?.recordingError) {
           notify("error", `録画が中断しました: ${output.recordingError}`);
+        }
+        for (const target of output.streamTargets ?? []) {
+          if (target.last_error && !before?.streamTargets?.find((t) => t.id === target.id)?.last_error) {
+            notify("error", `「${target.name || target.id}」の配信が中断しました: ${target.last_error}`);
+          }
         }
         if (output.streamingError && output.streamingError !== before?.streamingError) {
           notify("error", `配信が中断しました: ${output.streamingError}`);

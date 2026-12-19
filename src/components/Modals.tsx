@@ -3,6 +3,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import { validStreamUrl } from "../lib/browserEngine";
 import { downloadBlob } from "../lib/clipBuffer";
 import { isOnAir, useStudio } from "../store/studio";
+import { PrivateInput } from "./PrivateInput";
+import { MultiStreamForm } from "./MultiStreamForm";
 import { Modal, Segmented } from "./ui";
 
 export function ExportModal({ onClose }: { onClose: () => void }) {
@@ -135,6 +137,9 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   const output = useStudio((s) => s.project.output);
   const busy = useStudio((s) => s.pending.streaming);
   const onAir = useStudio((s) => isOnAir(s.output));
+  const session = useStudio((s) => Boolean(s.output?.streamTargets?.length));
+  const [mode, setMode] = useState<"single" | "multi">(() =>
+    session || useStudio.getState().project.stream_targets?.length ? "multi" : "single");
   const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url?.startsWith("srt://") ? "srt" : output.rtmp_url ? "custom" : "youtube");
   const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
   const [key, setKey] = useState("");
@@ -165,7 +170,12 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <Modal title="配信を開始" onClose={onClose}>
+    <Modal title={session ? "同時配信の状態" : "配信を開始"} onClose={onClose}>
+      <div className="mb-3">
+        <Segmented label="配信モード" value={mode} disabled={busy || session} onChange={setMode}
+          options={[{ value: "single", label: "単一配信" }, { value: "multi", label: "同時配信" }]} />
+      </div>
+      {mode === "multi" ? <MultiStreamForm onClose={onClose} /> :
       <form onSubmit={(event) => void submit(event)} className="space-y-3">
         <Segmented
           label="配信先"
@@ -187,7 +197,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
           <label className="label" htmlFor="stream-server">
             サーバー URL
           </label>
-          <input
+          <PrivateInput
             id="stream-server"
             className="field num"
             value={server}
@@ -203,7 +213,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             ストリームキー（プロジェクトには保存しません）
           </label>
           <div className="flex gap-2">
-            <input
+            <PrivateInput
               id="stream-key"
               className="field num"
               type={reveal ? "text" : "password"}
@@ -272,7 +282,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             {busy ? "接続中..." : "配信を開始する"}
           </button>
         </div>
-      </form>
+      </form>}
     </Modal>
   );
 }

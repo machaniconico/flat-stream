@@ -918,7 +918,11 @@ impl FfmpegOutput {
         if !status.success() {
             return Err(OutputError::FfmpegFailed {
                 status: status.to_string(),
-                stderr: stderr.trim().to_string(),
+                stderr: match self.target {
+                    OutputTarget::File(_) => stderr.trim().to_string(),
+                    // FFmpeg can repeat individual credentials outside the URL.
+                    _ => "Stream output failed".into(),
+                },
             });
         }
         video?;

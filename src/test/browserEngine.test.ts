@@ -35,6 +35,14 @@ describe("ブラウザ版エンジン", () => {
     }
   });
 
+  it("先頭に空白がある SRT URL と stream_key の併用を E6 で拒否する", async () => {
+    const api = createBrowserApi();
+    await expect(api.startMultiStream([{
+      id: "srt", platform: "custom", name: "SRT", orientation: "landscape", enabled: true,
+      url_base: " srt://h:9000", stream_key: "key",
+    }])).rejects.toBe("Stream target 'srt' must use either url or url_base with stream_key");
+  });
+
   it("録画・配信中はプロジェクトと出力設定を変更できない", async () => {
     const api = createBrowserApi();
     await api.startRecording("a.mp4");
