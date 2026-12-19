@@ -893,6 +893,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           return;
         }
         const timing = {
+          ...target.transition,
           duration_ms: Math.min(60000, opts.duration_ms ?? target.transition.duration_ms),
           easing: opts.easing ?? target.transition.easing,
         };
@@ -979,7 +980,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       set({
         currentSlideId: slideId,
         transition:
-          from && target.transition.duration_ms > 0
+          from && target.transition.kind !== "cut" && target.transition.duration_ms > 0
             ? { from, startedAt: performance.now() }
             : null,
         selectedLayerId: target.layers.some((l) => l.id === state.selectedLayerId)
@@ -1064,7 +1065,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       revision++;
       set({ currentSlideId: previous.id, transition: null });
       await write("遷移の再生に失敗しました", () => api().selectSlide(previous.id));
-      await new Promise((resolve) => setTimeout(resolve, previous.transition.duration_ms + 30));
+      await new Promise((resolve) => setTimeout(resolve, (previous.transition.kind === "cut" ? 0 : previous.transition.duration_ms) + 30));
       if (get().currentSlideId === previous.id) await get().selectSlide(target.id);
     },
 

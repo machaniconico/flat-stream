@@ -6,7 +6,7 @@ use flat_audio::{
     discover_audio_targets, AudioBus, AudioCaptureTarget, AudioMixer, BusOutputs, MeterReading,
 };
 use flat_core::{
-    ObsImportResult,
+    ObsImportResult, TransitionKind,
     interpolate_at_elapsed, interpolate_with_transition, snap_rect_to_canvas, AudioSourceConfig,
     CommentItem, Easing,
     DualCanvasConfig, HighlightMarker, Layer, LayerKind, MagicMoveTransition, OutputConfig,
@@ -69,6 +69,7 @@ pub struct StudioModeState {
 }
 
 struct Transition {
+    outgoing_media: HashMap<String, MediaInput>,
     timing: Option<MagicMoveTransition>,
     from: Slide,
     started: Instant,
@@ -79,8 +80,11 @@ impl Transition {
     fn sample(&self, target: &Slide) -> Option<Slide> {
         let elapsed = self.started.elapsed().as_millis() as u64;
         let timing = self.timing.unwrap_or(target.transition);
-        if elapsed >= timing.duration_ms {
+        if elapsed >= timing.duration_ms || timing.kind == TransitionKind::Cut {
             return None;
+        }
+        if timing.kind != TransitionKind::MagicMove {
+            return Some(target.clone());
         }
         Some(if self.timing.is_some() {
             let progress = elapsed as f32 / timing.duration_ms as f32;
@@ -281,9 +285,12 @@ impl StudioEngine {
         timing.easing = easing.unwrap_or(timing.easing);
         timing.sanitize();
         // A second take starts at the frame currently on air.
-        scene.program_transition = (timing.duration_ms > 0 && scene.program_slide.is_some())
+        scene.program_transition = (!timing.is_instant() && scene.program_slide.is_some())
             .then(|| Transition {
                 from: scene.sample_program().0,
+                outgoing_media: if timing.kind.is_default() { HashMap::new() } else {
+                    std::mem::take(&mut scene.media_sources)
+                },
                 timing: Some(timing),
                 started: Instant::now(),
             });
@@ -329,9 +336,16 @@ impl StudioEngine {
             .ok_or_else(|| missing("slide", slide_id))?;
         if scene.selected.as_deref() != Some(slide_id) {
             let from = scene.sample_slide().0;
-            scene.transition = (scene.selected.is_some() && target.transition.duration_ms > 0)
+            scene.transition = (scene.selected.is_some() && !target.transition.is_instant())
                 .then(|| Transition {
                     timing: None,
+                    outgoing_media: if target.transition.kind.is_default() {
+                        HashMap::new()
+                    } else if scene.studio_mode {
+                        std::mem::take(&mut scene.preview_media)
+                    } else {
+                        std::mem::take(&mut scene.media_sources)
+                    },
                     from,
                     started: Instant::now(),
                 });
@@ -960,7 +974,7 @@ impl StudioState {
 
     pub(crate) fn render(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
         let sample = self.sample_slide();
-        self.render_sample(size, sample, self.studio_mode)
+        self.render_transition(size, sample, false)
     }
 
     pub(crate) fn render_program(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
@@ -968,7 +982,29 @@ impl StudioState {
             return self.render(size);
         }
         let sample = self.sample_program();
-        self.render_sample(size, sample, false)
+        self.render_transition(size, sample, true)
+    }
+
+    fn render_transition(
+        &mut self, size: (u32, u32), sample: (Slide, bool), program: bool,
+    ) -> StudioResult<(Frame, bool)> {
+        let preview = self.studio_mode && !program;
+        let target_timing = self.selected_slide().map(|slide| slide.transition);
+        let slot = if program { &mut self.program_transition } else { &mut self.transition };
+        let Some(t) = slot.as_mut() else {
+            return self.render_sample(size, sample, preview, false);
+        };
+        let timing = t.timing.or(target_timing).unwrap_or_default();
+        if timing.kind.is_default() {
+            return self.render_sample(size, sample, preview, false);
+        }
+        let progress = timing.progress(t.started.elapsed().as_millis() as u64);
+        let from = t.from.clone();
+        let (from, _) = self.render_sample(size, (from, true), preview, true)?;
+        let (to, _) = self.render_sample(size, sample, preview, false)?;
+        Ok((flat_render::composite_transition(
+            &from, &to, progress, timing.kind, timing.fade_color.unwrap_or_default(),
+        ), true))
     }
 
     fn render_sample(
@@ -976,9 +1012,22 @@ impl StudioState {
         size: (u32, u32),
         (mut slide, interpolating): (Slide, bool),
         preview: bool,
+        outgoing: bool,
     ) -> StudioResult<(Frame, bool)> {
         self.add_overlays(&mut slide);
-        let media = if preview { &mut self.preview_media } else { &mut self.media_sources };
+        // The outgoing scene can have different sources with identical layer IDs.
+        let media = if outgoing {
+            let transition = if self.studio_mode && !preview {
+                &mut self.program_transition
+            } else {
+                &mut self.transition
+            };
+            &mut transition.as_mut().ok_or("Missing outgoing scene")?.outgoing_media
+        } else if preview {
+            &mut self.preview_media
+        } else {
+            &mut self.media_sources
+        };
 
         // During a transition the sampled slide can still contain outgoing media.
         Self::retain_media(media, Some(&slide));
@@ -1320,3 +1369,36 @@ fn duplicate(kind: &str, id: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn preview_and_program_composite_the_selected_transition() {
+    let engine = StudioEngine::new();
+    let mut a = Slide::new("a", "A");
+    a.background = "#ff0000".into();
+    a.transition.kind = TransitionKind::Cut;
+    let mut b = Slide::new("b", "B");
+    b.background = "#0000ff".into();
+    b.transition = MagicMoveTransition {
+        kind: TransitionKind::SlideLeft,
+        ..MagicMoveTransition::new(60_000, Easing::Linear)
+    };
+    engine.replace_slides(vec![a, b], "a").unwrap();
+    engine.set_studio_mode(true);
+    engine.select_slide("b").unwrap();
+    assert!(engine.transition_to_program(None, None).transitioning);
+    {
+        let mut scene = lock(&engine.scene);
+        let half = Instant::now() - std::time::Duration::from_secs(30);
+        scene.transition.as_mut().unwrap().started = half;
+        scene.program_transition.as_mut().unwrap().started = half;
+        for (frame, active) in [scene.render((8, 4)).unwrap(), scene.render_program((8, 4)).unwrap()] {
+            assert!(active);
+            assert_eq!(frame.pixel(0, 0), Some([0, 0, 255, 255]));
+            assert_eq!(frame.pixel(7, 0), Some([255, 0, 0, 255]));
+        }
+    }
+    engine.select_slide("a").unwrap();
+    assert!(!engine.transition_to_program(None, None).transitioning);
+    assert!(!lock(&engine.scene).render((8, 4)).unwrap().1);
+}

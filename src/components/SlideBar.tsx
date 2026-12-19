@@ -1,9 +1,17 @@
 import { Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { composeProgram } from "../lib/compositor";
-import type { Slide } from "../lib/types";
+import { TRANSITION_KINDS, type TransitionKind, type Slide } from "../lib/types";
 import { currentSlide, useStudio } from "../store/studio";
 import { Segmented } from "./ui";
+
+const transitionNames: Record<TransitionKind, string> = {
+  magic_move: "Magic Move", cut: "カット", fade: "フェード", fade_to_color: "カラーへフェード",
+  swipe_left: "スワイプ（左から）", swipe_right: "スワイプ（右から）",
+  swipe_up: "スワイプ（上から）", swipe_down: "スワイプ（下から）",
+  slide_left: "スライド（左から）", slide_right: "スライド（右から）",
+  slide_up: "スライド（上から）", slide_down: "スライド（下から）",
+};
 
 function Thumbnail({ slide }: { slide: Slide }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -63,41 +71,56 @@ export function SlideBar() {
               onClick={() => void useStudio.getState().duplicateSlide()}><Copy size={14} /></button>
           </div>
         )}
-        <h2 className="heading">Magic Move</h2>
+        <h2 className="heading">切り替え</h2>
         {current && (
           <>
-            <Segmented
-              label="イージング"
-              value={current.transition.easing}
-              options={[
-                { value: "linear", label: "Linear" },
-                { value: "ease_in_out", label: "EaseInOut" },
-                { value: "spring", label: "Spring" },
-              ]}
-              onChange={(easing) => updateTransition({ easing })}
-            />
-            <label className="flex items-center gap-2">
-              <span className="sr-only">遷移時間</span>
-              <input
-                type="range"
-                className="!w-28"
-                min={0}
-                max={2000}
-                step={50}
-                value={current.transition.duration_ms}
-                aria-valuetext={`${current.transition.duration_ms} ミリ秒`}
-                onPointerDown={() => { durationGroup.current = Symbol(); }}
-                onPointerUp={() => { durationGroup.current = undefined; }}
-                onPointerCancel={() => { durationGroup.current = undefined; }}
-                onBlur={() => { durationGroup.current = undefined; }}
-                onChange={(event) =>
-                  updateTransition({ duration_ms: Number(event.target.value) }, durationGroup.current)
-                }
+            <select className="field !w-auto" aria-label="トランジション種別"
+              value={current.transition.kind ?? "magic_move"}
+              onChange={(e) => updateTransition({ kind: e.target.value as TransitionKind })}>
+              {TRANSITION_KINDS.map((kind) => <option key={kind} value={kind}>{transitionNames[kind]}</option>)}
+            </select>
+            {current.transition.kind === "fade_to_color" && (
+              <input type="color" aria-label="フェード色" className="field !w-12"
+                value={"#" + (current.transition.fade_color ?? [0, 0, 0]).map((c) => c.toString(16).padStart(2, "0")).join("")}
+                onChange={(e) => {
+                  const rgb = parseInt(e.target.value.slice(1), 16);
+                  updateTransition({ fade_color: [rgb >> 16, (rgb >> 8) & 255, rgb & 255] });
+                }} />
+            )}
+            {current.transition.kind !== "cut" && <>
+              <Segmented
+                label="イージング"
+                value={current.transition.easing}
+                options={[
+                  { value: "linear", label: "Linear" },
+                  { value: "ease_in_out", label: "EaseInOut" },
+                  { value: "spring", label: "Spring" },
+                ]}
+                onChange={(easing) => updateTransition({ easing })}
               />
-              <span className="num w-14 text-[11px] text-muted">
-                {current.transition.duration_ms} ms
-              </span>
-            </label>
+              <label className="flex items-center gap-2">
+                <span className="sr-only">遷移時間</span>
+                <input
+                  type="range"
+                  className="!w-28"
+                  min={0}
+                  max={2000}
+                  step={50}
+                  value={current.transition.duration_ms}
+                  aria-valuetext={`${current.transition.duration_ms} ミリ秒`}
+                  onPointerDown={() => { durationGroup.current = Symbol(); }}
+                  onPointerUp={() => { durationGroup.current = undefined; }}
+                  onPointerCancel={() => { durationGroup.current = undefined; }}
+                  onBlur={() => { durationGroup.current = undefined; }}
+                  onChange={(event) =>
+                    updateTransition({ duration_ms: Number(event.target.value) }, durationGroup.current)
+                  }
+                />
+                <span className="num w-14 text-[11px] text-muted">
+                  {current.transition.duration_ms} ms
+                </span>
+              </label>
+            </>}
             <button
               type="button"
               className="btn btn-quiet"

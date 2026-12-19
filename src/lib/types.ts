@@ -69,7 +69,16 @@ export interface Layer {
 
 export type Easing = "linear" | "ease_in_out" | "spring";
 
+export const TRANSITION_KINDS = ["magic_move", "cut", "fade", "swipe_left", "swipe_right", "swipe_up", "swipe_down", "slide_left", "slide_right", "slide_up", "slide_down", "fade_to_color"] as const;
+export type TransitionKind = typeof TRANSITION_KINDS[number];
+export const VIDEO_CODECS = ["h264", "h265", "av1", "vp9"] as const;
+export type VideoCodec = typeof VIDEO_CODECS[number];
+export const AUDIO_CODECS = ["aac", "opus", "flac", "alac", "pcm"] as const;
+export type AudioCodec = typeof AUDIO_CODECS[number];
+
 export interface MagicMoveTransition {
+  kind?: TransitionKind;
+  fade_color?: [number, number, number];
   duration_ms: number;
   easing: Easing;
 }
@@ -217,6 +226,8 @@ export interface OutputOptimization {
 }
 
 export interface OutputConfig {
+  video_codec?: VideoCodec;
+  audio_codec?: AudioCodec;
   record_audio_tracks?: number;
   record_format: RecordFormat;
   keyframe_interval_secs: number;
@@ -419,6 +430,7 @@ export interface OutputStatus {
 
 export interface SystemCapabilities {
   availableEncoders: VideoEncoderKind[];
+  encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;
   os: string;
   whisperCliAvailable: boolean;
   ffmpegAvailable: boolean;

@@ -941,9 +941,70 @@ pub enum Easing {
     Spring,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    #[default]
+    MagicMove,
+    Cut,
+    Fade,
+    SwipeLeft,
+    SwipeRight,
+    SwipeUp,
+    SwipeDown,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    FadeToColor,
+}
+
+impl TransitionKind {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+    Av1,
+    Vp9,
+}
+
+impl VideoCodec {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioCodec {
+    #[default]
+    Aac,
+    Opus,
+    Flac,
+    Alac,
+    Pcm,
+}
+
+impl AudioCodec {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MagicMoveTransition {
+    #[serde(default, skip_serializing_if = "TransitionKind::is_default")]
+    pub kind: TransitionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_color: Option<[u8; 3]>,
     pub duration_ms: u64,
     pub easing: Easing,
 }
@@ -951,6 +1012,8 @@ pub struct MagicMoveTransition {
 impl Default for MagicMoveTransition {
     fn default() -> Self {
         Self {
+            kind: TransitionKind::default(),
+            fade_color: None,
             duration_ms: 450,
             easing: Easing::EaseInOut,
         }
@@ -962,7 +1025,12 @@ impl MagicMoveTransition {
         Self {
             duration_ms,
             easing,
+            ..Self::default()
         }
+    }
+
+    pub fn is_instant(&self) -> bool {
+        self.duration_ms == 0 || self.kind == TransitionKind::Cut
     }
 
     /// Returns eased progress in `0.0..=1.0` for elapsed milliseconds.
@@ -972,7 +1040,7 @@ impl MagicMoveTransition {
     }
 
     pub(crate) fn raw_progress(&self, elapsed_ms: u64) -> f32 {
-        if self.duration_ms == 0 {
+        if self.is_instant() {
             return 1.0;
         }
         (elapsed_ms as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
@@ -1442,6 +1510,10 @@ impl std::fmt::Debug for OutputConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OutputConfig {
+    #[serde(default, skip_serializing_if = "VideoCodec::is_default")]
+    pub video_codec: VideoCodec,
+    #[serde(default, skip_serializing_if = "AudioCodec::is_default")]
+    pub audio_codec: AudioCodec,
     #[serde(
         default = "default_record_tracks",
         skip_serializing_if = "is_default_record_tracks"
@@ -1487,6 +1559,8 @@ pub const ENCODER_PRESETS: [&str; 14] = [
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
+            video_codec: VideoCodec::default(),
+            audio_codec: AudioCodec::default(),
             record_audio_tracks: default_record_tracks(),
             width: DEFAULT_CANVAS_WIDTH,
             height: DEFAULT_CANVAS_HEIGHT,

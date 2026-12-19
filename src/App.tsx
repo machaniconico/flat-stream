@@ -48,6 +48,7 @@ const captureProgram = () => {
   composeProgram(ctx, {
     project: state.project,
     slide: shown.slide,
+    blend: "blend" in shown ? shown.blend : undefined,
     keystroke: state.keystroke,
     subtitle: state.subtitle,
     subtitleEnabled: state.subtitleEnabled,

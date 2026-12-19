@@ -77,6 +77,8 @@ pub struct OutputStatus {
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
     pub available_encoders: Vec<VideoEncoderKind>,
+    #[serde(default)]
+    pub encoders_by_codec: HashMap<&'static str, Vec<VideoEncoderKind>>,
     pub os: &'static str,
     pub whisper_cli_available: bool,
     pub ffmpeg_available: bool,
@@ -692,6 +694,7 @@ impl StudioEngine {
             .or(settings.rtmp_url.as_deref())
             .ok_or("A stream URL is required")?;
         let url = StreamUrl::parse(url).map_err(err)?;
+        config.validate_stream(&url).map_err(err)?;
         let sink = StreamSink::start(&config, &url, String::new(), spawn);
         if let Some(error) = sink.error {
             return Err(error);
@@ -1015,10 +1018,12 @@ impl StudioEngine {
     pub fn get_system_capabilities(&self) -> SystemCapabilities {
         let ffmpeg_available = tool_available("ffmpeg");
         let ffprobe_available = tool_available("ffprobe");
-        let available_encoders = flat_output::detect_available_encoders("ffmpeg");
+        let encoders_by_codec = flat_output::ffmpeg::detect_encoders_by_codec("ffmpeg");
+        let available_encoders = encoders_by_codec["h264"].clone();
         let supported = cfg!(unix) && ffmpeg_available && !available_encoders.is_empty();
         SystemCapabilities {
             available_encoders,
+            encoders_by_codec,
             os: std::env::consts::OS,
             whisper_cli_available: crate::whisper::detect_whisper_cli().is_some(),
             ffmpeg_available,

@@ -107,7 +107,7 @@ function CanvasView({
   const label = vertical ? "縦 9:16" : "横 16:9";
 
   useEffect(() => {
-    if (!transition) {
+    if (!transition || slide?.transition.kind === "cut") {
       setSettled(true);
       return;
     }
@@ -116,7 +116,7 @@ function CanvasView({
     const remaining = duration - (performance.now() - transition.startedAt);
     const timer = setTimeout(() => setSettled(true), Math.max(0, remaining));
     return () => clearTimeout(timer);
-  }, [transition, slide?.transition.duration_ms]);
+  }, [transition, slide?.transition.duration_ms, slide?.transition.kind]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -159,12 +159,13 @@ function CanvasView({
             state.subtitle,
             state.subtitleEnabled,
           );
-          drawOverlaysOnRendered(ctx, stack, state.project, vertical);
+          if (!("blend" in shown)) drawOverlaysOnRendered(ctx, stack, state.project, vertical);
         }
       } else {
         composeProgram(ctx, {
           project: state.project,
           slide: shown.slide,
+          blend: !reduced && "blend" in shown ? shown.blend : undefined,
           keystroke: state.keystroke,
           subtitle: state.subtitle,
           subtitleEnabled: state.subtitleEnabled,

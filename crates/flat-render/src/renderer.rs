@@ -1,8 +1,84 @@
 use crate::font::text_width;
 use crate::frame::{canvas_size_supported, parse_color, Frame};
 use crate::{DualFrames, RenderError, RenderStyle};
-use flat_core::{finite_or, Layer, LayerKind, Project, Slide};
+use flat_core::{finite_or, Layer, LayerKind, Project, Slide, TransitionKind};
 use std::collections::HashMap;
+
+/// Composite rendered scenes on the outgoing canvas. Magic Move normally runs
+/// before rendering, so only a dissolve is possible for flattened inputs.
+pub fn composite_transition(
+    from: &Frame,
+    to: &Frame,
+    progress: f32,
+    kind: TransitionKind,
+    fade_color: [u8; 3],
+) -> Frame {
+    use TransitionKind::*;
+    let valid = |f: &Frame| canvas_size_supported(f.width, f.height) && f.is_valid();
+    if !valid(from) || kind == Cut {
+        return to.clone();
+    }
+    if !valid(to) || progress.is_nan() || progress <= 0.0 {
+        return from.clone();
+    }
+    if progress >= 1.0 {
+        return to.clone();
+    }
+    let (w, h) = (from.width, from.height);
+    let resized;
+    let to = if (w, h) == (to.width, to.height) {
+        to
+    } else {
+        resized = to.cover_resize(w, h);
+        &resized
+    };
+    let mut out = from.clone();
+    if matches!(kind, Fade | FadeToColor | MagicMove) {
+        let [r, g, b] = fade_color;
+        let color = [r, g, b, 255];
+        let (base, weight) = if kind != FadeToColor {
+            (from, progress)
+        } else if progress <= 0.5 {
+            (from, progress * 2.0)
+        } else {
+            (to, (1.0 - progress) * 2.0)
+        };
+        for (i, channel) in out.data.iter_mut().enumerate() {
+            let a = base.data[i] as f32;
+            let b = if kind == FadeToColor {
+                color[i % 4]
+            } else {
+                to.data[i]
+            };
+            *channel = (a + (b as f32 - a) * weight).round() as u8;
+        }
+        return out;
+    }
+    // Direction names identify the edge where the incoming scene appears.
+    let (dx, dy) = match kind {
+        SwipeLeft | SlideLeft => (w as i32, 0),
+        SwipeRight | SlideRight => (-(w as i32), 0),
+        SwipeUp | SlideUp => (0, h as i32),
+        SwipeDown | SlideDown => (0, -(h as i32)),
+        _ => unreachable!(),
+    };
+    let x = (dx as f32 * progress).round() as i32;
+    let y = (dy as f32 * progress).round() as i32;
+    let mut copy = |src: &Frame, x: i32, y: i32| {
+        let stride = w as usize * 4;
+        let bytes = stride - x.unsigned_abs() as usize * 4;
+        for row in y.max(0)..(h as i32 + y).min(h as i32) {
+            let dest = row as usize * stride + x.max(0) as usize * 4;
+            let start = (row - y) as usize * stride + (-x).max(0) as usize * 4;
+            out.data[dest..dest + bytes].copy_from_slice(&src.data[start..start + bytes]);
+        }
+    };
+    if matches!(kind, SlideLeft | SlideRight | SlideUp | SlideDown) {
+        copy(from, x, y);
+    }
+    copy(to, x - dx, y - dy);
+    out
+}
 
 pub trait Renderer {
     fn render_slide(&self, slide: &Slide, width: u32, height: u32) -> Result<Frame, RenderError>;

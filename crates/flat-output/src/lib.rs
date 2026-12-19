@@ -6,7 +6,7 @@ pub mod virtual_cam;
 
 pub use ffmpeg::{
     detect_available_encoders, parse_available_encoders, resolve_encoder, FfmpegConfig,
-    FfmpegOutput, OutputTarget,
+    validate_codec_container_compatibility, FfmpegOutput, OutputTarget,
 };
 pub use highlight::{
     format_srt, slice_cues_for_window, ClipOrientation, ExportInfo, HighlightRingBuffer, SubtitleCue,

@@ -3,7 +3,7 @@ import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
 import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
-import { RECORD_FORMATS, colorGradePresets } from "./types";
+import { TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -226,6 +226,10 @@ function parseLayer(raw: Json, where: string) {
 function parseSlide(raw: Json, index: number): Slide {
   const where = `slides[${index}]`;
   const transition = raw.transition === undefined ? {} : object(raw.transition, `${where}.transition`);
+  const color = transition.fade_color;
+  if (color != null && (!Array.isArray(color) || color.length !== 3)) {
+    return fail(`${where}.transition.fade_color must be an RGB triple`);
+  }
   const layers = list(raw.layers, `${where}.layers`).map((layer, i) =>
     parseLayer(layer, `${where}.layers[${i}]`),
   );
@@ -236,6 +240,9 @@ function parseSlide(raw: Json, index: number): Slide {
     background: str(raw.background, `${where}.background`, "#101014"),
     layers,
     transition: {
+      ...(transition.kind !== undefined && { kind: oneOf(transition.kind, TRANSITION_KINDS, `${where}.transition.kind`) }),
+      ...(color != null && { fade_color: color.map((c) =>
+        integer(c, `${where}.transition.fade_color`, undefined, 255)) as [number, number, number] }),
       duration_ms: Math.min(integer(transition.duration_ms, `${where}.duration_ms`, 450), 60000),
       easing: oneOf(
         transition.easing,
@@ -279,6 +286,8 @@ export function parseOutput(raw: Json): OutputConfig {
     audio_bitrate_kbps: u("audio_bitrate_kbps", 16, 2048),
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
+    ...(raw.video_codec !== undefined && { video_codec: oneOf(raw.video_codec, VIDEO_CODECS, "output.video_codec") }),
+    ...(raw.audio_codec !== undefined && { audio_codec: oneOf(raw.audio_codec, AUDIO_CODECS, "output.audio_codec") }),
     record_format: oneOf(raw.record_format, RECORD_FORMATS, "output.record_format", base.record_format),
     encoder_preset: Object.hasOwn(encoderPresets, preset) ? preset : base.encoder_preset,
     keyframe_interval_secs: u("keyframe_interval_secs", 1, 10),
@@ -347,6 +356,9 @@ export function serializeProject(project: Project): string {
   }
   const defaults = defaultDirector();
   return JSON.stringify(Object.fromEntries(entries), (key, value) => {
+    if ((key === "kind" && value === "magic_move") ||
+        (key === "video_codec" && value === "h264") ||
+        (key === "audio_codec" && value === "aac")) return undefined;
     if ((key === "soundboard" || key === "macros") && !value?.length) return undefined;
     if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
     if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight" || key === "privacy_guard") {

@@ -217,6 +217,7 @@ impl StreamTargetRequest {
             )
         };
         let mut config = OutputPipeline::config(settings).map_err(|_| invalid())?;
+        config.validate_stream(&url).map_err(|e| e.to_string())?;
         config.width = width;
         config.height = height;
         config.video_bitrate_kbps = rate;

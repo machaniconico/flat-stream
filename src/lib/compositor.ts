@@ -19,6 +19,7 @@ export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monos
 export interface ComposeInput {
   project: Project;
   slide: Slide;
+  blend?: { from: Slide; progress: number };
   subtitle: SubtitleDisplay;
   subtitleEnabled: boolean;
   vertical: boolean;
@@ -533,8 +534,51 @@ export function drawOverlaysOnRendered(
   });
 }
 
+// Reuse one surface for flattened scenes so opacity applies to the whole picture.
+let sceneBuffer: HTMLCanvasElement | undefined;
+
 /** spec 座標系(例 1920x1080)へ描画する。呼び出し側で ctx.scale しておく */
 export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
+  const { blend, slide, project, vertical } = input;
+  const { kind, fade_color } = slide.transition;
+  if (!blend || !kind || kind === "magic_move" || kind === "cut") return paintScene(ctx, input);
+  const { width, height } = project.dual_canvas[vertical ? "portrait" : "landscape"];
+  const { from, progress } = blend;
+  ctx.save();
+  if (kind === "fade_to_color") {
+    paintScene(ctx, { ...input, slide: progress < 0.5 ? from : slide });
+    ctx.globalAlpha = 1 - Math.abs(2 * progress - 1);
+    ctx.fillStyle = `rgb(${(fade_color ?? [0, 0, 0]).join(",")})`;
+    ctx.fillRect(0, 0, width, height);
+  } else {
+    sceneBuffer ??= document.createElement("canvas");
+    const buffer = sceneBuffer;
+    if (buffer.width !== ctx.canvas.width) buffer.width = ctx.canvas.width;
+    if (buffer.height !== ctx.canvas.height) buffer.height = ctx.canvas.height;
+    const off = buffer.getContext("2d");
+    if (!off) {
+      ctx.restore();
+      return paintScene(ctx, input);
+    }
+    const draw = (scene: Slide, x: number, y: number) => {
+      off.setTransform(buffer.width / width, 0, 0, buffer.height / height, 0, 0);
+      off.clearRect(0, 0, width, height);
+      paintScene(off, { ...input, slide: scene });
+      ctx.drawImage(buffer, x, y, width, height);
+    };
+    const dx = kind.endsWith("_left") ? width : kind.endsWith("_right") ? -width : 0;
+    const dy = kind.endsWith("_up") ? height : kind.endsWith("_down") ? -height : 0;
+    const x = Math.round(progress * dx);
+    const y = Math.round(progress * dy);
+    if (kind.startsWith("slide_")) draw(from, x, y);
+    else paintScene(ctx, { ...input, slide: from });
+    if (kind === "fade") ctx.globalAlpha = progress;
+    draw(slide, x - dx, y - dy);
+  }
+  ctx.restore();
+}
+
+function paintScene(ctx: CanvasRenderingContext2D, input: ComposeInput) {
   const { project, slide, vertical, time } = input;
   const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
   const { base, stack } = resolveOverlays(

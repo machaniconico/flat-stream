@@ -4,6 +4,7 @@ import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorag
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
+import { codecError } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
@@ -341,6 +342,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     if (!url && !srt && presetFor(platform).keyRequired && !key) throw `${label} requires a stream key`;
     const raw = url || (key ? base.replace(/\/+$/, "") + "/" + key.replace(/^\/+/, "") : base);
     if (!validStreamUrl(raw)) throw `${label} has an invalid stream URL`;
+    const error = codecError(project.output, raw);
+    if (error) throw error;
     validateBitrate(t);
     const { width, height } = project.dual_canvas[orientation];
     if (!canvasSizeSupported(width, height) || width % 2 || height % 2) {
@@ -557,7 +560,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       call(() => {
         // The canvas samples Magic Move locally using the same take options.
         if (studioMode && selected) {
-          snapshotProgram(clamp(durationMs ?? selected.transition.duration_ms, 0, 60000));
+          snapshotProgram(selected.transition.kind === "cut" ? 0 : clamp(durationMs ?? selected.transition.duration_ms, 0, 60000));
         }
         return modeState();
       }),
@@ -868,6 +871,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (!(path ?? project.output.record_path).toLowerCase().endsWith(extension)) {
           throw "Select an output path ending in " + extension;
         }
+        const error = codecError(project.output);
+        if (error) throw error;
         return start("recording");
       }),
     pauseRecording: () => call(() => {
@@ -928,6 +933,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const target = url ?? project.output.rtmp_url;
         if (!target) throw "An RTMP URL is required";
         if (!validStreamUrl(target)) throw "Invalid RTMP or SRT URL";
+        const error = codecError(project.output, target);
+        if (error) throw error;
         targets = [];
         return start("streaming");
       }),
@@ -960,6 +967,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     getSystemCapabilities: () =>
       call(() => ({
         availableEncoders: ["x264"],
+        encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
         os: "browser",
         whisperCliAvailable: false,
         ffmpegAvailable: false,

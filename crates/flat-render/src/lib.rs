@@ -9,7 +9,7 @@ pub use frame::{
     MAX_CANVAS_LONG_SIDE, MAX_CANVAS_SHORT_SIDE,
 };
 pub use renderer::{
-    apply_smart_zoom, draw_keystroke_hud, draw_keystroke_hud_at, fit_text_scale, Renderer,
+    apply_smart_zoom, composite_transition, draw_keystroke_hud, draw_keystroke_hud_at, fit_text_scale, Renderer,
     SoftwareRenderer,
 };
 

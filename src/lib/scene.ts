@@ -235,6 +235,7 @@ function lerpTransform(a: Transform, b: Transform, p: number): Transform {
 }
 
 export function interpolateSlides(from: Slide, to: Slide, t: number): Slide {
+  if (to.transition.kind === "cut") return to;
   // Spring は遷移途中で 1 に達するので、端点の判定には生の進捗を使う。
   const raw = clamp(finiteOr(t, 0), 0, 1);
   if (raw <= 0) return from;
@@ -373,8 +374,11 @@ export function interpolateSlides(from: Slide, to: Slide, t: number): Slide {
 /** `elapsedMs` 経過時点のスライド。duration 0 は即座に完了。第4引数は既存呼び出しとの互換用。 */
 export function sampleTransition(from: Slide, to: Slide, elapsedMs: number, _rustParity?: boolean) {
   const { duration_ms } = to.transition;
-  if (duration_ms === 0 || elapsedMs >= duration_ms) return { slide: to, interpolating: false };
+  if (to.transition.kind === "cut" || duration_ms === 0 || elapsedMs >= duration_ms) return { slide: to, interpolating: false };
   const raw = clamp(elapsedMs / duration_ms, 0, 1);
+  if (to.transition.kind && to.transition.kind !== "magic_move") {
+    return { slide: to, interpolating: true, blend: { from, progress: ease(to.transition.easing, raw) } };
+  }
   return { slide: interpolateSlides(from, to, raw), interpolating: true };
 }
 

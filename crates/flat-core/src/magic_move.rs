@@ -63,7 +63,11 @@ fn with_opacity(mut layer: Layer, factor: f32) -> Layer {
 /// `t` is normalized progress in `0.0..=1.0`. NaN falls back to 0.0.
 pub fn interpolate_slides(from: &Slide, to: &Slide, t: f32) -> Slide {
     // Spring は遷移途中で 1.0 に達するので、端点の判定には生の進捗を使う。
-    let raw = finite_or(t, 0.0).clamp(0.0, 1.0);
+    let raw = if to.transition.kind == crate::TransitionKind::Cut {
+        1.0
+    } else {
+        finite_or(t, 0.0).clamp(0.0, 1.0)
+    };
     if raw <= 0.0 {
         let mut slide = from.clone();
         slide.sanitize();
@@ -298,6 +302,6 @@ pub fn interpolate_with_transition(
 ) -> Slide {
     let mut target = to.clone();
     target.transition = transition;
-    let raw = if transition.duration_ms == 0 { 1.0 } else { t };
+    let raw = if transition.is_instant() { 1.0 } else { t };
     interpolate_slides(from, &target, raw)
 }

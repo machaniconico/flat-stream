@@ -1,10 +1,11 @@
 use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
 use crate::OutputError;
-use flat_core::{OutputConfig, RecordFormat, VideoEncoderKind};
+use flat_core::{AudioCodec, OutputConfig, RecordFormat, VideoCodec, VideoEncoderKind};
 use VideoEncoderKind::*;
 
 use flat_render::Frame;
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -37,9 +38,17 @@ const ENCODERS: [(VideoEncoderKind, &str); 6] = [
 const MIN_AUTO_HARDWARE_DIMENSION: u32 = 256;
 
 pub fn parse_available_encoders(stdout: &str) -> Vec<VideoEncoderKind> {
+    parse_for_video(stdout, VideoCodec::H264)
+}
+
+fn parse_for_video(stdout: &str, video: VideoCodec) -> Vec<VideoEncoderKind> {
     ENCODERS
         .iter()
-        .filter_map(|&(kind, name)| {
+        .filter_map(|&(kind, _)| {
+            let name = video_encoder(video, kind);
+            if kind != X264 && name == video_encoder(video, X264) {
+                return None;
+            }
             stdout
                 .lines()
                 .any(|line| line.split_whitespace().nth(1) == Some(name))
@@ -49,13 +58,47 @@ pub fn parse_available_encoders(stdout: &str) -> Vec<VideoEncoderKind> {
 }
 
 pub fn detect_available_encoders(ffmpeg_bin: &str) -> Vec<VideoEncoderKind> {
-    std::process::Command::new(ffmpeg_bin)
+    encoder_listing(ffmpeg_bin)
+        .map(|listing| parse_available_encoders(&listing))
+        .unwrap_or_default()
+}
+
+pub fn detect_encoders_by_codec(ffmpeg_bin: &str) -> HashMap<&'static str, Vec<VideoEncoderKind>> {
+    let listing = encoder_listing(ffmpeg_bin).unwrap_or_default();
+    [
+        ("h264", VideoCodec::H264),
+        ("h265", VideoCodec::H265),
+        ("av1", VideoCodec::Av1),
+        ("vp9", VideoCodec::Vp9),
+    ]
+    .into_iter()
+    .map(|(key, video)| (key, parse_for_video(&listing, video)))
+    .collect()
+}
+
+fn spawn_error(bin: &str, source: io::Error) -> OutputError {
+    if source.kind() == io::ErrorKind::NotFound {
+        OutputError::FfmpegNotFound(bin.into())
+    } else {
+        OutputError::FfmpegSpawn {
+            bin: bin.into(),
+            source,
+        }
+    }
+}
+
+fn encoder_listing(bin: &str) -> Result<String, OutputError> {
+    let out = std::process::Command::new(bin)
         .args(["-hide_banner", "-encoders"])
         .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| parse_available_encoders(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+        .map_err(|source| spawn_error(bin, source))?;
+    if !out.status.success() {
+        return Err(OutputError::FfmpegFailed {
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn resolve_encoder(
@@ -91,14 +134,73 @@ pub fn codec(kind: VideoEncoderKind) -> &'static str {
         .map_or("libx264", |entry| entry.1)
 }
 
+pub fn video_encoder(video: VideoCodec, kind: VideoEncoderKind) -> &'static str {
+    match video {
+        VideoCodec::H264 => codec(kind),
+        VideoCodec::H265 => match kind {
+            Nvenc => "hevc_nvenc",
+            Amf => "hevc_amf",
+            Qsv => "hevc_qsv",
+            Vaapi => "hevc_vaapi",
+            VideoToolbox => "hevc_videotoolbox",
+            Auto | X264 => "libx265",
+        },
+        VideoCodec::Av1 => match kind {
+            Nvenc => "av1_nvenc",
+            Amf => "av1_amf",
+            Qsv => "av1_qsv",
+            Vaapi => "av1_vaapi",
+            Auto | X264 | VideoToolbox => "libsvtav1",
+        },
+        VideoCodec::Vp9 => "libvpx-vp9",
+    }
+}
+
+pub fn validate_codec_container_compatibility(
+    format: RecordFormat,
+    video: VideoCodec,
+    audio: AudioCodec,
+) -> Result<(), OutputError> {
+    let message = match format {
+        RecordFormat::Webm
+            if !matches!(video, VideoCodec::Vp9 | VideoCodec::Av1) || audio != AudioCodec::Opus =>
+        {
+            "WebM は VP9 または AV1 と Opus を選択してください。"
+        }
+        RecordFormat::Mp4 if video == VideoCodec::Vp9 || audio == AudioCodec::Pcm => {
+            "MP4 で VP9 と PCM は使用できません。MKV を選択してください。"
+        }
+        RecordFormat::Flv if audio != AudioCodec::Aac || video != VideoCodec::H264 => {
+            "FLV / RTMP は H.264 と AAC を選択してください。"
+        }
+        _ => return Ok(()),
+    };
+    Err(OutputError::InvalidConfig(message.into()))
+}
+
 // FFmpeg lists compiled-in drivers even on machines without the corresponding GPU.
 #[cfg(unix)]
-fn auto_encoder(bin: &str, width: u32, height: u32) -> VideoEncoderKind {
-    let mut available = detect_available_encoders(bin);
+fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKind, OutputError> {
+    let video = config.video_codec;
+    let mut available = parse_for_video(listing, video);
+    let requested = match (video, config.encoder) {
+        (VideoCodec::Vp9, _) | (VideoCodec::Av1, VideoToolbox) => X264,
+        (_, kind) => kind,
+    };
     loop {
-        let kind = resolve_auto_encoder(width, height, &available);
-        if usable(bin, kind) {
-            return kind;
+        let kind = if requested == Auto {
+            resolve_auto_encoder(config.width, config.height, &available)
+        } else {
+            requested
+        };
+        if !available.contains(&kind) {
+            return Err(OutputError::InvalidConfig(format!(
+                "FFmpeg encoder '{}' is unavailable for {video:?}",
+                video_encoder(video, kind)
+            )));
+        }
+        if requested != Auto || usable(&config.ffmpeg_bin, kind, video) {
+            return Ok(kind);
         }
         available.retain(|&k| k != kind);
     }
@@ -106,11 +208,11 @@ fn auto_encoder(bin: &str, width: u32, height: u32) -> VideoEncoderKind {
 
 pub fn usable_encoders(bin: &str) -> Vec<VideoEncoderKind> {
     let mut available = detect_available_encoders(bin);
-    available.retain(|&kind| usable(bin, kind));
+    available.retain(|&kind| usable(bin, kind, VideoCodec::H264));
     available
 }
 
-fn usable(bin: &str, kind: VideoEncoderKind) -> bool {
+fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> bool {
     if kind == X264 {
         return true;
     }
@@ -131,7 +233,7 @@ fn usable(bin: &str, kind: VideoEncoderKind) -> bool {
         probe.args(["-vf", "format=nv12,hwupload"]);
     }
     probe
-        .args(["-c:v", codec(kind), "-f", "null", "-"])
+        .args(["-c:v", video_encoder(video, kind), "-f", "null", "-"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -150,6 +252,8 @@ pub struct FfmpegConfig {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub encoder: VideoEncoderKind,
+    pub video_codec: VideoCodec,
+    pub audio_codec: AudioCodec,
     pub record_format: RecordFormat,
     pub keyframe_interval_secs: u32,
     pub preset: String,
@@ -169,6 +273,8 @@ impl Default for FfmpegConfig {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             encoder: X264,
+            video_codec: VideoCodec::default(),
+            audio_codec: AudioCodec::default(),
             record_format: RecordFormat::Mp4,
             keyframe_interval_secs: 2,
             preset: "veryfast".to_string(),
@@ -199,11 +305,41 @@ impl FfmpegConfig {
             video_bitrate_kbps: config.video_bitrate_kbps,
             audio_bitrate_kbps: config.audio_bitrate_kbps,
             encoder: config.encoder,
+            video_codec: config.video_codec,
+            audio_codec: config.audio_codec,
             record_format: config.record_format,
             keyframe_interval_secs: config.keyframe_interval_secs,
             preset: config.encoder_preset.clone(),
             extra_output_args: Vec::new(),
         }
+    }
+
+    // Older projects implicitly recorded VP9/Opus in WebM while streaming H.264/AAC.
+    fn recording_codecs(&self) -> (VideoCodec, AudioCodec) {
+        match (self.record_format, self.video_codec, self.audio_codec) {
+            (RecordFormat::Webm, VideoCodec::H264, AudioCodec::Aac) => {
+                (VideoCodec::Vp9, AudioCodec::Opus)
+            }
+            (_, video, audio) => (video, audio),
+        }
+    }
+
+    pub fn validate_stream(&self, url: &StreamUrl) -> Result<(), OutputError> {
+        if url.is_srt() {
+            if !matches!(self.video_codec, VideoCodec::H264 | VideoCodec::H265)
+                || !matches!(self.audio_codec, AudioCodec::Aac | AudioCodec::Opus)
+            {
+                return Err(OutputError::InvalidConfig(
+                    "SRT (MPEG-TS) requires H.264 or H.265 video and AAC or Opus audio".into(),
+                ));
+            }
+            return Ok(());
+        }
+        validate_codec_container_compatibility(
+            RecordFormat::Flv,
+            self.video_codec,
+            self.audio_codec,
+        )
     }
 
     pub fn validate(&self) -> Result<(), OutputError> {
@@ -278,7 +414,8 @@ impl FfmpegConfig {
 
     #[cfg(unix)]
     fn encoding_args(&self, inputs: &[(u8, String)]) -> Vec<String> {
-        let webm = self.record_format == RecordFormat::Webm;
+        let (video, audio) = self.recording_codecs();
+        let encoder = video_encoder(video, self.encoder);
         let mut args = self.video_input_args();
         for (_, pipe) in inputs {
             args.extend([
@@ -314,12 +451,7 @@ impl FfmpegConfig {
         }
         args.extend([
             "-c:v".to_string(),
-            if webm {
-                "libvpx-vp9"
-            } else {
-                codec(self.encoder)
-            }
-            .into(),
+            encoder.into(),
             "-g".into(),
             (self.fps * self.keyframe_interval_secs.clamp(1, 10)).to_string(),
             "-b:v".to_string(),
@@ -327,11 +459,34 @@ impl FfmpegConfig {
             "-r".to_string(),
             self.fps.to_string(),
             "-c:a".to_string(),
-            if webm { "libopus" } else { "aac" }.into(),
-            "-b:a".to_string(),
-            format!("{}k", self.audio_bitrate_kbps),
+            match audio {
+                AudioCodec::Aac => "aac",
+                AudioCodec::Opus => "libopus",
+                AudioCodec::Alac => "alac",
+                AudioCodec::Flac => "flac",
+                AudioCodec::Pcm => "pcm_s16le",
+            }
+            .into(),
+        ]);
+        if matches!(audio, AudioCodec::Aac | AudioCodec::Opus) {
+            args.extend(["-b:a".into(), format!("{}k", self.audio_bitrate_kbps)]);
+        }
+        if self.record_format == RecordFormat::Mp4 {
+            if video == VideoCodec::H265 {
+                args.extend(["-tag:v".into(), "hvc1".into()]);
+            }
+            if audio == AudioCodec::Flac {
+                args.extend(["-strict".into(), "-2".into()]);
+            }
+        }
+        args.extend([
             "-ar".to_string(),
-            if webm { 48000 } else { self.sample_rate }.to_string(),
+            if audio == AudioCodec::Opus {
+                48000
+            } else {
+                self.sample_rate
+            }
+            .to_string(),
             "-ac".to_string(),
             self.channels.to_string(),
         ]);
@@ -346,7 +501,14 @@ impl FfmpegConfig {
             name if flat_core::ENCODER_PRESETS.contains(&name) => name,
             _ => "veryfast",
         };
-        let flags: &[&str] = if webm {
+        let flags: &[&str] = if encoder == "libsvtav1" {
+            &[
+                "-preset",
+                if latency { "12" } else { "8" },
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        } else if video == VideoCodec::Vp9 {
             &[
                 "-deadline",
                 "realtime",
@@ -592,6 +754,22 @@ impl FfmpegOutput {
         video_filter: Option<&str>,
     ) -> Result<Self, OutputError> {
         config.validate()?;
+        match &target {
+            OutputTarget::File(_) => {
+                (config.video_codec, config.audio_codec) = config.recording_codecs();
+                validate_codec_container_compatibility(
+                    config.record_format,
+                    config.video_codec,
+                    config.audio_codec,
+                )?;
+            }
+            OutputTarget::Stream(url) => config.validate_stream(url)?,
+            OutputTarget::Rtmp(_) => validate_codec_container_compatibility(
+                RecordFormat::Flv,
+                config.video_codec,
+                config.audio_codec,
+            )?,
+        }
         if !matches!(target, OutputTarget::File(_)) {
             config.record_format = RecordFormat::Flv;
             config.record_audio_tracks = 1;
@@ -603,14 +781,10 @@ impl FfmpegOutput {
                 "FLV supports only one audio track".into(),
             ));
         }
+        config.encoder = select_encoder(&config, &encoder_listing(&config.ffmpeg_bin)?)?;
         let mut command = Command::new(&config.ffmpeg_bin);
-        if config.record_format != RecordFormat::Webm {
-            if config.encoder == Auto {
-                config.encoder = auto_encoder(&config.ffmpeg_bin, config.width, config.height);
-            }
-            if config.encoder == Vaapi {
-                command.args(["-vaapi_device", "/dev/dri/renderD128"]);
-            }
+        if config.encoder == Vaapi {
+            command.args(["-vaapi_device", "/dev/dri/renderD128"]);
         }
         let mut inputs = Vec::new();
         let mut pipes = Vec::new();
@@ -679,14 +853,7 @@ impl FfmpegOutput {
             if let Some(path) = &created_file {
                 let _ = std::fs::remove_file(path);
             }
-            if source.kind() == std::io::ErrorKind::NotFound {
-                OutputError::FfmpegNotFound(config.ffmpeg_bin.clone())
-            } else {
-                OutputError::FfmpegSpawn {
-                    bin: config.ffmpeg_bin.clone(),
-                    source,
-                }
-            }
+            spawn_error(&config.ffmpeg_bin, source)
         })?;
         drop(read_guards);
         let mut output = Self {
@@ -1240,5 +1407,138 @@ fn extended_encoder_flags() {
                 assert!(args.windows(2).any(|pair| pair == tune));
             }
         }
+    }
+}
+#[cfg(all(test, unix))]
+mod codec_tests {
+    use super::*;
+    use AudioCodec::*;
+    use RecordFormat::*;
+    use VideoCodec::*;
+
+    #[test]
+    fn srt_codec_matrix() {
+        let url = StreamUrl::parse("srt://localhost:9000").unwrap();
+        let mut config = FfmpegConfig::new(640, 480, 30);
+        for video in [H264, H265, Vp9, Av1] {
+            for audio in [Aac, Opus, Flac, Alac, Pcm] {
+                config.video_codec = video;
+                config.audio_codec = audio;
+                let result = config.validate_stream(&url);
+                if matches!(video, H264 | H265) && matches!(audio, Aac | Opus) {
+                    result.unwrap();
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("SRT (MPEG-TS)"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_must_be_listed_for_selected_codec() {
+        let mut config = FfmpegConfig::new(640, 480, 30);
+        for (video, kind, name) in [
+            (Av1, X264, "libsvtav1"),
+            (H265, X264, "libx265"),
+            (Vp9, Nvenc, "libvpx-vp9"),
+            (Av1, Nvenc, "av1_nvenc"),
+            (H264, Auto, "libx264"),
+        ] {
+            config.video_codec = video;
+            config.encoder = kind;
+            for listing in [
+                "",
+                " V..... nonexistent_encoder",
+                &format!(" V..... {name}_other"),
+            ] {
+                let error = select_encoder(&config, listing).unwrap_err();
+                assert!(matches!(error, OutputError::InvalidConfig(msg) if msg.contains(name)));
+            }
+            let selected = select_encoder(&config, &format!(" V..... {name}")).unwrap();
+            assert_eq!(video_encoder(video, selected), name);
+        }
+        assert_eq!(parse_for_video(" V..... libsvtav1", Av1), [X264]);
+        assert_eq!(parse_for_video(" V..... libvpx-vp9", Vp9), [X264]);
+    }
+
+    #[test]
+    fn codecs_and_containers() {
+        let rtmp = StreamUrl::parse("rtmp://localhost/live/test").unwrap();
+        for (video, name) in [
+            (H264, "libx264"),
+            (H265, "libx265"),
+            (Av1, "libsvtav1"),
+            (Vp9, "libvpx-vp9"),
+        ] {
+            for (audio, sound) in [
+                (Aac, "aac"),
+                (Opus, "libopus"),
+                (Flac, "flac"),
+                (Alac, "alac"),
+                (Pcm, "pcm_s16le"),
+            ] {
+                let config = OutputConfig {
+                    video_codec: video,
+                    audio_codec: audio,
+                    record_format: Mkv,
+                    ..Default::default()
+                };
+                let mut ff = FfmpegConfig::from_output_config(&config, "ffmpeg");
+                let args = ff.encoding_args(&[(1, "pipe:3".into())]).join(" ");
+                assert!(args.contains(&format!("-c:v {name} ")));
+                assert!(args.contains("-b:v 6000k"));
+                assert!(args.contains(&format!("-c:a {sound} ")));
+                assert_eq!(args.contains("-b:a 160k"), matches!(audio, Aac | Opus));
+                assert!(!args.contains("hvc1"));
+                assert_eq!(
+                    ff.validate_stream(&rtmp).is_ok(),
+                    audio == Aac && video == H264
+                );
+                for (container, ok) in [
+                    (Mkv, true),
+                    (Mp4, video != Vp9 && audio != Pcm),
+                    (Webm, matches!(video, Vp9 | Av1) && audio == Opus),
+                    (Flv, video == H264 && audio == Aac),
+                ] {
+                    assert_eq!(
+                        validate_codec_container_compatibility(container, video, audio).is_ok(),
+                        ok
+                    );
+                    if ok {
+                        ff.record_format = container;
+                        let args = ff.encoding_args(&[(1, "pipe:3".into())]).join(" ");
+                        assert_eq!(
+                            args.contains("-tag:v hvc1"),
+                            container == Mp4 && video == H265
+                        );
+                        assert!(args.contains(&format!("-c:v {name} ")));
+                        assert!(args.contains(&format!("-c:a {sound} ")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encoder_matrix() {
+        for (kind, names) in [
+            (Auto, ["libx264", "libx265", "libsvtav1"]),
+            (X264, ["libx264", "libx265", "libsvtav1"]),
+            (Nvenc, ["h264_nvenc", "hevc_nvenc", "av1_nvenc"]),
+            (Amf, ["h264_amf", "hevc_amf", "av1_amf"]),
+            (Qsv, ["h264_qsv", "hevc_qsv", "av1_qsv"]),
+            (Vaapi, ["h264_vaapi", "hevc_vaapi", "av1_vaapi"]),
+            (
+                VideoToolbox,
+                ["h264_videotoolbox", "hevc_videotoolbox", "libsvtav1"],
+            ),
+        ] {
+            assert_eq!([H264, H265, Av1].map(|v| video_encoder(v, kind)), names);
+            assert_eq!(video_encoder(Vp9, kind), "libvpx-vp9");
+        }
+        assert_eq!(
+            parse_for_video(" V..... hevc_qsv\n V..... h264_nvenc", H265),
+            vec![Qsv]
+        );
     }
 }

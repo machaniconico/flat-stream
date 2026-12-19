@@ -4,10 +4,12 @@ import type { OptimizeGoal, OutputOptimization } from "../lib/types";
 import { localSettings } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
-import { RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
+import { audioLabels, codecError, videoLabels } from "../lib/codecs";
+import { VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
 import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
+const encoders: VideoEncoderKind[] = ["nvenc", "video_toolbox", "qsv", "amf", "vaapi", "x264"];
 const sections = ["出力", "映像", "診断・最適化", "リプレイ", "一般", "ホットキー", "外部連携"] as const;
 const resolutions: Record<string, string> = {
   "1280x720": "720p HD (1280×720)",
@@ -37,7 +39,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const busy = useStudio((s) => s.pending.project);
   const active = useStudio((s) => isOnAir(s.output));
-  const available = useStudio((s) => s.capabilities?.availableEncoders);
+  const capabilities = useStudio((s) => s.capabilities);
+  const encodersFor = (codec: VideoCodec) => capabilities?.encodersByCodec?.[codec]
+    ?? (codec === "h264" ? capabilities?.availableEncoders : capabilities?.availableEncoders.filter((k) => k === "x264"));
   const size = `${config.width}x${config.height}`;
   const patch = (changes: Partial<OutputConfig>) => {
     setConfig((current) => ({ ...current, ...changes }));
@@ -57,7 +61,22 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     if (!failure) patch(changes);
     return failure;
   };
+  const video = config.video_codec ?? "h264";
+  const audio = config.audio_codec ?? "aac";
+  const available = encodersFor(video);
+  const incompatible = codecError(config);
+  const codecDescription = incompatible ? "codec-error" : "codec-hint";
+  const changeVideo = (video_codec: VideoCodec) => {
+    const options = encodersFor(video_codec);
+    const encoder = options && !options.includes(config.encoder) ? "auto" : config.encoder;
+    patch({ video_codec, encoder });
+  };
   const save = async () => {
+    if (incompatible) {
+      setTab("出力");
+      setError(null);
+      return;
+    }
     if (!config.record_path.toLowerCase().endsWith("." + config.record_format)) {
       setTab("出力");
       setError(`録画先のファイル名は .${config.record_format} で終わるようにしてください。`);
@@ -84,7 +103,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>
           <label className="label">録画形式
-            <select className="field" value={config.record_format}
+            <select className="field" value={config.record_format} aria-invalid={!!incompatible} aria-describedby={codecDescription}
               onChange={(e) => changeFormat(e.target.value as RecordFormat)}>
               {RECORD_FORMATS.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
             </select>
@@ -93,15 +112,37 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <input className="field" value={config.record_path}
               onChange={(e) => patch({ record_path: e.target.value })} />
           </label>
-          <label className="label col-span-2">映像エンコーダー
-            <select className="field" value={config.encoder} disabled={!available}
-              onChange={(e) => patch({ encoder: e.target.value as VideoEncoderKind })}>
-              <option value="auto">{available ? "自動 (Auto)" : "検出中…"}</option>
-              {config.encoder !== "auto" && !available?.includes(config.encoder) &&
-                <option disabled value={config.encoder}>{config.encoder}（未検出）</option>}
-              {available?.map((kind) => <option key={kind} value={kind}>{kind.toUpperCase()}</option>)}
+          <label className="label col-span-2 min-w-0">映像コーデック
+            <select className="field" value={video} aria-invalid={!!incompatible} aria-describedby={codecDescription}
+              onChange={(e) => changeVideo(e.target.value as VideoCodec)}>
+              {VIDEO_CODECS.map((key) => <option key={key} value={key}>{videoLabels[key]}</option>)}
             </select>
           </label>
+          <label className="label col-span-2 min-w-0">音声コーデック
+            <select className="field" value={audio} aria-invalid={!!incompatible} aria-describedby={codecDescription}
+              onChange={(e) => patch({ audio_codec: e.target.value as AudioCodec })}>
+              {AUDIO_CODECS.map((key) => <option key={key} value={key}>{audioLabels[key]}</option>)}
+            </select>
+          </label>
+          {incompatible && <p id="codec-error" role="alert" className="col-span-2 text-xs text-warn">{incompatible}</p>}
+          <p id="codec-hint" role="status" className="col-span-2 text-xs text-muted">
+            {config.record_format === "webm" && video === "h264" && audio === "aac"
+              ? "既定の設定では WebM 録画に VP9 と Opus、RTMP 配信に H.264 と AAC を使います。"
+              : "RTMP 配信には H.264 と AAC が必要です。MKV はすべての組み合わせに対応します。"}
+          </p>
+          <label className="label col-span-2">映像エンコーダー
+            <select className="field" value={config.encoder} disabled={!available || video === "vp9"}
+              onChange={(e) => patch({ encoder: e.target.value as VideoEncoderKind })}>
+              <option value="auto">{available ? "自動 (Auto)" : "検出中…"}</option>
+              {encoders.map((kind) => (
+                <option key={kind} value={kind} disabled={!available?.includes(kind)}>
+                  {kind === "x264" && video !== "h264" ? "ソフトウェア (CPU)" : kind.toUpperCase()}
+                </option>
+              ))}
+            </select>
+          </label>
+          {(video === "vp9" || (video === "av1" && config.encoder === "video_toolbox")) &&
+            <p className="col-span-2 text-xs text-muted">この設定では CPU で {video === "vp9" ? "VP9" : "AV1"} をエンコードします。</p>}
           <label className="label col-span-2 min-w-0">エンコーダープリセット
             <select className="field" value={config.encoder_preset} aria-describedby="preset-description"
               onChange={(e) => patch({ encoder_preset: e.target.value })}>
@@ -113,13 +154,15 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <strong>{config.encoder_preset} ｜ {encoderPresets[config.encoder_preset]}</strong>
             <p className="text-muted">遅延を抑えたいときは低負荷、細部を鮮明に残したいときは高画質を選びます。負荷が高すぎるとコマ落ちが発生します。</p>
           </div>
-          {config.record_format === "webm" && <p className="col-span-2 text-muted">WebM 録画は VP9 / Opus を使用します。上の設定は配信に適用されます。</p>}
+
           <RecordingTracks output mask={config.record_audio_tracks}
             onChange={(record_audio_tracks) => patch({ record_audio_tracks })} />
           <NumberField label="映像ビットレート (kbps)" value={config.video_bitrate_kbps} min={100} max={200000}
             onCommit={(v) => patch({ video_bitrate_kbps: Math.round(v) })} />
-          <NumberField label="音声ビットレート (kbps)" value={config.audio_bitrate_kbps} min={16} max={2048}
-            onCommit={(v) => patch({ audio_bitrate_kbps: Math.round(v) })} />
+          {audio === "aac" || audio === "opus" ? (
+            <NumberField label="音声ビットレート (kbps)" value={config.audio_bitrate_kbps} min={16} max={2048}
+              onCommit={(v) => patch({ audio_bitrate_kbps: Math.round(v) })} />
+          ) : <p className="self-end text-xs text-muted">音声ビットレートは自動で決まります。</p>}
           <NumberField label="キーフレーム間隔 (秒)" value={config.keyframe_interval_secs} min={1} max={10}
             onCommit={(v) => patch({ keyframe_interval_secs: Math.round(v) })} />
           <p className="self-end text-xs text-muted">標準の録画先では日時をファイル名に使います。指定したファイルは上書きされます。</p>
