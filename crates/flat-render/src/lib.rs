@@ -1,3 +1,4 @@
+mod filters;
 pub mod font;
 pub mod frame;
 pub mod renderer;

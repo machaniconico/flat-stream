@@ -1,7 +1,9 @@
-use crate::rtmp::RtmpUrl;
+use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
 use crate::OutputError;
-use flat_core::OutputConfig;
+use flat_core::{OutputConfig, RecordFormat, VideoEncoderKind};
+use VideoEncoderKind::*;
+
 use flat_render::Frame;
 #[cfg(unix)]
 use std::fs::File;
@@ -23,6 +25,112 @@ use std::thread::JoinHandle;
 #[cfg(unix)]
 use std::{sync::mpsc, thread};
 
+const ENCODERS: [(VideoEncoderKind, &str); 6] = [
+    (Nvenc, "h264_nvenc"),
+    (VideoToolbox, "h264_videotoolbox"),
+    (Qsv, "h264_qsv"),
+    (Amf, "h264_amf"),
+    (Vaapi, "h264_vaapi"),
+    (X264, "libx264"),
+];
+
+#[cfg(any(test, unix))]
+const MIN_AUTO_HARDWARE_DIMENSION: u32 = 256;
+
+pub fn parse_available_encoders(stdout: &str) -> Vec<VideoEncoderKind> {
+    ENCODERS
+        .iter()
+        .filter_map(|&(kind, name)| {
+            stdout
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(name))
+                .then_some(kind)
+        })
+        .collect()
+}
+
+pub fn detect_available_encoders(ffmpeg_bin: &str) -> Vec<VideoEncoderKind> {
+    std::process::Command::new(ffmpeg_bin)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_available_encoders(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default()
+}
+
+pub fn resolve_encoder(
+    requested: VideoEncoderKind,
+    available: &[VideoEncoderKind],
+) -> VideoEncoderKind {
+    if requested != Auto {
+        return requested;
+    }
+    ENCODERS
+        .iter()
+        .map(|&(kind, _)| kind)
+        .find(|kind| available.contains(kind))
+        .unwrap_or(X264)
+}
+
+#[cfg(any(test, unix))]
+fn resolve_auto_encoder(
+    width: u32,
+    height: u32,
+    available: &[VideoEncoderKind],
+) -> VideoEncoderKind {
+    if width < MIN_AUTO_HARDWARE_DIMENSION || height < MIN_AUTO_HARDWARE_DIMENSION {
+        return X264;
+    }
+    resolve_encoder(Auto, available)
+}
+
+#[cfg(unix)]
+fn codec(kind: VideoEncoderKind) -> &'static str {
+    ENCODERS
+        .iter()
+        .find(|entry| entry.0 == kind)
+        .map_or("libx264", |entry| entry.1)
+}
+
+// FFmpeg lists compiled-in drivers even on machines without the corresponding GPU.
+#[cfg(unix)]
+fn auto_encoder(bin: &str, width: u32, height: u32) -> VideoEncoderKind {
+    let mut available = detect_available_encoders(bin);
+    loop {
+        let kind = resolve_auto_encoder(width, height, &available);
+        if kind == X264 {
+            return kind;
+        }
+        let mut probe = Command::new(bin);
+        if kind == Vaapi {
+            probe.args(["-vaapi_device", "/dev/dri/renderD128"]);
+        }
+        probe.args([
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=256x256",
+            "-frames:v",
+            "1",
+        ]);
+        if kind == Vaapi {
+            probe.args(["-vf", "format=nv12,hwupload"]);
+        }
+        if probe
+            .args(["-c:v", codec(kind), "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return kind;
+        }
+        available.retain(|&k| k != kind);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FfmpegConfig {
     pub ffmpeg_bin: String,
@@ -33,6 +141,9 @@ pub struct FfmpegConfig {
     pub channels: u16,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
+    pub encoder: VideoEncoderKind,
+    pub record_format: RecordFormat,
+    pub keyframe_interval_secs: u32,
     pub preset: String,
     pub extra_output_args: Vec<String>,
 }
@@ -48,6 +159,9 @@ impl Default for FfmpegConfig {
             channels: 2,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
+            encoder: X264,
+            record_format: RecordFormat::Mp4,
+            keyframe_interval_secs: 2,
             preset: "veryfast".to_string(),
             extra_output_args: Vec::new(),
         }
@@ -74,7 +188,10 @@ impl FfmpegConfig {
             channels: config.audio_channels,
             video_bitrate_kbps: config.video_bitrate_kbps,
             audio_bitrate_kbps: config.audio_bitrate_kbps,
-            preset: "veryfast".to_string(),
+            encoder: config.encoder,
+            record_format: config.record_format,
+            keyframe_interval_secs: config.keyframe_interval_secs,
+            preset: config.encoder_preset.clone(),
             extra_output_args: Vec::new(),
         }
     }
@@ -123,7 +240,7 @@ impl FfmpegConfig {
         }
         if self.preset.trim().is_empty() {
             return Err(OutputError::InvalidConfig(
-                "x264 preset must not be empty".to_string(),
+                "encoder preset must not be empty".to_string(),
             ));
         }
         Ok(())
@@ -131,7 +248,8 @@ impl FfmpegConfig {
 
     #[cfg(unix)]
     fn encoding_args(&self, audio_input: String) -> Vec<String> {
-        vec![
+        let webm = self.record_format == RecordFormat::Webm;
+        let mut args = vec![
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "error".to_string(),
@@ -164,24 +282,82 @@ impl FfmpegConfig {
             "-map".to_string(),
             "1:a:0".to_string(),
             "-c:v".to_string(),
-            "libx264".to_string(),
-            "-preset".to_string(),
-            self.preset.clone(),
-            "-pix_fmt".to_string(),
-            "yuv420p".to_string(),
+            if webm {
+                "libvpx-vp9"
+            } else {
+                codec(self.encoder)
+            }
+            .into(),
+            "-g".into(),
+            (self.fps * self.keyframe_interval_secs.clamp(1, 10)).to_string(),
             "-b:v".to_string(),
             format!("{}k", self.video_bitrate_kbps),
             "-r".to_string(),
             self.fps.to_string(),
             "-c:a".to_string(),
-            "aac".to_string(),
+            if webm { "libopus" } else { "aac" }.into(),
             "-b:a".to_string(),
             format!("{}k", self.audio_bitrate_kbps),
             "-ar".to_string(),
-            self.sample_rate.to_string(),
+            if webm { 48000 } else { self.sample_rate }.to_string(),
             "-ac".to_string(),
             self.channels.to_string(),
-        ]
+        ];
+        let flags: &[&str] = if webm {
+            &[
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "5",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        } else {
+            match self.encoder {
+                Auto | X264 => &["-preset", &self.preset, "-pix_fmt", "yuv420p"],
+                Nvenc => &[
+                    "-preset",
+                    match self.preset.as_str() {
+                        "ultrafast" | "superfast" => "p1",
+                        "veryfast" | "faster" => "p2",
+                        "fast" => "p3",
+                        "slow" => "p5",
+                        "slower" | "veryslow" => "p6",
+                        "medium" => "p4",
+                        other => other,
+                    },
+                    "-rc",
+                    "cbr",
+                    "-pix_fmt",
+                    "yuv420p",
+                ],
+                Amf => &[
+                    "-quality",
+                    match self.preset.as_str() {
+                        "slow" | "slower" | "veryslow" => "quality",
+                        "medium" => "balanced",
+                        _ => "speed",
+                    },
+                    "-rc",
+                    "cbr",
+                    "-pix_fmt",
+                    "nv12",
+                ],
+                Qsv => &[
+                    "-preset",
+                    match self.preset.as_str() {
+                        "ultrafast" | "superfast" => "veryfast",
+                        other => other,
+                    },
+                    "-pix_fmt",
+                    "nv12",
+                ],
+                Vaapi => &["-vf", "format=nv12,hwupload", "-rc_mode", "CBR"],
+                VideoToolbox => &["-realtime", "1", "-pix_fmt", "nv12"],
+            }
+        };
+        args.extend(flags.iter().map(|s| s.to_string()));
+        args
     }
 }
 
@@ -189,6 +365,7 @@ impl FfmpegConfig {
 pub enum OutputTarget {
     File(PathBuf),
     Rtmp(RtmpUrl),
+    Stream(StreamUrl),
 }
 
 #[cfg(unix)]
@@ -313,9 +490,20 @@ impl FfmpegOutput {
     }
 
     #[cfg(unix)]
-    pub fn new(config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
+    pub fn new(mut config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
         config.validate()?;
+        if !matches!(target, OutputTarget::File(_)) {
+            config.record_format = RecordFormat::Flv;
+        }
         let mut command = Command::new(&config.ffmpeg_bin);
+        if config.record_format != RecordFormat::Webm {
+            if config.encoder == Auto {
+                config.encoder = auto_encoder(&config.ffmpeg_bin, config.width, config.height);
+            }
+            if config.encoder == Vaapi {
+                command.args(["-vaapi_device", "/dev/dri/renderD128"]);
+            }
+        }
         let (audio_input, audio_pipe, read_guard) =
             attach_audio_input(&mut command).map_err(|source| OutputError::Io {
                 stream: "audio pipe",
@@ -343,15 +531,19 @@ impl FfmpegOutput {
                 if created {
                     created_file = Some(path.clone());
                 }
-                let is_mp4 = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("mp4"))
-                    .unwrap_or(false);
-                if is_mp4 {
-                    command.arg("-movflags").arg("+faststart");
-                }
+                command.args(match config.record_format {
+                    RecordFormat::Mp4 => &["-f", "mp4", "-movflags", "+faststart"][..],
+                    RecordFormat::Mkv => &["-f", "matroska"],
+                    RecordFormat::Webm => &["-f", "webm"],
+                    RecordFormat::Flv => &["-f", "flv"],
+                });
                 command.arg(path);
+            }
+            OutputTarget::Stream(url) => {
+                command
+                    .arg("-f")
+                    .arg(if url.is_srt() { "mpegts" } else { "flv" })
+                    .arg(url.as_str());
             }
             OutputTarget::Rtmp(url) => {
                 command.arg("-f").arg("flv").arg(url.as_str());
@@ -416,7 +608,19 @@ impl FfmpegOutput {
         Ok(output)
     }
 
-    pub fn record_mp4(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
+    pub fn record_mp4(
+        mut config: FfmpegConfig,
+        path: impl AsRef<Path>,
+    ) -> Result<Self, OutputError> {
+        config.record_format = RecordFormat::Mp4;
+        Self::record_file(config, path)
+    }
+
+    pub fn stream_url(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+        Self::new(config, OutputTarget::Stream(StreamUrl::parse(url)?))
+    }
+
+    pub fn record_file(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
         Self::new(config, OutputTarget::File(path.as_ref().to_path_buf()))
     }
 
@@ -526,7 +730,7 @@ impl FfmpegOutput {
     }
 
     fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
-        if let OutputTarget::Rtmp(_) = &self.target {
+        if let OutputTarget::Rtmp(_) | OutputTarget::Stream(_) = &self.target {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             loop {
                 if let Some(status) = self.child.try_wait()? {
@@ -667,7 +871,14 @@ mod tests {
             ..FfmpegConfig::from_output_config(&flat_core::OutputConfig::default(), "ffmpeg")
         };
         // 長辺 <= 7680 かつ 短辺 <= 4320(向きは問わない)。8192x4320 は旧上限 16384 では通っていた
-        for (w, h) in [(8192, 4320), (4320, 8192), (7682, 2), (2, 7682), (4322, 4322), (0, 2)] {
+        for (w, h) in [
+            (8192, 4320),
+            (4320, 8192),
+            (7682, 2),
+            (2, 7682),
+            (4322, 4322),
+            (0, 2),
+        ] {
             assert!(with_size(w, h).validate().is_err(), "{w}x{h}");
         }
         for (w, h) in [(7680, 4320), (4320, 7680), (2, 2)] {
@@ -728,5 +939,46 @@ mod tests {
         assert!(!created);
         assert_eq!(id, (metadata.dev(), metadata.ino()));
         assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn encoder_flags_and_gop() {
+    let mut config = FfmpegConfig::new(320, 180, 24);
+    config.keyframe_interval_secs = 3;
+    for (kind, name) in ENCODERS {
+        config.encoder = kind;
+        let args = config.encoding_args("pipe:3".into());
+        assert!(args.windows(2).any(|w| w == ["-c:v", name]));
+        assert!(args.windows(2).any(|w| w == ["-g", "72"]));
+        if kind == Vaapi {
+            assert!(args.contains(&"format=nv12,hwupload".into()));
+        }
+    }
+}
+
+#[test]
+fn encoder_priority_and_names() {
+    let kinds = parse_available_encoders(
+        " V..... libx264rgb\n V..... h264_qsv\n V....D h264_nvenc\n V..... libx264",
+    );
+    assert_eq!(kinds, [Nvenc, Qsv, X264]);
+    assert_eq!(
+        resolve_encoder(Auto, &[X264, Qsv, Amf, VideoToolbox]),
+        VideoToolbox
+    );
+    assert_eq!(resolve_encoder(Auto, &[]), X264);
+    assert_eq!(resolve_encoder(Qsv, &kinds), Qsv);
+}
+
+#[test]
+fn auto_encoder_uses_x264_when_either_dimension_is_small() {
+    let available = [Nvenc, X264];
+    for (width, height) in [(108, 192), (254, 512), (512, 254)] {
+        assert_eq!(resolve_auto_encoder(width, height, &available), X264);
+    }
+    for (width, height) in [(256, 256), (1920, 1080)] {
+        assert_eq!(resolve_auto_encoder(width, height, &available), Nvenc);
     }
 }

@@ -1,7 +1,32 @@
 use crate::OutputError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RtmpUrl {
+pub struct RtmpUrl(StreamUrl);
+
+impl RtmpUrl {
+    pub fn parse(input: &str) -> Result<Self, OutputError> {
+        let url = StreamUrl::parse(input)?;
+        if url.is_srt() {
+            return Err(OutputError::InvalidRtmpUrl("expected RTMP or RTMPS".into()));
+        }
+        Ok(Self(url))
+    }
+}
+
+impl std::ops::Deref for RtmpUrl {
+    type Target = StreamUrl;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub fn validate_stream_url(input: &str) -> Result<StreamUrl, OutputError> {
+    StreamUrl::parse(input)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamUrl {
+    srt: bool,
     raw: String,
     secure: bool,
     host: String,
@@ -9,7 +34,11 @@ pub struct RtmpUrl {
     path: String,
 }
 
-impl RtmpUrl {
+impl StreamUrl {
+    pub fn is_srt(&self) -> bool {
+        self.srt
+    }
+
     pub fn parse(input: &str) -> Result<Self, OutputError> {
         if input.is_empty() {
             return Err(OutputError::InvalidRtmpUrl("URL is empty".to_string()));
@@ -24,9 +53,11 @@ impl RtmpUrl {
             ("rtmp", &input[input.len() - rest.len()..])
         } else if let Some(rest) = lower.strip_prefix("rtmps://") {
             ("rtmps", &input[input.len() - rest.len()..])
+        } else if let Some(rest) = lower.strip_prefix("srt://") {
+            ("srt", &input[input.len() - rest.len()..])
         } else {
             return Err(OutputError::InvalidRtmpUrl(
-                "scheme must be rtmp:// or rtmps://".to_string(),
+                "scheme must be rtmp://, rtmps:// or srt://".to_string(),
             ));
         };
         if rest.is_empty() {
@@ -71,6 +102,11 @@ impl RtmpUrl {
         if host.is_empty() {
             return Err(OutputError::InvalidRtmpUrl("host is empty".to_string()));
         }
+        if (authority.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_err())
+            || (!authority.starts_with('[') && host.contains(':'))
+        {
+            return Err(OutputError::InvalidRtmpUrl("invalid host".into()));
+        }
         if !host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
@@ -108,6 +144,7 @@ impl RtmpUrl {
         }
         Ok(Self {
             raw: input.to_string(),
+            srt: scheme == "srt",
             secure: scheme == "rtmps",
             host: host.to_string(),
             port,
@@ -143,6 +180,27 @@ pub fn validate_rtmp_url(input: &str) -> Result<RtmpUrl, OutputError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn srt_validation() {
+        let url = validate_stream_url("srt://[::1]:9000?mode=caller").unwrap();
+        assert!(url.is_srt());
+        assert_eq!(url.port(), Some(9000));
+        assert!(validate_rtmp_url(url.as_str()).is_err());
+        assert!(validate_stream_url("srt://host").is_ok());
+        for bad in [
+            "srt://",
+            "srt://:1",
+            "srt://a:0",
+            "srt://h:65536",
+            "srt://a:b",
+            "srt://a b",
+            "srt://a\0",
+            "srt://a:1:2",
+        ] {
+            assert!(validate_stream_url(bad).is_err());
+        }
+    }
 
     #[test]
     fn valid_rtmp_and_rtmps_urls_parse() {

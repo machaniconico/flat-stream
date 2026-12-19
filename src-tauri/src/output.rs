@@ -1,6 +1,6 @@
 use crate::engine::{err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState};
 use flat_audio::BusOutputs;
-use flat_core::{OutputConfig, VideoEncoderKind};
+use flat_core::{OutputConfig, RecordFormat, VideoEncoderKind};
 use flat_output::{
     ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput, HighlightRingBuffer, OutputStats,
 };
@@ -18,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HIGHLIGHT_SECONDS: f32 = 15.0;
 const HIGHLIGHT_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
@@ -26,12 +25,14 @@ struct Sink {
     encoder: Option<FfmpegOutput>,
     stats: OutputStats,
     started: Option<Instant>,
+    accumulated: Duration,
     error: Option<String>,
     dropped: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct OutputPipeline {
+    replay: bool,
     recording: Sink,
     streaming: Sink,
     highlight: Option<HighlightRingBuffer>,
@@ -43,6 +44,9 @@ pub(crate) struct OutputPipeline {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputStatus {
+    pub recording_paused: bool,
+    pub replay_buffer_active: bool,
+    pub active_encoder: VideoEncoderKind,
     pub recording: OutputStats,
     pub streaming: OutputStats,
     pub recording_error: Option<String>,
@@ -54,12 +58,14 @@ pub struct OutputStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
+    pub available_encoders: Vec<VideoEncoderKind>,
     pub os: &'static str,
+    pub whisper_cli_available: bool,
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
     pub recording_available: bool,
     pub streaming_available: bool,
-    pub video_sources: [&'static str; 3],
+    pub video_sources: Vec<String>,
     pub audio_buses: [&'static str; 3],
     pub capture: CaptureStatus,
 }
@@ -76,6 +82,59 @@ pub(crate) struct Worker {
 }
 
 impl StudioEngine {
+    pub fn pause_recording(&self) -> StudioResult<()> {
+        let mut scene = lock(&self.scene);
+        let sink = &scene.output.recording;
+        if sink.encoder.is_none() {
+            return Err("Recording is not running".into());
+        }
+        if sink.stats.video_frames == 0 && sink.started.is_some() {
+            scene.output_tick();
+        }
+        let sink = &mut scene.output.recording;
+        if let Some(start) = sink.started.take() {
+            sink.accumulated += start.elapsed();
+        }
+        Ok(())
+    }
+
+    pub fn resume_recording(&self) -> StudioResult<()> {
+        let mut scene = lock(&self.scene);
+        let sink = &mut scene.output.recording;
+        if sink.encoder.is_none() {
+            return Err("Recording is not running".into());
+        }
+        sink.started.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    pub fn start_replay_buffer(&self) -> StudioResult<()> {
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        let config = OutputPipeline::config(&scene.project.output)?;
+        let seconds = scene.project.output.replay_buffer_seconds;
+        if worker.is_none() {
+            *worker = Some(Worker::start(self.scene.clone())?);
+        }
+        if !scene.output.active() {
+            scene.output.audio_remainder = 0;
+        }
+        scene.output.prepare_highlight(&config, seconds);
+        scene.output.replay = true;
+        Ok(())
+    }
+
+    pub fn stop_replay_buffer(&self) -> StudioResult<()> {
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        scene.output.replay = false;
+        if scene.output.active() {
+            return Ok(());
+        }
+        drop(scene);
+        worker.take().map_or(Ok(()), Worker::stop)
+    }
+
     pub fn start_recording(&self, path: Option<PathBuf>) -> StudioResult<OutputStats> {
         self.start_output(Mode::Recording, path, None)
     }
@@ -91,35 +150,41 @@ impl StudioEngine {
         url: Option<String>,
     ) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
-        let mut scene = lock(&self.scene);
+        let scene = lock(&self.scene);
         if scene.output.sink(mode).encoder.is_some() {
             return Err("Output is already running".into());
         }
-        let config = OutputPipeline::config(&scene.project.output)?;
+        // The worker lock protects configuration changes. Let an existing
+        // output continue rendering while FFmpeg probes hardware and starts.
+        let settings = scene.project.output.clone();
+        drop(scene);
+        let config = OutputPipeline::config(&settings)?;
         let encoder = match mode {
             Mode::Recording => {
-                let path = path.unwrap_or_else(|| PathBuf::from(&scene.project.output.record_path));
-                require_mp4(&path)?;
-                FfmpegOutput::record_mp4(config.clone(), std::path::absolute(path).map_err(err)?)
+                let path = path.unwrap_or_else(|| PathBuf::from(&settings.record_path));
+                require_format(&path, config.record_format)?;
+                FfmpegOutput::record_file(config.clone(), std::path::absolute(path).map_err(err)?)
                     .map_err(err)?
             }
             Mode::Streaming => {
                 let url = url
                     .as_deref()
-                    .or(scene.project.output.rtmp_url.as_deref())
-                    .ok_or_else(|| "An RTMP URL is required".to_string())?;
+                    .or(settings.rtmp_url.as_deref())
+                    .ok_or_else(|| "A stream URL is required".to_string())?;
                 let mut stream_config = config.clone();
                 stream_config.extra_output_args = vec!["-rw_timeout".into(), "5000000".into()];
-                FfmpegOutput::stream_rtmp(stream_config, url).map_err(err)?
+                FfmpegOutput::stream_url(stream_config, url).map_err(err)?
             }
         };
+        let mut scene = lock(&self.scene);
         if worker.is_none() {
             *worker = Some(Worker::start(self.scene.clone())?);
         }
         if !scene.output.active() {
             scene.output.audio_remainder = 0;
         }
-        scene.output.prepare_highlight(&config);
+        let seconds = scene.project.output.replay_buffer_seconds;
+        scene.output.prepare_highlight(&config, seconds);
         let stats = encoder.stats().clone();
         *scene.output.sink_mut(mode) = Sink {
             encoder: Some(encoder),
@@ -141,7 +206,7 @@ impl StudioEngine {
 
     fn stop_output(&self, mode: Mode) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
-        let (encoder, active, dropped) = {
+        let (encoder, active, dropped, elapsed) = {
             let mut scene = lock(&self.scene);
             let sink = scene.output.sink(mode);
             // An immediate stop may precede the worker's first render.
@@ -149,11 +214,13 @@ impl StudioEngine {
                 scene.output_tick();
             }
             let sink = scene.output.sink_mut(mode);
+            let elapsed = sink.snapshot().elapsed_ms;
             let encoder = sink.encoder.take();
             let dropped = sink.dropped;
+            sink.stats.elapsed_ms = elapsed;
             sink.stats.live = false;
             scene.sync_output_flags();
-            (encoder, scene.output.active(), dropped)
+            (encoder, scene.output.active(), dropped, elapsed)
         };
         let joined = if active {
             Ok(())
@@ -172,6 +239,7 @@ impl StudioEngine {
         let result = encoder
             .finish()
             .map(|mut stats| {
+                stats.elapsed_ms = elapsed;
                 stats.dropped_frames += dropped;
                 stats
             })
@@ -189,6 +257,15 @@ impl StudioEngine {
         let scene = lock(&self.scene);
         let output = &scene.output;
         OutputStatus {
+            recording_paused: output.recording.encoder.is_some()
+                && output.recording.started.is_none(),
+            replay_buffer_active: output.replay,
+            active_encoder: output
+                .streaming
+                .encoder
+                .as_ref()
+                .or(output.recording.encoder.as_ref())
+                .map_or(scene.project.output.encoder, |e| e.config().encoder),
             recording: output.recording.snapshot(),
             streaming: output.streaming.snapshot(),
             recording_error: output.recording.error.clone(),
@@ -207,7 +284,7 @@ impl StudioEngine {
         vertical: bool,
         marker_id: Option<&str>,
     ) -> StudioResult<ExportInfo> {
-        require_mp4(&path)?;
+        require_format(&path, RecordFormat::Mp4)?;
         let path = std::path::absolute(path).map_err(err)?;
         let _worker = lock(&self.worker);
         let (ring, config) = {
@@ -264,23 +341,17 @@ impl StudioEngine {
     pub fn get_system_capabilities(&self) -> SystemCapabilities {
         let ffmpeg_available = tool_available("ffmpeg");
         let ffprobe_available = tool_available("ffprobe");
-        let x264 = ffmpeg_available
-            && Command::new("ffmpeg")
-                .args(["-hide_banner", "-encoders"])
-                .output()
-                .is_ok_and(|output| {
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout)
-                            .lines()
-                            .any(|line| line.split_whitespace().nth(1) == Some("libx264"))
-                });
+        let available_encoders = flat_output::detect_available_encoders("ffmpeg");
+        let supported = cfg!(unix) && ffmpeg_available && !available_encoders.is_empty();
         SystemCapabilities {
+            available_encoders,
             os: std::env::consts::OS,
+            whisper_cli_available: crate::whisper::detect_whisper_cli().is_some(),
             ffmpeg_available,
             ffprobe_available,
-            recording_available: cfg!(unix) && x264,
-            streaming_available: cfg!(unix) && x264,
-            video_sources: ["screen-0", "camera-0", "color-bars"],
+            recording_available: supported,
+            streaming_available: supported,
+            video_sources: self.video_specs(),
             audio_buses: ["monitor", "stream", "record"],
             capture: lock(&self.scene).capture_status(),
         }
@@ -289,6 +360,8 @@ impl StudioEngine {
 
 impl Drop for StudioEngine {
     fn drop(&mut self) {
+        self.stop_whisper_subtitles();
+        let _ = self.stop_replay_buffer();
         let _ = self.stop_recording();
         let _ = self.stop_streaming();
     }
@@ -296,12 +369,6 @@ impl Drop for StudioEngine {
 
 impl OutputPipeline {
     pub(crate) fn config(config: &OutputConfig) -> StudioResult<FfmpegConfig> {
-        if !matches!(
-            config.encoder,
-            VideoEncoderKind::Auto | VideoEncoderKind::X264
-        ) {
-            return Err("The FFmpeg output pipeline supports Auto and X264 encoders".into());
-        }
         // レンダラー(flat-render)と同じ上限。超える設定で開始すると最初のフレームで止まるので開始前に拒否する
         if !flat_core::canvas_size_supported(config.width, config.height) {
             return Err(format!(
@@ -318,7 +385,7 @@ impl OutputPipeline {
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.recording.encoder.is_some() || self.streaming.encoder.is_some()
+        self.replay || self.recording.encoder.is_some() || self.streaming.encoder.is_some()
     }
 
     pub(crate) fn mark(&mut self, id: &str) {
@@ -327,8 +394,8 @@ impl OutputPipeline {
         }
     }
 
-    fn prepare_highlight(&mut self, config: &FfmpegConfig) {
-        let frames = HIGHLIGHT_SECONDS as usize * config.fps as usize;
+    fn prepare_highlight(&mut self, config: &FfmpegConfig, seconds: u32) {
+        let frames = seconds as usize * config.fps as usize;
         let audio_bytes_per_frame = config.sample_rate.div_ceil(config.fps) as usize
             * config.channels as usize
             * size_of::<f32>()
@@ -348,7 +415,8 @@ impl OutputPipeline {
         let size = (even(config.width), even(config.height));
         if self.highlight_size == size
             && self.highlight.as_ref().is_some_and(|ring| {
-                ring.fps() == config.fps
+                ring.capacity_frames() == frames
+                    && ring.fps() == config.fps
                     && ring.sample_rate() == config.sample_rate
                     && ring.channels() == config.channels
             })
@@ -357,7 +425,7 @@ impl OutputPipeline {
         }
         self.highlight_size = size;
         self.highlight = Some(HighlightRingBuffer::new(
-            HIGHLIGHT_SECONDS,
+            seconds as f32,
             config.fps,
             config.sample_rate,
             config.channels,
@@ -398,14 +466,19 @@ impl OutputPipeline {
 impl Sink {
     fn snapshot(&self) -> OutputStats {
         let mut stats = self.stats.clone();
-        if let Some(started) = self.started.filter(|_| stats.live) {
-            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+        if stats.live {
+            stats.elapsed_ms = (self.accumulated
+                + self.started.map_or(Duration::ZERO, |t| t.elapsed()))
+            .as_millis() as u64;
             stats.dropped_frames = stats.dropped_frames.saturating_add(self.dropped);
         }
         stats
     }
 
     fn write(&mut self, frame: &Frame, audio: &[f32]) {
+        if self.started.is_none() {
+            return;
+        }
         if let Some(encoder) = &mut self.encoder {
             match encoder.write_realtime_frame(frame, audio) {
                 Ok(()) => self.stats = encoder.stats().clone(),
@@ -417,8 +490,8 @@ impl Sink {
     fn fail(&mut self, error: String) {
         self.encoder.take();
         self.error = Some(error);
-        self.stats.dropped_frames += self.dropped;
-        self.stats.finish();
+        self.stats = self.snapshot();
+        self.stats.live = false;
     }
 }
 
@@ -437,7 +510,7 @@ impl StudioState {
         let samples = config.audio_sample_rate + self.output.audio_remainder;
         let frames = (samples / config.fps) as usize;
         self.output.audio_remainder = samples % config.fps;
-        let result = self.render(size).and_then(|(frame, _)| {
+        let result = self.render_program(size).and_then(|(frame, _)| {
             let audio = self.mix(frames)?;
             self.output.send(frame, audio)
         });
@@ -469,7 +542,7 @@ impl Worker {
                         let missed = (started.elapsed().as_nanos() / interval.as_nanos()) as u64;
                         for mode in [Mode::Recording, Mode::Streaming] {
                             let sink = scene.output.sink_mut(mode);
-                            if sink.encoder.is_some() {
+                            if sink.encoder.is_some() && sink.started.is_some() {
                                 sink.dropped += missed;
                             }
                         }
@@ -491,16 +564,21 @@ impl Worker {
     }
 }
 
-
-fn require_mp4(path: &std::path::Path) -> StudioResult<()> {
+fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<()> {
+    let extension = match format {
+        RecordFormat::Mp4 => "mp4",
+        RecordFormat::Mkv => "mkv",
+        RecordFormat::Webm => "webm",
+        RecordFormat::Flv => "flv",
+    };
     if path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
     {
         Ok(())
     } else {
-        Err("Select an output path ending in .mp4".into())
+        Err(format!("Select an output path ending in .{extension}"))
     }
 }
 
@@ -518,6 +596,57 @@ mod tests {
     use super::*;
     use flat_core::HighlightMarker;
 
+    #[cfg(unix)]
+    #[test]
+    fn standalone_replay_and_pause_are_independent() {
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        engine
+            .update_output_config(OutputConfig {
+                width: 160,
+                height: 90,
+                fps: 10,
+                encoder: VideoEncoderKind::X264,
+                replay_buffer_seconds: 5,
+                record_format: RecordFormat::Mkv,
+                ..Default::default()
+            })
+            .unwrap();
+        engine.start_replay_buffer().unwrap();
+        lock(&engine.scene).output_tick();
+        assert!(engine.get_output_stats().replay_buffer_active);
+        assert_eq!(
+            lock(&engine.scene)
+                .output
+                .highlight
+                .as_ref()
+                .unwrap()
+                .capacity_frames(),
+            50
+        );
+        engine
+            .export_highlight_clip(dir.path().join("clip.mp4"), false, None)
+            .unwrap();
+        assert!(engine
+            .start_recording(Some(dir.path().join("wrong.mp4")))
+            .is_err());
+        engine
+            .start_recording(Some(dir.path().join("test.mkv")))
+            .unwrap();
+        engine.pause_recording().unwrap();
+        let paused = engine.get_output_stats();
+        assert!(paused.recording_paused);
+        thread::sleep(Duration::from_millis(10));
+        lock(&engine.scene).output_tick();
+        assert_eq!(paused.recording, engine.get_output_stats().recording);
+        engine.resume_recording().unwrap();
+        lock(&engine.scene).output_tick();
+        assert!(engine.stop_recording().unwrap().video_frames > paused.recording.video_frames);
+        assert!(engine.get_output_stats().replay_buffer_active);
+        engine.stop_replay_buffer().unwrap();
+        assert!(lock(&engine.worker).is_none());
+    }
+
     #[test]
     fn output_size_limit_matches_renderer() {
         let with_size = |width: u32, height: u32| OutputConfig {
@@ -526,7 +655,13 @@ mod tests {
             ..OutputConfig::default()
         };
         // 8K を超える設定は開始前に拒否する(向きは問わない)
-        for (w, h) in [(8192, 4320), (4320, 8192), (7682, 2), (2, 7682), (4322, 4322)] {
+        for (w, h) in [
+            (8192, 4320),
+            (4320, 8192),
+            (7682, 2),
+            (2, 7682),
+            (4322, 4322),
+        ] {
             assert!(OutputPipeline::config(&with_size(w, h)).is_err(), "{w}x{h}");
             assert!(!flat_render::canvas_size_supported(w, h), "{w}x{h}");
         }
@@ -559,7 +694,7 @@ mod tests {
         {
             let mut scene = lock(&engine.scene);
             let output = &mut scene.output;
-            output.prepare_highlight(&config);
+            output.prepare_highlight(&config, 15);
             let full_size = Frame::filled(config.width, config.height, fill);
             output.send(full_size, audio.clone()).unwrap();
             let (width, height) = output.highlight_size;

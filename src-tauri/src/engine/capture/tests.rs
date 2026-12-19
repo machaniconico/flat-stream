@@ -1,6 +1,8 @@
 use super::*;
 use crate::engine::StudioEngine;
-use flat_core::{BusRouting, Easing, Layer, LayerKind, MagicMoveTransition, Project, Slide, Transform};
+use flat_core::{
+    BusRouting, Easing, Layer, LayerKind, MagicMoveTransition, Project, Slide, Transform,
+};
 
 #[test]
 fn chooses_default_and_explicit_devices_but_leaves_virtual_ids_alone() {
@@ -9,6 +11,7 @@ fn chooses_default_and_explicit_devices_but_leaves_virtual_ids_alone() {
         display: Some(":17".into()),
         default_camera: true,
         pulse: true,
+        windows: false,
         ffmpeg: None,
     };
     assert!(matches!(
@@ -169,7 +172,13 @@ exec sleep 60
     ];
     engine.replace_project(project).unwrap();
 
-    let render_pixel = || lock(&engine.scene).render((64, 36)).unwrap().0.pixel(16, 18);
+    let render_pixel = || {
+        lock(&engine.scene)
+            .render((64, 36))
+            .unwrap()
+            .0
+            .pixel(16, 18)
+    };
     let screen_mode = || {
         engine
             .get_output_stats()
@@ -268,6 +277,7 @@ while [ ! -e "$0.stop" ]; do sleep 0.01; done
         display: Some(":42".into()),
         default_camera: true,
         pulse: true,
+        windows: false,
         ffmpeg: Some(ffmpeg.to_str().unwrap().into()),
     });
     let mut project = Project::default();
@@ -341,4 +351,223 @@ while [ ! -e "$0.stop" ]; do sleep 0.01; done
     for bus in AudioBus::ALL {
         assert!(mixed.bus(bus).iter().all(|sample| *sample == 0.0));
     }
+}
+
+#[test]
+fn explicit_audio_routes_override_ids_and_respect_platforms() {
+    let linux = CaptureDevices {
+        linux: true,
+        ..Default::default()
+    };
+    let windows = CaptureDevices {
+        windows: true,
+        ..Default::default()
+    };
+    let mut source = AudioSourceConfig::new("pulse:old", "Player");
+    source.kind = AudioSourceKind::Application;
+    for (spec, driver, device) in [
+        ("pulse:desk.monitor", "pulse", "desk.monitor"),
+        ("pulse:sink-input:17", "pulse", "@DEFAULT_MONITOR@"),
+        ("pipewire:52", "pulse", "@DEFAULT_MONITOR@"),
+        ("alsa:hw:0,1", "alsa", "hw:0,1"),
+    ] {
+        source.device_spec = Some(spec.into());
+        assert_eq!(linux.audio_device(&source), Some((driver, device.into())));
+        assert_eq!(windows.audio_device(&source), None);
+    }
+    source.device_spec = Some("dshow:audio=マイク (USB)".into());
+    assert_eq!(
+        windows.audio_device(&source),
+        Some(("dshow", "audio=マイク (USB)".into()))
+    );
+    assert_eq!(linux.audio_device(&source), None);
+    source.kind = AudioSourceKind::Microphone;
+    source.device_spec = Some("pipewire:42".into());
+    assert_eq!(
+        linux.audio_device_with(&source, |id| {
+            assert_eq!(id, 42);
+            Some("alsa_input.usb".into())
+        }),
+        Some(("pulse", "alsa_input.usb".into()))
+    );
+    assert_eq!(linux.audio_device_with(&source, |_| None), None);
+    source.device_spec = None;
+    assert_eq!(linux.audio_device(&source), Some(("pulse", "old".into())));
+    source.id = "dshow:audio=Stereo Mix".into();
+    assert_eq!(
+        windows.audio_device(&source),
+        Some(("dshow", "audio=Stereo Mix".into()))
+    );
+}
+
+#[test]
+fn invalid_routes_never_fall_through_to_a_default_or_id() {
+    let devices = CaptureDevices {
+        linux: true,
+        windows: true,
+        pulse: true,
+        ..Default::default()
+    };
+    let mut source = AudioSourceConfig::new("pulse:valid", "Mic");
+    source.kind = AudioSourceKind::Microphone;
+    for spec in [
+        "",
+        "-i",
+        "pulse:",
+        "pulse:-evil",
+        "pulse: -evil",
+        "pulse:bad\nname",
+        "pulse:sink-input:",
+        "pulse:sink-input:+1",
+        "pulse:sink-input:2:3",
+        "alsa:-f",
+        "alsa:hw\0",
+        "pipewire:",
+        "pipewire:４",
+        "pipewire:2.2",
+        "pipewire:4294967296",
+        "dshow:video=camera",
+        "dshow:audio=",
+        "dshow:audio=-evil",
+        "dshow:audio=mic:video=camera",
+        "dshow:audio=mic\r",
+        "lavfi:sine",
+        "unknown",
+    ] {
+        source.device_spec = Some(spec.into());
+        assert_eq!(devices.audio_device(&source), None, "{spec:?}");
+    }
+    source.device_spec = None;
+    for id in ["-i", "pulse:-evil", "bad\tinput", "alsa:-f"] {
+        source.id = id.into();
+        assert_eq!(devices.audio_device(&source), None);
+    }
+}
+
+#[test]
+fn changing_only_the_application_device_replaces_the_input_and_falls_back_to_silence() {
+    let engine = StudioEngine::with_capture_devices(CaptureDevices {
+        linux: true,
+        ffmpeg: Some("flat-stream-nonexistent-ffmpeg".into()),
+        ..Default::default()
+    });
+    engine.replace_project(Project::default()).unwrap();
+    let mut source = AudioSourceConfig::new("app", "Player");
+    source.kind = AudioSourceKind::Application;
+    engine.add_audio_source(source.clone()).unwrap();
+    assert_eq!(
+        lock(&engine.scene).audio_sources["app"].mode(),
+        CaptureMode::Virtual
+    );
+    source.device_spec = Some("pulse:sink-input:24".into());
+    engine.update_audio_source(source).unwrap();
+    let mut scene = lock(&engine.scene);
+    assert_eq!(
+        scene.audio_sources["app"].device,
+        Some(("pulse", "@DEFAULT_MONITOR@".into()))
+    );
+    let mixed = scene.mix(480).unwrap();
+    assert_eq!(scene.audio_sources["app"].mode(), CaptureMode::Fallback);
+    assert!(mixed
+        .bus(flat_audio::AudioBus::Stream)
+        .iter()
+        .all(|&s| s == 0.0));
+}
+
+#[test]
+fn legacy_project_audio_round_trips_without_device_spec_and_new_specs_are_sanitized() {
+    let mut project =
+        Project::from_json(r#"{"audio_sources":[{"id":"mic","name":"Mic","kind":"microphone"}]}"#)
+            .unwrap();
+    let mut expected = AudioSourceConfig::new("mic", "Mic");
+    expected.kind = AudioSourceKind::Microphone;
+    assert_eq!(project.audio_sources, [expected]);
+    assert!(!project.to_json().unwrap().contains("device_spec"));
+    project.audio_sources[0].device_spec = Some("  pulse:マイ\0ク\n  ".into());
+    let cleaned = Project::from_json(&project.to_json().unwrap()).unwrap();
+    assert_eq!(
+        cleaned.audio_sources[0].device_spec.as_deref(),
+        Some("pulse:マイク")
+    );
+    project.audio_sources[0].device_spec = Some(" \r\t ".into());
+    project.sanitize();
+    assert_eq!(project.audio_sources[0].device_spec, None);
+}
+
+#[test]
+fn enumerated_regions_and_window_ids_use_local_display() {
+    let devices = CaptureDevices {
+        linux: true,
+        display: Some(":0".into()),
+        ..CaptureDevices::default()
+    };
+    assert!(matches!(
+        devices.video_device(VideoKind::Screen, "x11grab:1920x1080+1200+0"),
+        Some(FfmpegCaptureKind::Monitor { x: 1200, width: 1920, .. })
+    ));
+    assert!(matches!(
+        devices.video_device(VideoKind::Window, "window:0x12"),
+        Some(FfmpegCaptureKind::Window { id: 18, .. })
+    ));
+    assert!(devices.video_device(VideoKind::Window, "window:0x12;bad").is_none());
+}
+
+#[test]
+fn paused_or_deleted_media_drops_capture_immediately() {
+    let engine = StudioEngine::new();
+    let project = engine.get_project();
+    let slide = &project.slides[0].id;
+    let layer = |playing| Layer::new("clip", "clip", LayerKind::Media {
+        path: "missing.mp4".into(),
+        looping: true,
+        playing,
+        muted: false,
+        volume: 1.0,
+    });
+    engine.add_layer(slide, layer(true)).unwrap();
+    let render = || {
+        let mut scene = lock(&engine.scene);
+        scene.render((64, 36)).unwrap();
+        assert_eq!(scene.capture_status().media["clip"], CaptureMode::Fallback);
+    };
+    render();
+    engine.update_layer(slide, layer(false)).unwrap();
+    assert!(engine.get_output_stats().capture.media.is_empty());
+    engine.update_layer(slide, layer(true)).unwrap();
+    render();
+    engine.delete_layer(slide, "clip").unwrap();
+    assert!(engine.get_output_stats().capture.media.is_empty());
+}
+
+#[test]
+fn outgoing_media_keeps_its_input_until_the_transition_ends() {
+    let engine = StudioEngine::new();
+    let clip = Layer::new("clip", "clip", LayerKind::Media {
+        path: "test.mp4".into(),
+        looping: true,
+        playing: true,
+        muted: false,
+        volume: 1.0,
+    });
+    let project = Project {
+        slides: vec![
+            Slide::new("a", "A").with_layers(vec![clip]),
+            Slide::new("b", "B").with_transition(MagicMoveTransition::new(5000, Easing::Linear)),
+        ],
+        ..Project::default()
+    };
+    engine.replace_project(project).unwrap();
+    {
+        let mut scene = lock(&engine.scene);
+        scene.render((64, 36)).unwrap();
+        // Mark the fallback so a freshly created input cannot pass this check.
+        scene.media_sources.get_mut("clip").unwrap().input.fallback_mode = CaptureMode::Virtual;
+    }
+    engine.select_slide("b").unwrap();
+    let mut scene = lock(&engine.scene);
+    scene.render((64, 36)).unwrap();
+    assert_eq!(scene.capture_status().media["clip"], CaptureMode::Virtual);
+    scene.transition = None;
+    scene.render((64, 36)).unwrap();
+    assert!(scene.capture_status().media.is_empty());
 }

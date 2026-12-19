@@ -249,8 +249,14 @@ impl AudioMixer {
         if source.dsp.sample_rate() != sample_rate {
             source.dsp = DspChain::new(sample_rate);
         }
+        // Never queue muted microphone samples for playback after unmuting.
+        if source.config.muted {
+            source.dsp.reset();
+            source.meter.reset();
+            return Ok(vec![0.0; input.len()]);
+        }
         let gain = db_to_linear(source.config.gain_db);
-        let gained: Vec<f32> = input
+        let mut gained: Vec<f32> = input
             .iter()
             .map(|s| {
                 if s.is_finite() {
@@ -260,15 +266,23 @@ impl AudioMixer {
                 }
             })
             .collect();
-        let processed = source.dsp.process(
+        source.dsp.prepare(&mut gained, &source.config, self.channels);
+        let mut processed = source.dsp.process(
             &gained,
             source.config.dsp_preset,
             source.config.noise_gate_db,
             source.config.limiter_enabled,
         );
-        if source.config.muted {
-            source.meter.update(&[]);
-            return Ok(vec![0.0; processed.len()]);
+        if self.channels == 2 && (source.config.mono_downmix || source.config.balance != 0.0) {
+            let pan = source.config.balance.clamp(-1.0, 1.0);
+            for pair in processed.chunks_exact_mut(2) {
+                if source.config.mono_downmix {
+                    let mono = (pair[0] + pair[1]) * 0.5;
+                    pair.fill(mono);
+                }
+                pair[0] *= 1.0 - pan.max(0.0);
+                pair[1] *= 1.0 + pan.min(0.0);
+            }
         }
         source.meter.update(&processed);
         Ok(processed)
@@ -397,6 +411,70 @@ mod tests {
             limiter_enabled: true,
             noise_gate_db: -60.0,
             ..AudioSourceConfig::default()
+        }
+    }
+
+    #[test]
+    fn delay_spans_blocks_and_resets_on_negative_offset() {
+        let mut mixer = AudioMixer::new(8000, 2);
+        let mut mic = config("mic", DspPreset::Off);
+        mic.sync_offset_ms = 1;
+        mixer.add_source(mic).unwrap();
+        assert_eq!(mixer.process_source("mic", &[0.5; 10]).unwrap(), [0.0; 10]);
+        let next = mixer.process_source("mic", &[0.0; 10]).unwrap();
+        assert_eq!(next, [0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5]);
+        mixer.source_mut("mic").unwrap().config.sync_offset_ms = -10;
+        assert_eq!(mixer.process_source("mic", &[0.25; 2]).unwrap(), [0.25; 2]);
+    }
+
+    #[test]
+    fn mute_discards_buffered_and_muted_audio() {
+        let mut mixer = AudioMixer::new(8000, 1);
+        let mut mic = config("mic", DspPreset::Off);
+        mic.sync_offset_ms = 1;
+        mixer.add_source(mic).unwrap();
+        mixer.process_source("mic", &[0.5; 8]).unwrap();
+        mixer.set_muted("mic", true).unwrap();
+        mixer.process_source("mic", &[0.5; 4]).unwrap();
+        mixer.set_muted("mic", false).unwrap();
+        assert_eq!(mixer.process_source("mic", &[0.0; 8]).unwrap(), [0.0; 8]);
+    }
+
+    #[test]
+    fn stereo_downmix_and_balance() {
+        let mut mixer = AudioMixer::new(48000, 2);
+        mixer.add_source(config("mic", DspPreset::Off)).unwrap();
+        for (mono, pan, expected) in [
+            (false, -1., [0.5, 0.]), (false, 1., [0., 0.25]),
+            (true, 0., [0.375; 2]), (true, 1., [0., 0.375]),
+        ] {
+            let source = mixer.source_mut("mic").unwrap();
+            source.config.mono_downmix = mono;
+            source.config.balance = pan;
+            assert_eq!(mixer.mix(&[("mic", &[0.5, 0.25])]).unwrap().stream, expected);
+        }
+    }
+
+    #[test]
+    fn eq_response_is_channel_independent_and_finite() {
+        for (hz, gains) in [
+            (30., [6., 0., 0.]),
+            (1000., [0., 6., 0.]),
+            (16000., [0., 0., 6.]),
+        ] {
+            let mut mixer = AudioMixer::new(48000, 2);
+            let mut mic = config("mic", DspPreset::Off);
+            [mic.eq_low_db, mic.eq_mid_db, mic.eq_high_db] = gains;
+            mixer.add_source(mic).unwrap();
+            let input: Vec<_> = (0..9600).flat_map(|i| [
+                0.1 * (std::f32::consts::TAU * hz * i as f32 / 48000.).sin(), 0.
+            ]).collect();
+            mixer.process_source("mic", &[f32::NAN, f32::INFINITY]).unwrap();
+            let out = mixer.process_source("mic", &input).unwrap();
+            assert!(out.iter().all(|x| x.is_finite()));
+            assert!(out.iter().skip(1).step_by(2).all(|x| *x == 0.));
+            let boost = crate::dsp::rms_db(&out[9600..]) - crate::dsp::rms_db(&input[9600..]);
+            assert!((boost - 6.).abs() < 0.3, "{hz}: {boost}");
         }
     }
 

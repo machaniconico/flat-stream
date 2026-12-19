@@ -1,10 +1,14 @@
-// ブラウザ版の Instant Replay。直近 15 秒を 10fps・480x270 で保持し、WebM に再エンコードする(映像のみ)。
+// ブラウザ版の Instant Replay。設定した秒数を 10fps・最大480x270 で保持し、WebM に再エンコードする(映像のみ)。
 import type { ClipSink } from "./browserEngine";
 
 export const CLIP_FPS = 10;
 export const CLIP_WIDTH = 480;
 export const CLIP_HEIGHT = 270;
-const CAPACITY = CLIP_FPS * 15;
+
+export function clipPath(vertical: boolean, file = "") {
+  const stem = file.trim().replace(/\.(mp4|webm)$/i, "") || `highlight-${Date.now()}`;
+  return `${stem}-${vertical ? "short" : "wide"}.mp4`;
+}
 
 interface ClipFrame {
   at: number;
@@ -14,11 +18,14 @@ interface ClipFrame {
 const frames: ClipFrame[] = [];
 
 /** 次に描き込む canvas を返す。満杯なら最古のものを再利用する */
-export function nextClipFrame(at: number): HTMLCanvasElement {
+export function nextClipFrame(at: number, seconds: number): HTMLCanvasElement {
+  const capacity = CLIP_FPS * seconds;
+  const scale = Math.min(1, Math.sqrt((128 * 1024 * 1024) / (capacity * CLIP_WIDTH * CLIP_HEIGHT * 4)));
+  while (frames.length > capacity) frames.shift();
   const canvas =
-    frames.length >= CAPACITY ? frames.shift()!.canvas : document.createElement("canvas");
-  canvas.width = CLIP_WIDTH;
-  canvas.height = CLIP_HEIGHT;
+    frames.length >= capacity ? frames.shift()!.canvas : document.createElement("canvas");
+  canvas.width = Math.floor(CLIP_WIDTH * scale / 2) * 2;
+  canvas.height = Math.floor(CLIP_HEIGHT * scale / 2) * 2;
   frames.push({ at, canvas });
   return canvas;
 }
@@ -41,22 +48,23 @@ export const browserClipSink: ClipSink = {
     const selected = frames.filter((f) => f.at <= endAt && f.at >= endAt - durationMs);
     if (selected.length === 0) return null;
     if (typeof MediaRecorder === "undefined") throw "This browser cannot encode video clips";
-    const width = vertical ? 270 : CLIP_WIDTH;
-    const height = vertical ? 480 : CLIP_HEIGHT;
+    const size = selected[0]!.canvas;
+    const width = vertical ? size.height : size.width;
+    const height = vertical ? size.width : size.height;
     // 書き出し中もバッファは回り続けるので、先に複製する
     const stills = selected.map((frame) => {
       const copy = document.createElement("canvas");
       copy.width = width;
       copy.height = height;
-      const scale = Math.max(width / CLIP_WIDTH, height / CLIP_HEIGHT);
+      const scale = Math.max(width / frame.canvas.width, height / frame.canvas.height);
       copy
         .getContext("2d")
         ?.drawImage(
           frame.canvas,
-          (width - CLIP_WIDTH * scale) / 2,
-          (height - CLIP_HEIGHT * scale) / 2,
-          CLIP_WIDTH * scale,
-          CLIP_HEIGHT * scale,
+          (width - frame.canvas.width * scale) / 2,
+          (height - frame.canvas.height * scale) / 2,
+          frame.canvas.width * scale,
+          frame.canvas.height * scale,
         );
       return copy;
     });

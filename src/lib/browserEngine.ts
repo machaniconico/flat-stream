@@ -1,17 +1,26 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
 import { defaultAudioSource, presetProject } from "./presets";
-import { clampCanvasSize, parseProject } from "./projectJson";
-import { clamp, finiteOr, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
+import { assertUniqueFilterIds, clampCanvasSize, parseOutput, parseProject } from "./projectJson";
+import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
+  AudioCaptureTarget,
+  VideoCaptureTarget,
   AudioSourceConfig,
   CaptureStatus,
+  ChatConnectConfig,
+  ChatStatus,
   CommentItem,
   ExportInfo,
+  LiveSubtitleState,
   MeterReading,
   OutputStats,
   Project,
+  Slide,
+  StudioModeState,
+  WhisperConfig,
+  WhisperStatus,
 } from "./types";
 
 export interface ClipSink {
@@ -25,7 +34,16 @@ export interface ClipSink {
 }
 
 const SILENCE_DB = -96;
-const HIGHLIGHT_SECONDS = 15;
+export function validStreamUrl(input: string) {
+  if (/[\s\p{Cc}#]/u.test(input)) return false;
+  const match = /^(?:rtmps?|srt):\/\/([a-z0-9._-]+|\[[\da-f:]+\])(?::(\d+))?(?:[/?].*)?$/i.exec(input);
+  if (!match || (match[2] && !(Number(match[2]) > 0 && Number(match[2]) <= 65535))) return false;
+  try {
+    return Boolean(new URL(input).hostname);
+  } catch {
+    return false;
+  }
+}
 
 const SAMPLE_COMMENTS: [string, string, string][] = [
   ["youtube", "みなと", "今の切り返し、すごすぎる！"],
@@ -37,6 +55,62 @@ const SAMPLE_COMMENTS: [string, string, string][] = [
 ];
 
 const clone = <T>(value: T): T => structuredClone(value);
+
+/** ブラウザ単体でも音声入力の割り当てを試せるデモ対象 */
+const VIDEO_TARGETS: VideoCaptureTarget[] = [
+  { id: "screen-0", sourceSpec: "screen-0", kind: "screen", name: "仮想画面", width: null, height: null },
+  { id: "camera-0", sourceSpec: "camera-0", kind: "camera", name: "仮想カメラ", width: null, height: null },
+  { id: "color-bars", sourceSpec: "color-bars", kind: "screen", name: "カラーバー", width: null, height: null },
+  { id: "window-0", sourceSpec: "window-0", kind: "window", name: "仮想ウィンドウ", width: 1280, height: 720 },
+];
+
+const DEMO_TARGETS: AudioCaptureTarget[] = (
+  [
+    ["discord", "Discord", "application", "Discord"],
+    ["game-audio", "Game Audio", "system_audio", null],
+    ["usb-mic", "USB Mic", "microphone", null],
+  ] as const
+).map(([slug, name, kind, appName]) => ({
+  id: `virtual:${slug}`,
+  name,
+  kind,
+  backend: "virtual",
+  deviceSpec: `virtual:${slug}`,
+  appName,
+  pid: null,
+}));
+
+// 以下の検証とエラー文言は chat.rs / whisper.rs の validate に合わせる
+const validateChat = ({ platform, target: raw, apiKey }: ChatConnectConfig): string => {
+  if (/\p{Cc}/u.test(raw)) throw "Invalid chat target";
+  const target = raw.trim();
+  if (platform === "twitch") {
+    const channel = target.replace(/^#/, "").trim();
+    if (!/^[A-Za-z0-9_]{1,32}$/.test(channel)) throw "Invalid Twitch channel";
+    return channel.toLowerCase();
+  }
+  if (!/^[A-Za-z0-9_-]{3,128}$/.test(target)) throw "Invalid YouTube video or chat ID";
+  if (!apiKey?.trim() || /\p{Cc}/u.test(apiKey)) throw "A valid YouTube API key is required";
+  return target;
+};
+
+const isLoopbackUrl = (url: string) => {
+  const port = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d+)(?:\/|$)/.exec(url)?.[1];
+  return !/[\\#\s\p{Cc}]/u.test(url) && Number(port) >= 1 && Number(port) <= 65535;
+};
+
+const validateWhisper = (config: WhisperConfig) => {
+  if (!/^[A-Za-z]{2,8}$/.test(config.language)) throw "Invalid Whisper language";
+  if (!Number.isFinite(config.segmentSeconds) || !Number.isFinite(config.vadThresholdDb)) {
+    throw "Invalid Whisper audio settings";
+  }
+  if (config.mode === "cli") {
+    const model = config.modelPath ?? "";
+    if (!model.trim() || /\p{Cc}/u.test(model)) throw "Whisper requires an existing model file";
+  } else if (!isLoopbackUrl(config.serverUrl ?? "")) {
+    throw "Whisper requires a loopback HTTP URL with a port";
+  }
+};
 
 /** 幅・高さを正の整数にしてから projectJson と同じ clampCanvasSize で出力上限へ丸める */
 const withCanvasSize = <T extends { width: number; height: number }>(spec: T): T => {
@@ -66,23 +140,67 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const now = options.now ?? (() => Date.now());
   const started = now();
   let project: Project = presetProject("game_stream");
+  let selected = project.slides[0];
+  let studioMode = false;
+  let program: Slide | null = null;
+  let transitionEnd = 0;
+  const snapshotProgram = (duration = 0) => {
+    transitionEnd = duration && program ? now() + duration : 0;
+    program = studioMode && selected ? clone(selected) : null;
+  };
+  const modeState = (): StudioModeState => ({
+    enabled: studioMode,
+    programSlideId: program?.id ?? "",
+    programSlide: clone(program),
+    transitioning: transitionEnd > now(),
+  });
   let activeTopic: string | null = null;
   let subtitleEnabled = true;
+  // engine.rs の scene.subtitle と同じ。起動直後は slide、読込時は最後の字幕、push で live、clear で cleared
+  let liveSubtitle: LiveSubtitleState = { state: "slide" };
   let nextComment = 0;
   let outputSince: number | null = null;
   let bufferedMs = 0;
+  let lastCapture = 0;
   const marks = new Map<string, number>();
+  // チャット接続と文字起こしはプロジェクトに属さないので、切替後も保つ
+  let chat: ChatStatus = {
+    connected: false,
+    platform: null,
+    target: null,
+    receivedCount: 0,
+    lastError: null,
+  };
+  let whisper: WhisperStatus = {
+    running: false,
+    mode: null,
+    language: "",
+    lastTranscript: null,
+    segmentsProcessed: 0,
+    lastError: null,
+    cliAvailable: false,
+  };
   type Sink = { stats: OutputStats; startedAt: number };
   const sinks: { recording: Sink; streaming: Sink } = {
     recording: { stats: emptyStats(), startedAt: 0 },
     streaming: { stats: emptyStats(), startedAt: 0 },
   };
 
-  const active = () => sinks.recording.stats.live || sinks.streaming.stats.live;
+  const whisperStatus = (): WhisperStatus => clone({ ...whisper, liveSubtitle });
+
+  let replayBufferActive = false;
+  let pausedAt: number | null = null;
+  const active = () => replayBufferActive || sinks.recording.stats.live || sinks.streaming.stats.live;
 
   const captureStatus = (): CaptureStatus => {
     const layers = project.slides.flatMap((slide) => slide.layers);
     return {
+      window: Object.fromEntries(layers.flatMap(({ kind }) =>
+        kind.kind === "window" && kind.source_id ? [[kind.source_id, "virtual"]] : [],
+      )),
+      media: Object.fromEntries(layers.flatMap(({ id, kind, transform }) =>
+        kind.kind === "media" && kind.playing && kind.path && transform.visible ? [[id, "virtual"]] : [],
+      )),
       screen: Object.fromEntries(layers.flatMap(({ kind }) =>
         kind.kind === "screen" ? [[kind.source_id, "virtual"]] : [],
       )),
@@ -111,8 +229,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const replaceProject = (next: Project) => {
     requireIdle();
     project = next;
+    selected = project.slides[0];
+    snapshotProgram();
     activeTopic = null;
     subtitleEnabled = true;
+    liveSubtitle = initialSubtitle(next);
     marks.clear();
     bufferedMs = 0;
     sinks.recording = { stats: emptyStats(), startedAt: 0 };
@@ -123,7 +244,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const snapshot = (sink: Sink): OutputStats => {
     const stats = { ...sink.stats };
     if (stats.live) {
-      const elapsed = Math.max(0, now() - sink.startedAt);
+      const elapsed = Math.max(0, (sink === sinks.recording ? pausedAt ?? now() : now()) - sink.startedAt);
       const frames = Math.floor((elapsed * project.output.fps) / 1000);
       stats.elapsed_ms = elapsed;
       stats.video_frames = frames;
@@ -149,16 +270,22 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     stats.live = false;
     sinks[mode] = { stats, startedAt: sinks[mode].startedAt };
     project.output[mode === "recording" ? "record_enabled" : "stream_enabled"] = false;
+    if (mode === "recording") pausedAt = null;
+    freezeBufferIfIdle();
+    return { ...stats };
+  };
+
+  const freezeBufferIfIdle = () => {
     if (!active() && outputSince !== null) {
-      bufferedMs = Math.min(HIGHLIGHT_SECONDS * 1000, bufferedMs + now() - outputSince);
+      bufferedMs = Math.min(project.output.replay_buffer_seconds * 1000, bufferedMs + now() - outputSince);
+      lastCapture = now();
       outputSince = null;
     }
-    return { ...stats };
   };
 
   const highlightSeconds = () =>
     Math.min(
-      HIGHLIGHT_SECONDS,
+      project.output.replay_buffer_seconds,
       (bufferedMs + (outputSince === null ? 0 : now() - outputSince)) / 1000,
     );
 
@@ -205,25 +332,60 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   return {
     backend: "browser",
+    getStudioMode: () => call(modeState),
+    setStudioMode: (enabled) =>
+      call(() => {
+        if (enabled !== studioMode) {
+          studioMode = enabled;
+          snapshotProgram();
+        }
+        return modeState();
+      }),
+    transitionToProgram: (durationMs, _easing) =>
+      call(() => {
+        // The canvas samples Magic Move locally using the same take options.
+        if (studioMode && selected) {
+          snapshotProgram(clamp(durationMs ?? selected.transition.duration_ms, 0, 60000));
+        }
+        return modeState();
+      }),
     getProject: () => call(() => clone(project)),
     applyPreset: (preset) => call(() => replaceProject(presetProject(preset))),
     exportProjectJson: () => call(() => JSON.stringify(project, null, 2)),
     importProjectJson: (json) => call(() => replaceProject(parseProject(json))),
-    selectSlide: (slideId) => call(() => clone(slideOf(slideId))),
+    selectSlide: (slideId) =>
+      call(() => {
+        selected = slideOf(slideId);
+        return clone(selected);
+      }),
+    replaceSlides: (slides, slideId) =>
+      call(() => {
+        const next = parseProject(JSON.stringify({ slides })).slides;
+        const target = next.find((s) => s.id === slideId);
+        if (!target && (next.length || slideId)) throw missing("slide", slideId);
+        project.slides = next;
+        selected = target;
+      }),
     addSlide: (slide) =>
       call(() => {
         if (project.slides.some((item) => item.id === slide.id)) throw duplicate("slide", slide.id);
-        const next = { ...clone(slide), layers: slide.layers.map(sanitizeLayer) };
-        if (new Set(next.layers.map((layer) => layer.id)).size !== next.layers.length) {
+        if (new Set(slide.layers.map((layer) => layer.id)).size !== slide.layers.length) {
           throw duplicate("layer", slide.id);
         }
+        for (const layer of slide.layers) {
+          assertUniqueFilterIds(layer.filters, layer.id);
+        }
+        const next = { ...clone(slide), layers: slide.layers.map(sanitizeLayer) };
         project.slides.push(next);
+        selected ??= next;
         return clone(next);
       }),
     deleteSlide: (slideId) =>
       call(() => {
-        slideOf(slideId);
-        project.slides = project.slides.filter((slide) => slide.id !== slideId);
+        const slide = slideOf(slideId);
+        const index = project.slides.indexOf(slide);
+        project.slides.splice(index, 1);
+        if (selected === slide) selected = project.slides[index] ?? project.slides[index - 1];
       }),
     updateTransition: (slideId, transition) =>
       call(() => {
@@ -238,6 +400,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       call(() => {
         const slide = slideOf(slideId);
         if (slide.layers.some((item) => item.id === layer.id)) throw duplicate("layer", layer.id);
+        assertUniqueFilterIds(layer.filters, layer.id);
         const next = sanitizeLayer(clone(layer));
         slide.layers.push(next);
         return clone(next);
@@ -247,6 +410,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const slide = slideOf(slideId);
         const index = slide.layers.findIndex((item) => item.id === layer.id);
         if (index < 0) throw missing("layer", layer.id);
+        assertUniqueFilterIds(layer.filters, layer.id);
         const next = sanitizeLayer(clone(layer));
         slide.layers[index] = next;
         return clone(next);
@@ -365,8 +529,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     exportHighlightClip: async (path, vertical, markerId) => {
       if (!/\.mp4$/i.test(path)) throw "Select an output path ending in .mp4";
       if (highlightSeconds() <= 0) throw "The highlight buffer has no captured frames";
-      let endAt = now();
-      let durationMs = HIGHLIGHT_SECONDS * 1000;
+      let endAt = active() ? now() : lastCapture;
+      let durationMs = project.output.replay_buffer_seconds * 1000;
       if (markerId !== null) {
         const marker = project.highlights.find((item) => item.id === markerId);
         if (!marker) throw missing("highlight", markerId);
@@ -394,9 +558,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const index = project.subtitles.findIndex((item) => item.id === entry.id);
         if (index < 0) project.subtitles.push(entry);
         else project.subtitles[index] = entry;
+        liveSubtitle = { state: "live", entry: clone(entry) };
         return clone(entry);
       }),
-    clearSubtitle: () => call(() => undefined),
+    clearSubtitle: () =>
+      call(() => {
+        liveSubtitle = { state: "cleared" };
+      }),
     toggleSubtitleOverlay: (enabled) =>
       call(() => {
         subtitleEnabled = enabled ?? !subtitleEnabled;
@@ -414,27 +582,49 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     updateOutputConfig: (config) =>
       call(() => {
         requireIdle();
-        project.output = { ...withCanvasSize(clone(config)), record_enabled: false, stream_enabled: false };
+        project.output = parseOutput({ ...config });
         return clone(project.output);
       }),
     startRecording: (path) =>
       call(() => {
-        if (!/\.mp4$/i.test(path ?? project.output.record_path)) {
-          throw "Select an output path ending in .mp4";
+        const extension = "." + project.output.record_format;
+        if (!(path ?? project.output.record_path).toLowerCase().endsWith(extension)) {
+          throw "Select an output path ending in " + extension;
         }
         return start("recording");
       }),
+    pauseRecording: () => call(() => {
+      if (!sinks.recording.stats.live) throw "Recording is not running";
+      pausedAt ??= now();
+    }),
+    resumeRecording: () => call(() => {
+      if (!sinks.recording.stats.live) throw "Recording is not running";
+      if (pausedAt !== null) sinks.recording.startedAt += now() - pausedAt;
+      pausedAt = null;
+    }),
+    startReplayBuffer: () => call(() => {
+      if (!active()) outputSince = now();
+      replayBufferActive = true;
+    }),
+    stopReplayBuffer: () => call(() => {
+      replayBufferActive = false;
+      freezeBufferIfIdle();
+    }),
     stopRecording: () => call(() => stop("recording")),
     startStreaming: (url) =>
       call(() => {
         const target = url ?? project.output.rtmp_url;
         if (!target) throw "An RTMP URL is required";
-        if (!/^rtmps?:\/\/[^\s/]+\/\S+$/i.test(target)) throw "Invalid RTMP URL";
+        if (!validStreamUrl(target)) throw "Invalid RTMP or SRT URL";
         return start("streaming");
       }),
     stopStreaming: () => call(() => stop("streaming")),
     getOutputStats: () =>
       call(() => ({
+        recordingPaused: pausedAt !== null,
+        replayBufferActive,
+        activeEncoder: project.output.encoder === "auto" && (sinks.streaming.stats.live || sinks.recording.stats.live)
+          ? "x264" : project.output.encoder,
         recording: snapshot(sinks.recording),
         streaming: snapshot(sinks.streaming),
         recordingError: null,
@@ -444,14 +634,58 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       })),
     getSystemCapabilities: () =>
       call(() => ({
+        availableEncoders: ["x264"],
         os: "browser",
+        whisperCliAvailable: false,
         ffmpegAvailable: false,
         ffprobeAvailable: false,
         recordingAvailable: true,
         streamingAvailable: true,
-        videoSources: ["screen-0", "camera-0", "color-bars"],
+        videoSources: VIDEO_TARGETS.map((target) => target.sourceSpec),
         audioBuses: ["monitor", "stream", "record"],
         capture: captureStatus(),
       })),
+    connectChat: (config) =>
+      call(() => {
+        // Rust と同じく、検証に失敗しても前の接続は切れる
+        chat = { ...chat, connected: false };
+        const target = validateChat(config);
+        chat = {
+          connected: true,
+          platform: config.platform,
+          target,
+          receivedCount: 0,
+          lastError: null,
+        };
+        return clone(chat);
+      }),
+    disconnectChat: () =>
+      call(() => {
+        chat = { ...chat, connected: false };
+        return clone(chat);
+      }),
+    getChatStatus: () => call(() => clone(chat)),
+    startWhisperSubtitles: (config) =>
+      call(() => {
+        validateWhisper(config);
+        whisper = {
+          ...whisper,
+          running: true,
+          mode: config.mode,
+          language: config.language,
+          lastTranscript: null,
+          segmentsProcessed: 0,
+          lastError: null,
+        };
+        return whisperStatus();
+      }),
+    stopWhisperSubtitles: () =>
+      call(() => {
+        whisper = { ...whisper, running: false };
+        return whisperStatus();
+      }),
+    getWhisperStatus: () => call(whisperStatus),
+    listVideoTargets: () => call(() => clone(VIDEO_TARGETS)),
+    listAudioTargets: () => call(() => clone(DEMO_TARGETS)),
   };
 }

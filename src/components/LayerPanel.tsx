@@ -1,10 +1,13 @@
 import {
   AppWindow,
   Camera,
+  Copy,
   ChevronDown,
   ChevronUp,
   Eye,
   EyeOff,
+  Film,
+  Globe,
   Image,
   Lock,
   LockOpen,
@@ -26,6 +29,8 @@ const ICONS: Record<LayerKindName, LucideIcon> = {
   window: AppWindow,
   camera: Camera,
   image: Image,
+  media: Film,
+  browser: Globe,
   text: Type,
   color_card: Palette,
   comment_pin: MessageSquare,
@@ -34,7 +39,11 @@ const ICONS: Record<LayerKindName, LucideIcon> = {
 
 const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
   { type: "screen", label: "画面", Icon: Monitor },
+  { type: "window", label: "ウィンドウ", Icon: AppWindow },
   { type: "camera", label: "カメラ", Icon: Camera },
+  { type: "image", label: "画像", Icon: Image },
+  { type: "media", label: "メディア", Icon: Film },
+  { type: "browser", label: "ブラウザ", Icon: Globe },
   { type: "text", label: "テキスト", Icon: Type },
   { type: "color_card", label: "カラー", Icon: Palette },
   { type: "privacy", label: "目隠し", Icon: ShieldCheck },
@@ -101,6 +110,10 @@ function Row({ layer, selected }: { layer: Layer; selected: boolean }) {
           >
             <ChevronDown size={14} />
           </button>
+          <button type="button" className="btn btn-quiet btn-icon" title="レイヤーを複製"
+            aria-label={`${layer.name} を複製`} onClick={() => void useStudio.getState().duplicateLayer(layer.id)}>
+            <Copy size={14} />
+          </button>
           <button
             type="button"
             className="btn btn-quiet btn-icon"
@@ -123,7 +136,7 @@ export function LayerPanel() {
   return (
     <aside
       aria-label="レイヤー"
-      className="flex min-h-0 w-56 flex-none flex-col border-r border-line bg-panel max-[1023px]:w-full max-[1023px]:border-r-0 max-[1023px]:border-t"
+      className="flex min-h-0 w-56 flex-none flex-col overflow-y-auto border-r border-line bg-panel max-[1023px]:w-full max-[1023px]:border-r-0 max-[1023px]:border-t"
     >
       <div className="section">
         <h2 className="heading mb-2">レイヤーを追加</h2>

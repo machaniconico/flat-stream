@@ -7,7 +7,7 @@ import {
   MAX_CANVAS_SHORT_SIDE,
   parseProject,
 } from "../lib/projectJson";
-import { defaultTransform, interpolateSlides, PRIVACY_GROUP, resolveOverlays, snapRectToCanvas } from "../lib/scene";
+import { defaultTransform, filterDefaults, interpolateSlides, PRIVACY_GROUP, resolveOverlays, snapRectToCanvas } from "../lib/scene";
 import { hitTest, MIN_LAYER_SIZE, resizeRect } from "../lib/interaction";
 import { presetProject } from "../lib/presets";
 
@@ -114,6 +114,28 @@ describe("ブラウザ版エンジン", () => {
     await expect(api.removeAudioSource("nope")).rejects.toBe("Unknown audio source 'nope'");
     const slide = (await api.getProject()).slides[0]!;
     await expect(api.addSlide(slide)).rejects.toBe("Duplicate slide 'game-main'");
+  });
+
+  it("レイヤーの追加・更新とスライドの追加で重複するフィルター ID を拒否する", async () => {
+    const api = createBrowserApi();
+    const project = await api.getProject();
+    const slide = project.slides[0]!;
+    const layer = slide.layers[0]!;
+    const filters = [
+      { id: "duplicate", enabled: true, kind: filterDefaults.sharpen },
+      { id: "duplicate", enabled: false, kind: filterDefaults.flip },
+    ];
+    const newLayer = { ...layer, id: "new-layer", filters };
+    const newSlide = { ...slide, id: "new-slide", layers: [newLayer] };
+    const message = "invalid project: Duplicate filter id 'duplicate' in layer 'new-layer'";
+
+    await expect(api.addLayer(slide.id, newLayer)).rejects.toBe(message);
+    await expect(api.updateLayer(slide.id, { ...layer, filters })).rejects.toBe(
+      `invalid project: Duplicate filter id 'duplicate' in layer '${layer.id}'`,
+    );
+    await expect(api.addSlide(newSlide)).rejects.toBe(message);
+    expect(() => parseProject(JSON.stringify({ ...project, slides: [newSlide] }))).toThrow(message);
+    expect(await api.getProject()).toEqual(project);
   });
 
   it.each([
@@ -305,5 +327,105 @@ describe("オーバーレイと編集操作", () => {
     // 入力順が逆でも目隠しが最前面
     const reversed = resolveOverlays(project, { ...from, layers: [mask, secret] }, { state: "slide" }, true);
     expect(reversed.stack.at(-1)!.key).toBe("mask");
+  });
+});
+
+describe("出力制御", () => {
+  it("一時停止中は録画だけを止め、再開後も停止時間を除外する", async () => {
+    const time = clock();
+    const api = createBrowserApi({ now: time.now });
+    await expect(api.pauseRecording()).rejects.toMatch(/not running/);
+    await api.startRecording("test.mp4");
+    await api.startStreaming("srt://[::1]:9000?mode=caller");
+    time.advance(1000);
+    await api.pauseRecording();
+    const paused = await api.getOutputStats();
+    time.advance(3000);
+    const next = await api.getOutputStats();
+    expect(next.recordingPaused).toBe(true);
+    expect(next.recording).toEqual(paused.recording);
+    expect(next.streaming.elapsed_ms).toBe(4000);
+    expect(next.highlightSeconds).toBe(4);
+    await api.resumeRecording();
+    time.advance(500);
+    expect((await api.stopRecording()).elapsed_ms).toBe(1500);
+    expect((await api.getOutputStats()).recordingPaused).toBe(false);
+  });
+
+  it("単独リプレイは保存時間を守り、停止後も書き出せる", async () => {
+    const time = clock();
+    const clip = { export: vi.fn().mockResolvedValue({ width: 160, height: 90, frameCount: 50, durationMs: 5000 }) };
+    const api = createBrowserApi({ now: time.now, clip });
+    const { output } = await api.getProject();
+    const saved = await api.updateOutputConfig({ ...output, replay_buffer_seconds: 1,
+      encoder_preset: " ", keyframe_interval_secs: 99, record_format: "mkv" });
+    expect(saved).toMatchObject({ replay_buffer_seconds: 5, encoder_preset: "veryfast", keyframe_interval_secs: 10 });
+    await api.startReplayBuffer();
+    time.advance(6500);
+    expect(await api.getOutputStats()).toMatchObject({ replayBufferActive: true, highlightSeconds: 5 });
+    await expect(api.updateOutputConfig(output)).rejects.toMatch(/Stop recording/);
+    await api.stopReplayBuffer();
+    await api.exportHighlightClip("instant.mp4", false, null);
+    expect(clip.export).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 5000 }));
+    await api.startRecording("movie.mkv");
+    expect((await api.getOutputStats()).replayBufferActive).toBe(false);
+  });
+
+  it.each(["srt://", "srt://:1234", "srt://bad host", "srt://example:0", "srt://host:65536", "srt://host:abc"])(
+    "不正な SRT URL を拒否する %s", async (url) => {
+      await expect(createBrowserApi().startStreaming(url)).rejects.toMatch(/Invalid/);
+    },
+  );
+});
+
+it("映像候補はコピーを返し、メディアとブラウザの既定値を補う", async () => {
+  const api = createBrowserApi();
+  const targets = await api.listVideoTargets();
+  expect(targets.map((t) => t.sourceSpec)).toEqual(expect.arrayContaining(["screen-0", "camera-0", "color-bars"]));
+  targets.length = 0;
+  expect((await api.listVideoTargets()).some((t) => t.kind === "window")).toBe(true);
+  const project = await api.importProjectJson(JSON.stringify({
+    slides: [{ id: "slide", name: "test", layers: [
+      { id: "m", name: "clip", kind: { kind: "media", path: "a\nb", volume: 9 } },
+      { id: "b", name: "web", kind: { kind: "browser", url: "https://ex\tample.org" } },
+    ] }],
+  }));
+  expect(project.slides[0]!.layers.map((l) => l.kind)).toEqual([
+    { kind: "media", path: "ab", playing: true, looping: true, volume: 2, muted: false },
+    { kind: "browser", url: "https://example.org", width: 1280, height: 720, fps: 30, css: "" },
+  ]);
+  expect((await api.getOutputStats()).capture.media).toEqual({ m: "virtual" });
+});
+
+it("isolates Program through edits, selection and deletion, then resets it on project replacement", async () => {
+  const time = clock();
+  const api = createBrowserApi(time);
+  const original = await api.getProject();
+  const first = original.slides[0]!;
+  const second = original.slides[1]!;
+  expect((await api.getStudioMode()).enabled).toBe(false);
+  const snapshot = await api.setStudioMode(true);
+  expect(snapshot.programSlide).toEqual(first);
+  snapshot.programSlide!.layers.length = 0;
+  await api.deleteLayer(first.id, first.layers[0]!.id);
+  await api.selectSlide(second.id);
+  await api.deleteSlide(first.id);
+  expect((await api.getStudioMode()).programSlide).toEqual(first);
+  expect(await api.transitionToProgram(500, "linear")).toMatchObject({
+    programSlide: second, programSlideId: second.id, transitioning: true,
+  });
+  time.advance(500);
+  expect((await api.getStudioMode()).transitioning).toBe(false);
+  await api.deleteLayer(second.id, second.layers[0]!.id);
+  expect((await api.getStudioMode()).programSlide).toEqual(second);
+  const cut = await api.transitionToProgram(0);
+  expect(cut.transitioning).toBe(false);
+  expect(cut.programSlide!.layers).toEqual(second.layers.slice(1));
+  const next = await api.applyPreset("talk_camera");
+  expect((await api.getStudioMode()).programSlide).toEqual(next.slides[0]);
+  await api.importProjectJson(JSON.stringify(original));
+  expect((await api.getStudioMode()).programSlide).toEqual(first);
+  expect(await api.setStudioMode(false)).toEqual({
+    enabled: false, programSlideId: "", programSlide: null, transitioning: false,
   });
 });

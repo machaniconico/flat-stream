@@ -1,5 +1,6 @@
 import { Copy, Download, Eye, EyeOff } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
+import { validStreamUrl } from "../lib/browserEngine";
 import { downloadBlob } from "../lib/clipBuffer";
 import { useStudio } from "../store/studio";
 import { Modal, Segmented } from "./ui";
@@ -127,13 +128,14 @@ const SERVERS = {
   youtube: "rtmp://a.rtmp.youtube.com/live2",
   twitch: "rtmp://live.twitch.tv/app",
   custom: "",
+  srt: "srt://",
 } as const;
 
 export function StreamModal({ onClose }: { onClose: () => void }) {
   const output = useStudio((s) => s.project.output);
   const busy = useStudio((s) => s.pending.streaming);
-  const onAir = useStudio((s) => Boolean(s.output?.recording.live));
-  const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url ? "custom" : "youtube");
+  const onAir = useStudio((s) => Boolean(s.output?.recording.live || s.output?.replayBufferActive));
+  const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url?.startsWith("srt://") ? "srt" : output.rtmp_url ? "custom" : "youtube");
   const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
   const [key, setKey] = useState("");
   const [reveal, setReveal] = useState(false);
@@ -144,15 +146,15 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const base = server.trim();
-    if (!/^rtmps?:\/\/.+/i.test(base)) {
-      setError("サーバー URL は rtmp:// または rtmps:// で始めてください");
+    if (!validStreamUrl(base) || (service === "srt") !== /^srt:/i.test(base)) {
+      setError(service === "srt" ? "srt:// で始まる有効な URL を入力してください" : "サーバー URL は rtmp:// または rtmps:// で始めてください");
       return;
     }
-    if (service !== "custom" && !key.trim()) {
+    if (service !== "custom" && service !== "srt" && !key.trim()) {
       setError("ストリームキーを入力してください");
       return;
     }
-    const url = key.trim() ? `${base.replace(/\/+$/, "")}/${key.trim()}` : base;
+    const url = service !== "srt" && key.trim() ? `${base.replace(/\/+$/, "")}/${key.trim()}` : base;
     const kbps = Math.round(Number(bitrate));
     const failure = await useStudio.getState().startStreaming(url, {
       fps,
@@ -171,9 +173,11 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
           options={[
             { value: "youtube", label: "YouTube" },
             { value: "twitch", label: "Twitch" },
+            { value: "srt", label: "SRT" },
             { value: "custom", label: "その他の RTMP" },
           ]}
           onChange={(next) => {
+            setKey("");
             setService(next);
             setServer(SERVERS[next]);
             setError(null);
@@ -187,14 +191,14 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             id="stream-server"
             className="field num"
             value={server}
-            placeholder="rtmp://example.com/live"
+            placeholder={service === "srt" ? "srt://example.com:9000" : "rtmp://example.com/live"}
             onChange={(event) => {
               setServer(event.target.value);
               setError(null);
             }}
           />
         </div>
-        <div>
+        {service !== "srt" && <div>
           <label className="label" htmlFor="stream-key">
             ストリームキー（プロジェクトには保存しません）
           </label>
@@ -220,7 +224,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
               {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
             </button>
           </div>
-        </div>
+        </div>}
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="label" htmlFor="stream-bitrate">
@@ -254,7 +258,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             </select>
           </div>
         </div>
-        {onAir && <p className="text-[11px] text-muted">録画中は映像設定を変更できません。</p>}
+        {onAir && <p className="text-[11px] text-muted">録画・リプレイ中は映像設定を変更できません。</p>}
         {error && (
           <p role="alert" className="text-rec">
             {error}

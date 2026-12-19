@@ -1,6 +1,6 @@
+import { ArrowRightLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/compositor";
-import { formatClock } from "../lib/format";
 import { hitTest, resizeRect, type DragMode } from "../lib/interaction";
 import {
   needsNonAsciiGlyphs,
@@ -9,15 +9,15 @@ import {
   snapRectToCanvas,
 } from "../lib/scene";
 import type { Rect } from "../lib/types";
-import { currentSlide, displaySlide, useStudio } from "../store/studio";
+import { currentSlide, displaySlide, programSlide, useStudio } from "../store/studio";
 
 type PreviewImages = { landscape: HTMLImageElement | null; portrait: HTMLImageElement | null };
 
-/** Tauri: render_preview_frame を直列に呼ぶ。描画にかかった時間以上は間隔を空ける */
-function useTauriPreview(images: React.RefObject<PreviewImages>) {
+/** Tauri: render_preview_frame を直列に呼ぶ。送出中だけ PROGRAM を最大 60fps で取得する */
+function useTauriPreview(images: React.RefObject<PreviewImages>, program = false) {
   const [state, setState] = useState<{ fps: number; error: string | null }>({ fps: 0, error: null });
   const api = useStudio((s) => s.api);
-  const ready = useStudio((s) => s.status === "ready");
+  const ready = useStudio((s) => s.status === "ready" && (!program || s.studioMode.enabled));
   useEffect(() => {
     if (api.backend !== "tauri" || !ready) return;
     let stopped = false;
@@ -26,10 +26,11 @@ function useTauriPreview(images: React.RefObject<PreviewImages>) {
     const tick = async () => {
       const started = performance.now();
       try {
-        const mode = useStudio.getState().viewMode;
+        const { viewMode, studioMode } = useStudio.getState();
+        const mode = studioMode.enabled && viewMode === "dual" ? "landscape" : viewMode;
         for (const vertical of [false, true]) {
           if (mode === (vertical ? "landscape" : "portrait")) continue;
-          const frame = await api.renderPreviewFrame(vertical);
+          const frame = await api.renderPreviewFrame(vertical, program);
           const image = new Image();
           image.src = frame.dataUrl;
           await image.decode();
@@ -40,7 +41,11 @@ function useTauriPreview(images: React.RefObject<PreviewImages>) {
         stamps.push(now);
         while (stamps[0]! < now - 1000) stamps.shift();
         setState((s) => (s.fps === stamps.length && !s.error ? s : { fps: stamps.length, error: null }));
-        timer = setTimeout(() => void tick(), Math.max(33, now - started));
+        const elapsed = now - started;
+        const delay = program && useStudio.getState().studioMode.transitioning
+          ? Math.max(0, 1000 / 60 - elapsed)
+          : Math.max(33, elapsed);
+        timer = setTimeout(() => void tick(), delay);
       } catch (error) {
         if (stopped) return;
         setState({ fps: 0, error: String(error) });
@@ -50,9 +55,10 @@ function useTauriPreview(images: React.RefObject<PreviewImages>) {
     void tick();
     return () => {
       stopped = true;
+      images.current = { landscape: null, portrait: null };
       clearTimeout(timer);
     };
-  }, [api, ready, images]);
+  }, [api, ready, images, program]);
   return state;
 }
 
@@ -61,6 +67,7 @@ interface Drag {
   layerId: string;
   /** ドラッグ開始時のスライド ID。途中で切り替わったら中止する */
   startSlideId: string;
+  group: symbol;
   pointerId: number;
   start: { x: number; y: number };
   origin: Rect;
@@ -74,18 +81,21 @@ function CanvasView({
   height,
   images,
   onFps,
+  pane,
 }: {
+  pane?: "PREVIEW" | "PROGRAM";
   vertical: boolean;
   width: number;
   height: number;
   images: React.RefObject<PreviewImages>;
   onFps?: (fps: number) => void;
 }) {
+  const program = pane === "PROGRAM";
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const project = useStudio((s) => s.project);
-  const slide = useStudio((s) => currentSlide(s));
-  const selectedId = useStudio((s) => s.selectedLayerId);
-  const transition = useStudio((s) => s.transition);
+  const slide = useStudio((s) => program ? s.studioMode.programSlide : currentSlide(s));
+  const selectedId = useStudio((s) => program ? null : s.selectedLayerId);
+  const transition = useStudio((s) => program ? null : s.transition);
   const subtitle = useStudio((s) => s.subtitle);
   const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
   const viewMode = useStudio((s) => s.viewMode);
@@ -119,11 +129,15 @@ function CanvasView({
     let windowStart = performance.now();
     const paint = (now: number) => {
       frame = requestAnimationFrame(paint);
-      if (now - last < 1000 / 31) return;
-      last = now;
       const state = useStudio.getState();
-      const shown = displaySlide(state, performance.now());
-      if (!shown) return;
+      if (!(program && state.programTransition) && now - last < 1000 / 31) return;
+      last = now;
+      const shown = program ? programSlide(state, now) : displaySlide(state, performance.now());
+      if (!shown) {
+        ctx.resetTransform();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        return;
+      }
       const view = state.project.dual_canvas[vertical ? "portrait" : "landscape"];
       const ratio = window.devicePixelRatio || 1;
       const pw = Math.max(1, Math.round(width * ratio));
@@ -166,7 +180,7 @@ function CanvasView({
     };
     frame = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(frame);
-  }, [vertical, width, height, images, onFps]);
+  }, [vertical, width, height, images, onFps, program]);
 
   const overlays = useMemo(
     () => (slide ? resolveOverlays(project, slide, subtitle, subtitleEnabled).overlays : []),
@@ -196,6 +210,7 @@ function CanvasView({
       mode: handle ?? "move",
       layerId: layer.id,
       startSlideId: useStudio.getState().currentSlideId,
+      group: Symbol(),
       pointerId: event.pointerId,
       start: point,
       origin: { x, y, width: w, height: h },
@@ -247,7 +262,7 @@ function CanvasView({
     }
     useStudio
       .getState()
-      .patchLayer(current.layerId, (l) => ({ ...l, transform: { ...l.transform, ...preview } }));
+      .patchLayer(current.layerId, (l) => ({ ...l, transform: { ...l.transform, ...preview } }), undefined, current.group);
   };
 
   const endDrag = (event: PointerEvent<HTMLDivElement>) => {
@@ -259,7 +274,7 @@ function CanvasView({
     if (useStudio.getState().currentSlideId !== current.startSlideId) return;
     void useStudio
       .getState()
-      .commitRect(current.layerId, current.rect, current.mode === "move" && !event.altKey);
+      .commitRect(current.layerId, current.rect, current.mode === "move" && !event.altKey, current.group);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
@@ -297,7 +312,7 @@ function CanvasView({
   });
   // デュアル時は横キャンバス上に縦の切り抜き範囲を示す
   const portraitCrop = (() => {
-    if (vertical || viewMode !== "dual" || !project.dual_canvas.auto_reframe) return null;
+    if (program || vertical || viewMode !== "dual" || !project.dual_canvas.auto_reframe) return null;
     const p = viewTransform(project, true);
     return box({
       x: -p.offsetX / p.scale,
@@ -310,22 +325,33 @@ function CanvasView({
   return (
     <figure className="m-0 flex flex-col items-center gap-1.5">
       <figcaption className="flex w-full justify-between text-[11px] text-muted">
-        <span className="font-semibold text-ink">{label}</span>
+        {pane ? (
+          <span className={`rounded-sm px-1.5 font-bold tracking-wider ${program ? "bg-rec/20 text-live" : "bg-select/15 text-select"}`}>
+            {pane}
+          </span>
+        ) : <span className="font-semibold text-ink">{label}</span>}
         <span className="num">
           {spec.width}×{spec.height}
         </span>
       </figcaption>
       <div
-        className="relative touch-none overflow-hidden bg-black outline outline-line-strong select-none"
+        className={`relative overflow-hidden bg-black outline select-none ${program
+          ? "outline-rec"
+          : pane ? "touch-none outline-select" : "touch-none outline-line-strong"}`}
         style={{ width, height }}
-        role="application"
-        aria-label={`${label} キャンバス。矢印キーで選択レイヤーを移動、Delete で削除`}
-        tabIndex={0}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        onKeyDown={onKeyDown}
+        {...(program ? {
+          role: "img",
+          "aria-label": `PROGRAM ${slide?.name ?? ""} ${label}`,
+        } : {
+          role: "application",
+          "aria-label": `${pane ? "PREVIEW " : ""}${label} キャンバス。矢印キーで選択レイヤーを移動、Delete で削除`,
+          tabIndex: 0,
+          onPointerDown,
+          onPointerMove,
+          onPointerUp: endDrag,
+          onPointerCancel: endDrag,
+          onKeyDown,
+        })}
       >
         <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none size-full" />
         {portraitCrop && (
@@ -367,7 +393,7 @@ function CanvasView({
           </div>
         )}
       </div>
-      <ul className="sr-only" aria-label={`${label} のオーバーレイ`}>
+      <ul className="sr-only" aria-label={`${pane ? pane + " " : ""}${label} のオーバーレイ`}>
         {overlays.map((overlay) => (
           <li key={overlay.key}>
             {overlay.type === "comment"
@@ -392,10 +418,24 @@ export function CanvasStage() {
   const project = useStudio((s) => s.project);
   const slide = useStudio((s) => currentSlide(s));
   const backend = useStudio((s) => s.api.backend);
-  const output = useStudio((s) => s.output);
   const subtitle = useStudio((s) => s.subtitle);
   const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
   const preview = useTauriPreview(images);
+  const programImages = useRef<PreviewImages>({ landscape: null, portrait: null });
+  const monitor = useTauriPreview(programImages, true);
+  const studio = useStudio((s) => s.studioMode.enabled);
+  const take = useStudio((s) => s.programTransition);
+  const busy = useStudio((s) => s.pending.studio || s.pending.project);
+  const send = useStudio((s) => s.transitionToProgram);
+  const stacked = studio && size.width < 640;
+  const vertical = viewMode === "portrait";
+  const spec = project.dual_canvas[vertical ? "portrait" : "landscape"];
+  const aspect = spec.width / spec.height;
+  const paneWidth = stacked ? size.width - 4 : (size.width - 112 - GAP * 2) / 2;
+  const stripHeight = size.width < 315 ? 76 : 48;
+  const paneHeight = stacked ? (size.height - stripHeight - GAP * 2) / 2 : size.height;
+  const height = Math.max(1, Math.floor(Math.min(paneHeight - CAPTION, paneWidth / aspect)));
+  const dimensions = { vertical, height, width: Math.round(height * aspect) };
 
   useEffect(() => {
     const node = stageRef.current;
@@ -437,13 +477,46 @@ export function CanvasStage() {
   }, [backend, project, slide, subtitle, subtitleEnabled]);
 
   const fps = backend === "tauri" ? preview.fps : browserFps;
-  const dropped =
-    (output?.recording.dropped_frames ?? 0) + (output?.streaming.dropped_frames ?? 0);
-
   return (
     <section aria-label="キャンバス" className="flex min-h-0 flex-1 flex-col">
-      <div ref={stageRef} className="m-3 flex min-h-56 flex-1 items-center justify-center overflow-hidden" style={{ gap: GAP }}>
-        {views.map((vertical, index) => (
+      <div
+        ref={stageRef}
+        className={`m-3 flex flex-1 items-center justify-center ${stacked
+          ? "min-h-80 flex-col max-[1023px]:min-h-[440px]"
+          : "min-h-56"} ${studio ? "overflow-auto" : "overflow-hidden"}`}
+        style={{ gap: GAP }}
+      >
+        {studio ? (
+          <>
+            <CanvasView pane="PREVIEW" {...dimensions} images={images} onFps={setBrowserFps} />
+            <div
+              role="group"
+              aria-label="番組出力の切り替え"
+              className={`flex shrink-0 items-center gap-2 ${stacked ? "flex-wrap justify-center" : "w-28 flex-col"}`}
+            >
+              <button
+                type="button"
+                className="btn btn-primary min-h-11 min-w-24"
+                disabled={!slide || busy}
+                onClick={() => void send()}
+              >
+                <ArrowRightLeft size={16} aria-hidden="true" />送出
+              </button>
+              <button
+                type="button"
+                className="btn min-h-11 min-w-24"
+                disabled={!slide || busy}
+                onClick={() => void send({ duration_ms: 0 })}
+              >
+                カット <span className="num text-xs text-muted">0ms</span>
+              </button>
+              <span role="status" className="num text-xs text-muted">
+                {take ? "送出中 " : ""}{take?.timing.duration_ms ?? slide?.transition.duration_ms ?? 0}ms
+              </span>
+            </div>
+            <CanvasView pane="PROGRAM" {...dimensions} images={programImages} />
+          </>
+        ) : views.map((vertical, index) => (
           <CanvasView
             key={vertical ? "portrait" : "landscape"}
             vertical={vertical}
@@ -454,6 +527,11 @@ export function CanvasStage() {
           />
         ))}
       </div>
+      {studio && monitor.error && (
+        <p role="alert" className="border-t border-line px-3 py-1 text-rec">
+          PROGRAM 映像を取得できません。2 秒ごとに再試行します: {monitor.error}
+        </p>
+      )}
       {preview.error && (
         <p role="alert" className="border-t border-line px-3 py-1 text-rec">
           プレビューを取得できません。2 秒ごとに再試行します: {preview.error}
@@ -466,38 +544,12 @@ export function CanvasStage() {
       )}
       <dl className="num flex flex-wrap items-center gap-x-4 border-t border-line px-3 py-1 text-[11px] text-muted [&_dd]:inline [&_dd]:text-ink [&_dt]:mr-1 [&_dt]:inline">
         <div>
-          <dt>PREVIEW</dt>
+          <dt>{studio ? "プレビュー" : "PREVIEW"}</dt>
           <dd>{fps} fps</dd>
-        </div>
-        <div>
-          <dt>OUTPUT</dt>
-          <dd>
-            {project.output.fps} fps · {project.output.video_bitrate_kbps} kbps
-          </dd>
-        </div>
-        <div>
-          <dt>DROP</dt>
-          <dd className={dropped ? "!text-warn" : ""}>{dropped}</dd>
-        </div>
-        <div>
-          <dt>REPLAY</dt>
-          <dd>{(output?.highlightSeconds ?? 0).toFixed(1)} s</dd>
         </div>
         {backend === "browser" && (
           <div className="font-sans text-warn">ブラウザ版: 録画と配信はシミュレーション</div>
         )}
-        <div className="ml-auto">
-          <dt>TC</dt>
-          <dd>
-            {formatClock(
-              output?.streaming.live
-                ? output.streaming.elapsed_ms
-                : output?.recording.live
-                  ? output.recording.elapsed_ms
-                  : 0,
-            )}
-          </dd>
-        </div>
       </dl>
     </section>
   );

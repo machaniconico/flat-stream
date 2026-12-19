@@ -1,3 +1,5 @@
+pub mod devices;
+pub use devices::{list_video_targets, VideoCaptureTarget, VideoTargetKind};
 pub mod ffmpeg;
 pub mod sources;
 

@@ -4,10 +4,12 @@ import { CanvasStage } from "./components/CanvasStage";
 import { LayerPanel } from "./components/LayerPanel";
 import { Sidebar } from "./components/Sidebar";
 import { SlideBar } from "./components/SlideBar";
+import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
-import { CLIP_FPS, CLIP_HEIGHT, CLIP_WIDTH, nextClipFrame } from "./lib/clipBuffer";
+import { actions, DEFAULT_HOTKEYS, formatEventCombo, isEditableTarget, loadHotkeys } from "./lib/hotkeys";
+import { clipPath, CLIP_FPS, nextClipFrame } from "./lib/clipBuffer";
 import { composeProgram } from "./lib/compositor";
-import { displaySlide, isOnAir, useStudio } from "./store/studio";
+import { programSlide, isOnAir, needsLivePolling, useStudio } from "./store/studio";
 
 /** 前の呼び出しが終わるまで次を始めないポーリング */
 function usePolling(task: () => Promise<void> | void, interval: number, enabled: boolean) {
@@ -29,16 +31,17 @@ function usePolling(task: () => Promise<void> | void, interval: number, enabled:
 
 const pollMeters = () => useStudio.getState().pollMeters();
 const pollOutput = () => useStudio.getState().pollOutput();
+const pollLive = () => useStudio.getState().pollLive();
 
 /** ブラウザ版の Instant Replay 用に、出力中の番組映像を溜める */
 const captureProgram = () => {
   const state = useStudio.getState();
-  const shown = displaySlide(state);
+  const shown = programSlide(state);
   if (!shown) return;
-  const ctx = nextClipFrame(Date.now()).getContext("2d");
+  const ctx = nextClipFrame(Date.now(), state.project.output.replay_buffer_seconds).getContext("2d");
   if (!ctx) return;
   const { width, height } = state.project.dual_canvas.landscape;
-  ctx.setTransform(CLIP_WIDTH / width, 0, 0, CLIP_HEIGHT / height, 0, 0);
+  ctx.setTransform(ctx.canvas.width / width, 0, 0, ctx.canvas.height / height, 0, 0);
   composeProgram(ctx, {
     project: state.project,
     slide: shown.slide,
@@ -92,6 +95,52 @@ function Toasts() {
   );
 }
 
+function handleHotkey(event: KeyboardEvent) {
+  const s = useStudio.getState();
+  if (event.defaultPrevented || event.repeat || event.isComposing || s.pending.project ||
+      isEditableTarget(event.target) || document.querySelector('[aria-modal="true"]')) return;
+  const combo = formatEventCombo(event);
+  if (!combo) return;
+  const bindings = loadHotkeys();
+  let action = actions.find((key) => bindings[key] === combo);
+  if (!action && bindings.undo === DEFAULT_HOTKEYS.undo && combo === "Meta+Z") action = "undo";
+  if (!action && bindings.redo === DEFAULT_HOTKEYS.redo && ["Shift+Meta+Z", "Ctrl+Y", "Meta+Y"].includes(combo)) {
+    action = "redo";
+  }
+  if (!action) return;
+  event.preventDefault();
+  event.stopPropagation();
+  switch (action) {
+    case "toggle_recording":
+      if (s.output?.recording.live || s.capabilities?.recordingAvailable !== false) void s.toggleRecording();
+      break;
+    case "toggle_pause_recording":
+      if (s.output?.recording.live) void (s.output.recordingPaused ? s.resumeRecording() : s.pauseRecording());
+      break;
+    case "save_replay":
+      if (s.output?.highlightSeconds && !s.pending.exporting) void s.exportClip(false, null, clipPath(false));
+      break;
+    case "toggle_studio_mode": void s.toggleStudioMode(); break;
+    case "studio_transition": void s.transitionToProgram(); break;
+    case "studio_cut": void s.transitionToProgram({ duration_ms: 0 }); break;
+    case "toggle_mic_mute": {
+      const mic = s.project.audio_sources.find((source) => source.kind === "microphone");
+      if (mic) s.patchAudio(mic.id, { muted: !mic.muted });
+      else s.notify("info", "マイクがありません");
+      break;
+    }
+    case "undo":
+    case "redo":
+      if (isOnAir(s.output)) s.notify("info", "録画・配信・リプレイ中は元に戻す／やり直すを使えません");
+      else void s[action]();
+      break;
+    default: {
+      const slide = s.project.slides[Number(action.slice(6)) - 1];
+      if (slide) void s.selectSlide(slide.id);
+    }
+  }
+}
+
 export default function App() {
   const status = useStudio((s) => s.status);
   const loadError = useStudio((s) => s.loadError);
@@ -102,8 +151,16 @@ export default function App() {
   useEffect(() => {
     if (useStudio.getState().status !== "ready") void useStudio.getState().init();
   }, []);
+  useEffect(() => {
+    if (!ready) return;
+    window.addEventListener("keydown", handleHotkey, true);
+    return () => window.removeEventListener("keydown", handleHotkey, true);
+  }, [ready]);
   usePolling(pollMeters, 100, ready && metering);
   usePolling(pollOutput, 500, ready);
+  // ブラウザ版はエンジン側で内容が増えないので、Tauri だけで回す
+  const listening = useStudio((s) => s.api.backend === "tauri" && needsLivePolling(s));
+  usePolling(pollLive, 1000, ready && listening);
   usePolling(captureProgram, 1000 / CLIP_FPS, ready && capturing);
 
   if (status === "failed") {
@@ -142,6 +199,7 @@ export default function App() {
           <Sidebar />
         </div>
       </div>
+      <StatusBar />
       <Toasts />
     </div>
   );

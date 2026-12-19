@@ -33,7 +33,7 @@ impl SoftwareRenderer {
     }
 
     /// Renders a slide at the target canvas size, substituting captured frames
-    /// for the matching screen, window and camera layers.
+    /// for the matching capture, media and browser layers.
     pub fn render_canvas(
         &self,
         slide: &Slide,
@@ -98,12 +98,13 @@ impl SoftwareRenderer {
         flat_core::sort_layers_for_draw(&mut layers);
 
         for layer in layers {
-            let source_id = match &layer.kind {
-                LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => source_id,
-                LayerKind::Camera { device_id } => device_id,
-                _ => "",
-            };
-            let captured = video_frames.and_then(|frames| frames.get(source_id));
+            let captured = video_frames.and_then(|frames| match &layer.kind {
+                LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => frames.get(source_id),
+                LayerKind::Camera { device_id } => frames.get(device_id),
+                LayerKind::Media { path, .. } => frames.get(&layer.id).or_else(|| frames.get(path)),
+                LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
+                _ => None,
+            });
             self.draw_layer(&mut frame, layer, mapping, captured);
         }
         Ok(frame)
@@ -203,20 +204,32 @@ impl SoftwareRenderer {
         let content_w = (content.2 - content.0) as u32;
         let content_h = (content.3 - content.1) as u32;
 
+        // Never key out a privacy mask, even if a project supplies filters for it.
+        let filters: &[_] = if layer.is_privacy_mask() { &[] } else { &layer.filters };
+        // Read the opposite window when a flipped layer is partially offscreen.
+        let (flip_x, flip_y) = crate::filters::flips(filters);
+        let mut sample = region;
+        if flip_x {
+            sample.x0 = region.full_w - region.x0 - content_w;
+        }
+        if flip_y {
+            sample.y0 = region.full_h - region.y0 - content_h;
+        }
         let mut temp = if let Some(captured) = captured {
             captured.cover_resize_region(
                 region.full_w,
                 region.full_h,
-                region.x0,
-                region.y0,
+                sample.x0,
+                sample.y0,
                 content_w,
                 content_h,
             )
         } else {
             let mut temp = Frame::new(content_w, content_h);
-            draw_layer_content(&mut temp, layer, mapping.scale, region);
+            draw_layer_content(&mut temp, layer, mapping.scale, sample);
             temp
         };
+        crate::filters::apply(&mut temp, filters);
         // crop はクリップ前の元の矩形 (x0, y0)-(x1, y1) に f64 で適用してから、レイヤー局所座標
         // (origin 基準)へ移して可視範囲にクランプする。クリップ後の幅に掛けると、巨大レイヤーで
         // crop の位置が元の矩形とずれる
@@ -584,6 +597,32 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
             let ty = (hf - 10.0 * s as f32).max(4.0) as i64;
             region.draw_text(frame, &label, 8, ty, s, [220, 255, 230, 255], 0.9);
         }
+        LayerKind::Media { .. } | LayerKind::Browser { .. } => {
+            let (title, detail, accent) = match &layer.kind {
+                LayerKind::Media { path, playing, looping, .. } => {
+                    let file = path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or("MEDIA");
+                    let state = if *playing { "PLAY" } else { "PAUSED" };
+                    let repeat = if *looping { " / LOOP" } else { "" };
+                    (file, format!("{state}{repeat}"), [103, 222, 190, 255])
+                }
+                LayerKind::Browser { url, width, height, fps, .. } => {
+                    let host = url.split_once("://").and_then(|(_,rest)| rest.split(['/', '?', '#']).next())
+                        .and_then(|s| s.rsplit('@').next()).filter(|s| !s.is_empty()).unwrap_or("BROWSER");
+                    (host, format!("{width}x{height} / {fps} FPS"), [145, 189, 255, 255])
+                }
+                _ => unreachable!(),
+            };
+            frame.fill([23, 29, 41, 255]);
+            let bar = (h / 4).clamp(12, 72);
+            region.fill_rect(frame, 0, 0, w, bar, [42, 52, 71, 255], 1.0);
+            region.fill_rect(frame, 0, 0, 4, bar, accent, 1.0);
+            let size = (bar / 14).clamp(1, 4) as u32;
+            let title: String = title.chars().take(128).collect();
+            let scale = fit_text_scale(&title, region.full_w.saturating_sub(20), size);
+            region.draw_text(frame, &title, 10, bar / 2 - 4 * i64::from(scale), scale, [235, 240, 250, 255], 1.0);
+            let scale = fit_text_scale(&detail, region.full_w.saturating_sub(20), size);
+            region.draw_text(frame, &detail, 10, (h + bar) / 2 - 4 * i64::from(scale), scale, accent, 1.0);
+        }
         LayerKind::Image { path } => {
             frame.fill([50, 44, 62, 255]);
             let cell = 12.max(8 * scale_factor as u32) as i64;
@@ -691,4 +730,47 @@ pub fn fit_text_scale(text: &str, max_width: u32, initial: u32) -> u32 {
         scale -= 1;
     }
     scale
+}
+
+#[test]
+fn external_frames_override_media_and_browser_cards() {
+    let render = |kind, frames: &HashMap<String, Frame>| {
+        let layer = Layer::new("layer", "source", kind)
+            .with_transform(flat_core::Transform::new(0.0, 0.0, 320.0, 180.0));
+        SoftwareRenderer::new()
+            .render_canvas(
+                &Slide::new("slide", "slide").with_layers(vec![layer]),
+                (320, 180),
+                (320, 180),
+                false,
+                frames,
+            )
+            .unwrap()
+    };
+    let media = |playing| LayerKind::Media {
+        path: "file.mp4".into(),
+        playing,
+        looping: true,
+        volume: 1.0,
+        muted: false,
+    };
+    let browser = LayerKind::Browser {
+        url: "https://example.org".into(),
+        width: 1280,
+        height: 720,
+        fps: 30,
+        css: String::new(),
+    };
+    let mut frames = HashMap::new();
+    assert_ne!(render(media(true), &frames), render(media(false), &frames));
+    assert_ne!(render(browser.clone(), &frames), render(media(true), &frames));
+    let mut input = Frame::new(4, 4);
+    let color = [20, 200, 130, 255];
+    input.fill(color);
+    frames.insert("file.mp4".into(), input.clone());
+    assert_eq!(render(media(true), &frames).pixel(100, 60), Some(color));
+    frames.clear();
+    frames.insert("layer".into(), input);
+    assert_eq!(render(media(true), &frames).pixel(100, 60), Some(color));
+    assert_eq!(render(browser, &frames).pixel(100, 60), Some(color));
 }

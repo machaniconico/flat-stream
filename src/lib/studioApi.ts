@@ -3,10 +3,16 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { createBrowserApi, type BrowserEngineOptions } from "./browserEngine";
 import type {
+  AudioCaptureTarget,
+  VideoCaptureTarget,
   AudioMeters,
   AudioSourceConfig,
+  ChatConnectConfig,
+  ChatStatus,
   CommentItem,
   DualCanvasConfig,
+  Easing,
+  StudioModeState,
   ExportInfo,
   HighlightMarker,
   Layer,
@@ -23,15 +29,21 @@ import type {
   SubtitleEntry,
   SystemCapabilities,
   TopicItem,
+  WhisperConfig,
+  WhisperStatus,
 } from "./types";
 
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
+  getStudioMode(): Promise<StudioModeState>;
+  setStudioMode(enabled: boolean): Promise<StudioModeState>;
+  transitionToProgram(durationMs?: number, easing?: Easing): Promise<StudioModeState>;
   getProject(): Promise<Project>;
   applyPreset(preset: PresetKind): Promise<Project>;
   exportProjectJson(): Promise<string>;
   importProjectJson(json: string): Promise<Project>;
   selectSlide(slideId: string): Promise<Slide>;
+  replaceSlides(slides: Slide[], slideId: string): Promise<void>;
   addSlide(slide: Slide): Promise<Slide>;
   deleteSlide(slideId: string): Promise<void>;
   updateTransition(slideId: string, transition: MagicMoveTransition): Promise<Slide>;
@@ -39,7 +51,7 @@ export interface StudioApi {
   updateLayer(slideId: string, layer: Layer): Promise<Layer>;
   deleteLayer(slideId: string, layerId: string): Promise<void>;
   snapLayerRect(rect: Rect, vertical: boolean, threshold: number): Promise<SnapResult>;
-  renderPreviewFrame(vertical: boolean): Promise<PreviewFrame>;
+  renderPreviewFrame(vertical: boolean, program?: boolean): Promise<PreviewFrame>;
   getAudioState(): Promise<AudioSourceConfig[]>;
   updateAudioSource(source: AudioSourceConfig): Promise<AudioSourceConfig>;
   addAudioSource(source: AudioSourceConfig): Promise<AudioSourceConfig>;
@@ -59,11 +71,23 @@ export interface StudioApi {
   updateDualCanvas(config: DualCanvasConfig): Promise<DualCanvasConfig>;
   updateOutputConfig(config: OutputConfig): Promise<OutputConfig>;
   startRecording(path: string | null): Promise<OutputStats>;
+  pauseRecording(): Promise<void>;
+  resumeRecording(): Promise<void>;
+  startReplayBuffer(): Promise<void>;
+  stopReplayBuffer(): Promise<void>;
   stopRecording(): Promise<OutputStats>;
   startStreaming(url: string | null): Promise<OutputStats>;
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
+  connectChat(config: ChatConnectConfig): Promise<ChatStatus>;
+  disconnectChat(): Promise<ChatStatus>;
+  getChatStatus(): Promise<ChatStatus>;
+  startWhisperSubtitles(config: WhisperConfig): Promise<WhisperStatus>;
+  stopWhisperSubtitles(): Promise<WhisperStatus>;
+  getWhisperStatus(): Promise<WhisperStatus>;
+  listVideoTargets(): Promise<VideoCaptureTarget[]>;
+  listAudioTargets(): Promise<AudioCaptureTarget[]>;
 }
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
@@ -72,11 +96,16 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): StudioApi {
   return {
     backend: "tauri",
+    getStudioMode: () => invoke("get_studio_mode"),
+    setStudioMode: (enabled) => invoke("set_studio_mode", { enabled }),
+    transitionToProgram: (durationMs, easing) =>
+      invoke("transition_to_program", { durationMs, easing }),
     getProject: () => invoke("get_project"),
     applyPreset: (preset) => invoke("apply_preset", { preset }),
     exportProjectJson: () => invoke("export_project_json"),
     importProjectJson: (json) => invoke("import_project_json", { json }),
     selectSlide: (slideId) => invoke("select_slide", { slideId }),
+    replaceSlides: (slides, slideId) => invoke("replace_slides", { slides, slideId }),
     addSlide: (slide) => invoke("add_slide", { slide }),
     deleteSlide: (slideId) => invoke("delete_slide", { slideId }),
     updateTransition: (slideId, transition) =>
@@ -86,7 +115,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): StudioApi {
     deleteLayer: (slideId, layerId) => invoke("delete_layer", { slideId, layerId }),
     snapLayerRect: (rect, vertical, threshold) =>
       invoke("snap_layer_rect", { rect, vertical, threshold }),
-    renderPreviewFrame: (vertical) => invoke("render_preview_frame", { vertical }),
+    renderPreviewFrame: (vertical, program = false) => invoke("render_preview_frame", { vertical, program }),
     getAudioState: () => invoke("get_audio_state"),
     updateAudioSource: (source) => invoke("update_audio_source", { source }),
     addAudioSource: (source) => invoke("add_audio_source", { source }),
@@ -107,11 +136,23 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): StudioApi {
     updateDualCanvas: (config) => invoke("update_dual_canvas", { config }),
     updateOutputConfig: (config) => invoke("update_output_config", { config }),
     startRecording: (path) => invoke("start_recording", { path }),
+    pauseRecording: () => invoke("pause_recording"),
+    resumeRecording: () => invoke("resume_recording"),
+    startReplayBuffer: () => invoke("start_replay_buffer"),
+    stopReplayBuffer: () => invoke("stop_replay_buffer"),
     stopRecording: () => invoke("stop_recording"),
     startStreaming: (url) => invoke("start_streaming", { url }),
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
+    connectChat: (config) => invoke("connect_chat", { config }),
+    disconnectChat: () => invoke("disconnect_chat"),
+    getChatStatus: () => invoke("get_chat_status"),
+    startWhisperSubtitles: (config) => invoke("start_whisper_subtitles", { config }),
+    stopWhisperSubtitles: () => invoke("stop_whisper_subtitles"),
+    getWhisperStatus: () => invoke("get_whisper_status"),
+    listVideoTargets: () => invoke("list_video_targets"),
+    listAudioTargets: () => invoke("list_audio_targets"),
   };
 }
 

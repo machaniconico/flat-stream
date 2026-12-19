@@ -7,16 +7,24 @@ import {
   isPrivacyLayer,
   PRIVACY_GROUP,
   sampleTransition,
+  sanitizeAudio,
+  sanitizeLayer,
   SNAP_THRESHOLD,
   sortByZ,
   type SubtitleDisplay,
 } from "../lib/scene";
 import { createStudioApi, type StudioApi } from "../lib/studioApi";
 import type {
+  AudioCaptureTarget,
+  VideoCaptureTarget,
   AudioMeters,
   AudioSourceConfig,
   AudioSourceKind,
+  ChatConnectConfig,
+  ChatStatus,
   DualCanvasConfig,
+  Easing,
+  StudioModeState,
   Layer,
   MagicMoveTransition,
   OutputConfig,
@@ -26,11 +34,13 @@ import type {
   Rect,
   Slide,
   SystemCapabilities,
+  WhisperConfig,
+  WhisperStatus,
 } from "../lib/types";
 
 export type ViewMode = "landscape" | "portrait" | "dual";
 export type SidebarTab = "inspector" | "audio" | "cockpit";
-export type NewLayerType = "screen" | "camera" | "text" | "color_card" | "privacy";
+export type NewLayerType = "window" | "image" | "media" | "browser" | "screen" | "camera" | "text" | "color_card" | "privacy";
 
 export interface Toast {
   id: number;
@@ -45,6 +55,10 @@ export interface StudioState {
   loadError: string | null;
   project: Project;
   currentSlideId: string;
+  studioMode: StudioModeState;
+  programTransition: { from: Slide; startedAt: number; timing: MagicMoveTransition } | null;
+  toggleStudioMode(): Promise<void>;
+  transitionToProgram(opts?: { duration_ms?: number; easing?: Easing }): Promise<void>;
   selectedLayerId: string | null;
   transition: { from: Slide; startedAt: number } | null;
   viewMode: ViewMode;
@@ -58,7 +72,26 @@ export interface StudioState {
   meters: AudioMeters | null;
   tab: SidebarTab;
   toasts: Toast[];
-  pending: { recording: boolean; streaming: boolean; exporting: boolean; project: boolean };
+  chatStatus: ChatStatus | null;
+  /** connect_chat は接続完了前に返る。connected か lastError が出るまで true */
+  chatConnecting: boolean;
+  whisperStatus: WhisperStatus | null;
+  /** エンジンからの取り込みに失敗し、再試行が必要な間は true */
+  liveSyncPending: boolean;
+  videoTargets: VideoCaptureTarget[];
+  audioTargets: AudioCaptureTarget[];
+  pending: {
+    studio: boolean;
+    replay: boolean;
+    recording: boolean;
+    streaming: boolean;
+    exporting: boolean;
+    project: boolean;
+    chat: boolean;
+    whisper: boolean;
+    videoTargets: boolean;
+    targets: boolean;
+  };
 
   init(): Promise<void>;
   setTab(tab: SidebarTab): void;
@@ -67,19 +100,26 @@ export interface StudioState {
 
   applyPreset(preset: PresetKind): Promise<void>;
   exportJson(): Promise<string | null>;
-  importJson(json: string): Promise<string | null>;
+  importJson(json: string, success?: Pick<Toast, "message" | "action">): Promise<string | null>;
 
   selectSlide(slideId: string): Promise<void>;
-  addSlide(): Promise<void>;
+  canUndo: boolean;
+  canRedo: boolean;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  duplicateLayer(layerId: string): Promise<void>;
+  duplicateSlide(slideId?: string): Promise<void>;
+  renameSlide(slideId: string, name: string): Promise<void>;
+  addSlide(copyOf?: Slide): Promise<void>;
   deleteSlide(slideId: string): Promise<void>;
-  updateTransition(patch: Partial<MagicMoveTransition>): void;
+  updateTransition(patch: Partial<MagicMoveTransition>, group?: symbol): void;
   replayTransition(): Promise<void>;
 
   selectLayer(layerId: string | null): void;
   addLayer(type: NewLayerType): Promise<void>;
   /** onlySlideId を指定すると、その ID の層でも指定スライドだけを更新する(目隠しの全スライド同期をしない) */
-  patchLayer(layerId: string, patch: (layer: Layer) => Layer, onlySlideId?: string): void;
-  commitRect(layerId: string, rect: Rect, snap: boolean): Promise<void>;
+  patchLayer(layerId: string, patch: (layer: Layer) => Layer, onlySlideId?: string, group?: symbol): void;
+  commitRect(layerId: string, rect: Rect, snap: boolean, group?: symbol): Promise<void>;
   moveLayer(layerId: string, direction: 1 | -1): void;
   deleteLayer(layerId: string): Promise<void>;
 
@@ -102,10 +142,30 @@ export interface StudioState {
 
   setViewMode(mode: ViewMode): void;
   setAutoReframe(value: boolean): void;
+  pauseRecording(): Promise<void>;
+  resumeRecording(): Promise<void>;
+  startReplayBuffer(): Promise<void>;
+  stopReplayBuffer(): Promise<void>;
+  saveSettings(output: OutputConfig, dual: DualCanvasConfig): Promise<string | null>;
   toggleRecording(): Promise<void>;
   startStreaming(url: string, config: Partial<OutputConfig>): Promise<string | null>;
   stopStreaming(): Promise<void>;
   pollOutput(): Promise<void>;
+
+  /** 成功なら null、失敗ならエラー文言 */
+  connectChat(config: ChatConnectConfig): Promise<string | null>;
+  disconnectChat(): Promise<void>;
+  refreshChat(): Promise<void>;
+  startWhisper(config: WhisperConfig): Promise<string | null>;
+  stopWhisper(): Promise<void>;
+  refreshWhisper(): Promise<void>;
+  /** チャット接続中・文字起こし中の状態、コメント、字幕を取り込む */
+  pollLive(): Promise<void>;
+  refreshVideoTargets(): Promise<void>;
+  refreshAudioTargets(): Promise<void>;
+  /** null で割り当てを解除する */
+  bindAudioTarget(sourceId: string, target: AudioCaptureTarget | null): void;
+  addAudioSourceFromTarget(target: AudioCaptureTarget): Promise<void>;
 }
 
 const PRIVACY_Z = 100000;
@@ -139,12 +199,31 @@ const latestMove = new Map<string, number>();
 // 直接の移動・変形(矢印キー・インスペクタ・ドラッグ中のプレビュー等)ごとに進める。
 // commitRect のスナップ応答待ち中に直接編集が入ったら、古いスナップ結果で上書きしない
 let layerEditSeq = 0;
+// 状態取得の世代。操作の前後で進め、操作より古い応答で状態を巻き戻さない
+let chatSeq = 0;
+let whisperSeq = 0;
+let targetSeq = 0;
+let videoTargetSeq = 0;
+// 字幕の表示を画面から変えた回数。それより前に始めた状態取得は表示を変えない
+let subtitleSeq = 0;
+// エンジンへ送信中の字幕操作(表示・消去)の数。送信中に始めた状態取得は操作前の表示を返しうるので表示に使わない
+let subtitleWrites = 0;
+// 字幕操作の送信中に取った状態の liveSubtitle を捨てた印。送信後にもう一度状態を取るまで取り込みを続ける
+let liveSubtitleMissed = false;
+// 送信中の消去より前の字幕表示。消去は先に画面へ反映するので、失敗時の戻し先にする(同時の消去でも最初の表示を保つ)
+let subtitleBeforeClear: SubtitleDisplay | null = null;
+// 字幕操作より前に始めた状態取得の liveSubtitle を捨てた印。消去が失敗したらもう一度状態を取らせる
+let liveSubtitleSkipped = false;
 
 const initialData = () => ({
   status: "loading" as const,
   loadError: null,
+  canUndo: false,
+  canRedo: false,
   project: emptyProject(),
   currentSlideId: "",
+  studioMode: { enabled: false, programSlideId: "", programSlide: null, transitioning: false },
+  programTransition: null,
   selectedLayerId: null,
   transition: null,
   viewMode: "landscape" as ViewMode,
@@ -158,7 +237,24 @@ const initialData = () => ({
   meters: null,
   tab: "inspector" as SidebarTab,
   toasts: [] as Toast[],
-  pending: { recording: false, streaming: false, exporting: false, project: false },
+  chatStatus: null,
+  chatConnecting: false,
+  whisperStatus: null,
+  liveSyncPending: false,
+  videoTargets: [] as VideoCaptureTarget[],
+  audioTargets: [] as AudioCaptureTarget[],
+  pending: {
+    studio: false,
+    replay: false,
+    recording: false,
+    streaming: false,
+    exporting: false,
+    project: false,
+    chat: false,
+    whisper: false,
+    videoTargets: false,
+    targets: false,
+  },
 });
 
 const sameValue = (a: unknown, b: unknown) => Object.is(a, b) || JSON.stringify(a) === JSON.stringify(b);
@@ -205,8 +301,30 @@ export function displaySlide(state: StudioState, now = performance.now()) {
   return sampleTransition(state.transition.from, slide, now - state.transition.startedAt);
 }
 
+export function programSlide(state: StudioState, now = performance.now()) {
+  if (!state.studioMode.enabled) return displaySlide(state, now);
+  const slide = state.studioMode.programSlide;
+  if (!slide) return null;
+  const take = state.programTransition;
+  if (take && now - take.startedAt < take.timing.duration_ms) {
+    return sampleTransition(take.from, { ...slide, transition: take.timing }, now - take.startedAt);
+  }
+  return { slide, interpolating: false };
+}
+
 export const isOnAir = (output: OutputStatus | null) =>
-  Boolean(output?.recording.live || output?.streaming.live);
+  Boolean(output?.recording.live || output?.streaming.live || output?.replayBufferActive);
+
+/** チャット接続中か文字起こし中、または取り込みの再試行が残っている間は、エンジン側で増える内容を取り込み続ける */
+export const needsLivePolling = (
+  state: Pick<StudioState, "chatStatus" | "chatConnecting" | "whisperStatus" | "liveSyncPending">,
+) =>
+  Boolean(
+    state.chatStatus?.connected ||
+      state.chatConnecting ||
+      state.whisperStatus?.running ||
+      state.liveSyncPending,
+  );
 
 export const useStudio = create<StudioState>()((set, get) => {
   const api = () => get().api;
@@ -217,9 +335,33 @@ export const useStudio = create<StudioState>()((set, get) => {
     if (tone !== "error") setTimeout(() => get().dismissToast(id), action ? 8000 : 4000);
   };
 
+  // Slide edits are immutable. Keep shared references to unchanged layers, never audio/output state.
+  const snapshot = () => {
+    const { project, currentSlideId, selectedLayerId } = get();
+    return { slides: project.slides, currentSlideId, selectedLayerId };
+  };
+  type Snapshot = ReturnType<typeof snapshot>;
+  const past: Snapshot[] = [];
+  const future: Snapshot[] = [];
+  let lastGroup: symbol | undefined;
+  const clearHistory = () => {
+    past.length = future.length = 0;
+    lastGroup = undefined;
+    set({ canUndo: false, canRedo: false });
+  };
+  const checkpoint = (group?: symbol) => {
+    if (group && group === lastGroup) return;
+    lastGroup = group;
+    past.push(snapshot());
+    if (past.length > 50) past.shift();
+    future.length = 0;
+    set({ canUndo: true, canRedo: false });
+  };
+
   const resync = async () => {
     try {
       const project = await api().getProject();
+      clearHistory();
       set((s) => ({
         project,
         currentSlideId: project.slides.some((x) => x.id === s.currentSlideId)
@@ -298,10 +440,11 @@ export const useStudio = create<StudioState>()((set, get) => {
     });
   };
 
+  let takeSequence = 0;
   const coalesced = (key: string, label: string, task: () => Promise<unknown>) => {
     // 枠は世代ごとに分ける。切替前の未送信の枠に新プロジェクトの更新が合流して一緒に捨てられないようにする
     const epoch = projectEpoch;
-    const slot = `${epoch}:${key}`;
+    const slot = `${epoch}:${takeSequence}:${key}`;
     const scheduled = latest.has(slot);
     latest.set(slot, task);
     if (scheduled) return;
@@ -313,6 +456,32 @@ export const useStudio = create<StudioState>()((set, get) => {
       // 世代違いで送信を飛ばした枠を片付ける(旧世代の枠には以後誰も書き込まない)
       if (epoch !== projectEpoch) latest.delete(slot);
     });
+  };
+
+  const syncSlides = () => {
+    // Later coalesced edits must not overtake this snapshot.
+    takeSequence++;
+    const { slides, currentSlideId } = snapshot();
+    return write("スライドの同期に失敗しました", () => api().replaceSlides(slides, currentSlideId));
+  };
+
+  const restore = async (from: Snapshot[], to: Snapshot[]) => {
+    const { pending, output } = get();
+    if (pending.project || pending.recording || pending.streaming || pending.replay || isOnAir(output)) return;
+    const target = from.pop();
+    if (!target) return;
+    to.push(snapshot());
+    lastGroup = undefined;
+    revision++;
+    set((s) => ({
+      project: { ...s.project, slides: target.slides },
+      currentSlideId: target.currentSlideId,
+      selectedLayerId: target.selectedLayerId,
+      transition: null,
+      canUndo: past.length > 0,
+      canRedo: future.length > 0,
+    }));
+    await syncSlides();
   };
 
   const patchProject = (patch: (project: Project) => Partial<Project>) =>
@@ -337,7 +506,7 @@ export const useStudio = create<StudioState>()((set, get) => {
   // (描画順は z に関係なく目隠しが最前面だが、保存データの z も目隠しを最前面に保つ)
   // 更新は現在のスライド内の層だけに限定する(patchLayer の onlySlideId)。同じ ID の目隠しが別スライドにあっても
   // 座標・z_index を現在のスライドの値で上書きしない(他スライドの目隠しはそのスライド自身の編集で保つ)
-  const keepPrivacyOnTop = () => {
+  const keepPrivacyOnTop = (group: symbol) => {
     const slide = currentSlide(get());
     if (!slide) return;
     const masks = slide.layers.filter(isPrivacyLayer);
@@ -349,23 +518,51 @@ export const useStudio = create<StudioState>()((set, get) => {
     const shift = top + 1 - lowest;
     for (const mask of masks) {
       const z_index = Math.min(I32_MAX, mask.transform.z_index + shift);
-      get().patchLayer(mask.id, (l) => ({ ...l, transform: { ...l.transform, z_index } }), slide.id);
+      get().patchLayer(mask.id, (l) => ({ ...l, transform: { ...l.transform, z_index } }), slide.id, group);
     }
   };
 
+  const insertLayer = async (slide: Slide, layer: Layer) => {
+    const group = Symbol();
+    checkpoint(group);
+    const privacy = isPrivacyLayer(layer);
+    const targets = privacy ? get().project.slides.map((s) => s.id) : [slide.id];
+    for (const slideId of targets) {
+      patchSlide(slideId, (s) => ({ ...s, layers: [...s.layers, layer] }));
+    }
+    // 追加した層の z が既存の目隠し以上なら目隠しを繰り上げる
+    if (!privacy) keepPrivacyOnTop(group);
+    set({ selectedLayerId: layer.id, tab: "inspector" });
+    await write("レイヤーの追加に失敗しました", async () => {
+      for (const slideId of targets) await api().addLayer(slideId, layer);
+    });
+  };
+
   const loadProject = (project: Project, completed: string[] = []) => {
+    clearHistory();
     clearClipFrames();
     revision++;
     projectEpoch++;
+    liveSubtitleMissed = false;
+    liveSubtitleSkipped = false;
+    subtitleBeforeClear = null;
     set((s) => ({
       project,
       currentSlideId: project.slides[0]?.id ?? "",
+      programTransition: null,
+      studioMode: s.studioMode.enabled ? {
+        enabled: true,
+        programSlideId: project.slides[0]?.id ?? "",
+        programSlide: structuredClone(project.slides[0] ?? null),
+        transitioning: false,
+      } : s.studioMode,
       selectedLayerId: null,
       transition: null,
       subtitle: initialSubtitle(project),
       subtitleEnabled: true,
       activeTopicId: null,
       completedTopicIds: completed,
+      liveSyncPending: false,
       viewMode: get().viewMode,
       // 旧プロジェクトの「元に戻す」(削除の復元など)は新しいプロジェクトに混入させない
       toasts: s.toasts.filter((t) => !t.action),
@@ -375,11 +572,118 @@ export const useStudio = create<StudioState>()((set, get) => {
   const setPending = (key: keyof StudioState["pending"], value: boolean) =>
     set((s) => ({ pending: { ...s.pending, [key]: value } }));
 
+  const changeOutput = async (key: "recording" | "replay", run: () => Promise<void>) => {
+    if (get().pending[key]) return;
+    setPending(key, true);
+    try {
+      await enqueue(run);
+    } catch (error) {
+      notify("error", String(error));
+    } finally {
+      await get().pollOutput();
+      setPending(key, false);
+    }
+  };
+
   const sendDualCanvas = (patch: (config: DualCanvasConfig) => DualCanvasConfig) => {
     const config = patch(get().project.dual_canvas);
     patchProject(() => ({ dual_canvas: config }));
     coalesced("dual", "キャンバス設定に失敗しました", () => api().updateDualCanvas(config));
   };
+
+  const appendNew = <T extends { id: string }>(current: T[], incoming: T[]) => {
+    const known = new Set(current.map((item) => item.id));
+    const fresh = incoming.filter((item) => !known.has(item.id));
+    return fresh.length ? [...current, ...fresh] : current;
+  };
+
+  /**
+   * エンジンの並び(正本)に揃えつつ、既知の項目は画面側の値(ピン留めなど)を保つ。
+   * 画面にだけある項目は、直前に並んでいたエンジン側の項目の後ろに相対位置を保って残す。
+   * 先に画面へ足された新しい項目のせいで履歴が [B, A] に逆転しないようにする
+   */
+  const mergeOrdered = <T extends { id: string }>(current: T[], incoming: T[]) => {
+    const order = new Map(incoming.map((item, index) => [item.id, index]));
+    const local = new Map(current.map((item) => [item.id, item]));
+    const merged: T[] = [];
+    let next = 0;
+    const emitThrough = (end: number) => {
+      for (const item of incoming.slice(next, end + 1)) merged.push(local.get(item.id) ?? item);
+      next = Math.max(next, end + 1);
+    };
+    for (const item of current) {
+      const index = order.get(item.id);
+      if (index === undefined) merged.push(item);
+      else emitThrough(index);
+    }
+    emitThrough(incoming.length - 1);
+    const same = merged.length === current.length && merged.every((item, i) => item === current[i]);
+    return same ? current : merged;
+  };
+
+  // エンジン側で増えた分を履歴に足し、並びはエンジンに揃える。ピン留めなど画面で変えた値は上書きしない。表示は変えない
+  const absorbLive = (engine: Project) =>
+    set((s) => ({
+      // 送信中に捨てた liveSubtitle があれば、送信後にもう一度状態を取るまで取り込みを続ける
+      liveSyncPending: liveSubtitleMissed,
+      project: {
+        ...s.project,
+        comments: mergeOrdered(s.project.comments, engine.comments),
+        subtitles: mergeOrdered(s.project.subtitles, engine.subtitles),
+      },
+    }));
+
+  /** 状態取得を始める直前に呼び、応答の字幕表示を使ってよいかの印を取る */
+  const liveToken = () => ({ seq: subtitleWrites ? null : subtitleSeq, epoch: projectEpoch });
+
+  /**
+   * WhisperStatus.liveSubtitle(エンジンの字幕表示の正本)を画面に写す。
+   * 取得を始めてから画面で字幕を操作した・プロジェクトを切り替えた・送信中の字幕操作があった場合は古いので使わない。
+   * live の字幕は履歴にも足し、getProject() が失敗していても履歴と表示を揃える
+   */
+  const applyLiveSubtitle = (status: WhisperStatus, token: ReturnType<typeof liveToken>) => {
+    const live = status.liveSubtitle;
+    if (!live || token.epoch !== projectEpoch) return;
+    if (token.seq === null) {
+      // 字幕操作の送信中に始めた取得は操作前の表示を返しうる。停止直後でももう一度状態を取らせる
+      liveSubtitleMissed = true;
+      set({ liveSyncPending: true });
+      return;
+    }
+    if (token.seq !== subtitleSeq) {
+      // 取得中に字幕操作が入った表示は使わない。再取得は消去が失敗した時だけ求める
+      liveSubtitleSkipped = true;
+      return;
+    }
+    liveSubtitleMissed = false;
+    liveSubtitleSkipped = false;
+    set((s) => ({
+      subtitle: live,
+      ...(live.state === "live"
+        ? { project: { ...s.project, subtitles: appendNew(s.project.subtitles, [live.entry]) } }
+        : {}),
+    }));
+  };
+
+  // 書き込みキューに積むことで、プロジェクト切替と重ならないようにする
+  const mergeLive = () => {
+    const epoch = projectEpoch;
+    return enqueue(async () => {
+      if (epoch !== projectEpoch) return;
+      const engine = await api().getProject();
+      if (epoch !== projectEpoch) return;
+      absorbLive(engine);
+    }).catch(() => {
+      // 次の周期で再試行する。停止・切断の直後でも needsLivePolling が true のままになる
+      if (epoch === projectEpoch) set({ liveSyncPending: true });
+    });
+  };
+
+  const applyChat = (chatStatus: ChatStatus) =>
+    set((s) => ({
+      chatStatus,
+      chatConnecting: s.chatConnecting && !chatStatus.connected && chatStatus.lastError === null,
+    }));
 
   return {
     api: createStudioApi({ clip: browserClipSink }),
@@ -395,12 +699,13 @@ export const useStudio = create<StudioState>()((set, get) => {
         if (first) await api().selectSlide(first.id);
         await api().toggleSubtitleOverlay(true);
         await api().setActiveTopic(null);
-        const [audio_sources, output] = await Promise.all([
+        const [audio_sources, output, studioMode] = await Promise.all([
           api().getAudioState(),
           api().getOutputStats(),
+          api().getStudioMode(),
         ]);
         patchProject(() => ({ audio_sources }));
-        set({ output, status: "ready" });
+        set({ output, studioMode, status: "ready" });
       } catch (error) {
         set({ status: "failed", loadError: String(error) });
         return;
@@ -410,6 +715,8 @@ export const useStudio = create<StudioState>()((set, get) => {
         .getSystemCapabilities()
         .then((capabilities) => set({ capabilities }))
         .catch((error) => notify("error", `環境情報の取得に失敗しました: ${String(error)}`));
+      // どれも失敗は内部で処理するので、起動は止まらない
+      await Promise.all([get().refreshChat(), get().refreshWhisper(), get().refreshAudioTargets(), get().refreshVideoTargets()]);
     },
 
     setTab: (tab) => set({ tab }),
@@ -450,7 +757,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       );
     },
 
-    async importJson(json) {
+    async importJson(json, success) {
       if (isOnAir(get().output)) return "録画・配信を停止してから読み込んでください";
       setPending("project", true);
       try {
@@ -465,13 +772,53 @@ export const useStudio = create<StudioState>()((set, get) => {
           project,
           Array.isArray(completed) ? completed.filter((x) => typeof x === "string") : [],
         );
-        notify("success", `「${project.name}」を読み込みました`);
+        notify("success", success?.message ?? `「${project.name}」を読み込みました`, success?.action);
         return null;
       } catch (error) {
         return String(error);
       } finally {
         setPending("project", false);
       }
+    },
+
+    async toggleStudioMode() {
+      if (get().pending.studio) return;
+      setPending("studio", true);
+      // Edits queued after this snapshot must not replace earlier coalesced writes.
+      takeSequence++;
+      const studioMode = await write("スタジオモードの切り替えに失敗しました", () =>
+        api().setStudioMode(!get().studioMode.enabled),
+      );
+      if (studioMode) set({ studioMode, programTransition: null });
+      setPending("studio", false);
+    },
+
+    async transitionToProgram(opts = {}) {
+      if (!get().studioMode.enabled || get().pending.studio || !currentSlide(get())) return;
+      setPending("studio", true);
+      takeSequence++;
+      await write("送出に失敗しました", async () => {
+        const startedAt = performance.now();
+        const from = programSlide(get(), startedAt)?.slide;
+        const studioMode = await api().transitionToProgram(opts.duration_ms, opts.easing);
+        const target = studioMode.programSlide;
+        if (!studioMode.transitioning || !from || !target) {
+          set({ studioMode, programTransition: null });
+          return;
+        }
+        const timing = {
+          duration_ms: Math.min(60000, opts.duration_ms ?? target.transition.duration_ms),
+          easing: opts.easing ?? target.transition.easing,
+        };
+        const programTransition = { from, startedAt, timing };
+        set({ studioMode, programTransition });
+        setTimeout(() => {
+          if (get().programTransition === programTransition) {
+            set({ studioMode: { ...studioMode, transitioning: false }, programTransition: null });
+          }
+        }, Math.max(0, timing.duration_ms - (performance.now() - startedAt)));
+      });
+      setPending("studio", false);
     },
 
     async selectSlide(slideId) {
@@ -494,11 +841,29 @@ export const useStudio = create<StudioState>()((set, get) => {
       await write("スライドの切り替えに失敗しました", () => api().selectSlide(slideId));
     },
 
-    async addSlide() {
-      const base = currentSlide(get());
+    undo: () => restore(past, future),
+    redo: () => restore(future, past),
+
+    async renameSlide(slideId, name) {
+      const slide = get().project.slides.find((s) => s.id === slideId);
+      const trimmed = name.trim();
+      if (!slide || !trimmed || slide.name === trimmed) return;
+      checkpoint();
+      patchSlide(slideId, (s) => ({ ...s, name: trimmed }));
+      set({ transition: null });
+      await syncSlides();
+    },
+
+    async duplicateSlide(slideId = get().currentSlideId) {
+      const slide = get().project.slides.find((s) => s.id === slideId);
+      if (slide) await get().addSlide(slide);
+    },
+
+    async addSlide(copyOf) {
+      const base = copyOf ?? currentSlide(get());
       const count = get().project.slides.length + 1;
       const slide: Slide = base
-        ? { ...structuredClone(base), id: makeId("slide"), name: `Slide ${count}` }
+        ? { ...structuredClone(base), id: makeId("slide"), name: copyOf ? `${copyOf.name} のコピー` : `Slide ${count}` }
         : {
             id: makeId("slide"),
             name: `Slide ${count}`,
@@ -506,10 +871,10 @@ export const useStudio = create<StudioState>()((set, get) => {
             layers: [],
             transition: { duration_ms: 450, easing: "ease_in_out" },
           };
-      const added = await write("スライドの追加に失敗しました", () => api().addSlide(slide));
-      if (!added) return;
-      patchProject((p) => ({ slides: [...p.slides, added] }));
-      await get().selectSlide(added.id);
+      checkpoint();
+      patchProject((p) => ({ slides: [...p.slides, slide] }));
+      void write("スライドの追加に失敗しました", () => api().addSlide(slide));
+      await get().selectSlide(slide.id);
     },
 
     async deleteSlide(slideId) {
@@ -520,17 +885,20 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
       const index = slides.findIndex((slide) => slide.id === slideId);
       if (index < 0) return;
+      checkpoint();
       if (slideId === get().currentSlideId) {
-        await get().selectSlide(slides[index === 0 ? 1 : index - 1]!.id);
+        void get().selectSlide(slides[index === 0 ? 1 : index - 1]!.id);
       }
       patchProject((p) => ({ slides: p.slides.filter((slide) => slide.id !== slideId) }));
       await write("スライドの削除に失敗しました", () => api().deleteSlide(slideId));
     },
 
-    updateTransition(patch) {
+    updateTransition(patch, group) {
       const slide = currentSlide(get());
       if (!slide) return;
       const transition = { ...slide.transition, ...patch };
+      if (sameValue(slide.transition, transition)) return;
+      checkpoint(group);
       patchSlide(slide.id, (s) => ({ ...s, transition }));
       coalesced(`transition:${slide.id}`, "遷移の更新に失敗しました", () =>
         api().updateTransition(slide.id, transition),
@@ -555,6 +923,19 @@ export const useStudio = create<StudioState>()((set, get) => {
     selectLayer: (selectedLayerId) =>
       set(selectedLayerId ? { selectedLayerId, tab: "inspector" } : { selectedLayerId }),
 
+    async duplicateLayer(layerId) {
+      const slide = currentSlide(get());
+      const original = findLayer(layerId);
+      if (!slide || !original) return;
+      const copy = structuredClone(original);
+      copy.id = makeId("layer");
+      copy.name += " のコピー";
+      copy.transform.x += 24;
+      copy.transform.y += 24;
+      copy.transform.z_index = Math.min(I32_MAX, copy.transform.z_index + 1);
+      await insertLayer(slide, sanitizeLayer(copy));
+    },
+
     async addLayer(type) {
       const slide = currentSlide(get());
       if (!slide) return;
@@ -565,12 +946,19 @@ export const useStudio = create<StudioState>()((set, get) => {
         Math.max(0, ...slide.layers.filter((l) => !isPrivacyLayer(l)).map((l) => l.transform.z_index)) + 10,
       );
       const base = { id: makeId(type), group_id: null as string | null };
+      const sourceLayer = (name: string, kind: Layer["kind"]): Layer => ({
+        ...base, name, kind,
+        transform: defaultTransform({ x: 320, y: 180, width: 1280, height: 720, z_index: z }),
+      });
       const layers: Record<NewLayerType, () => Layer> = {
-        screen: () => ({
-          ...base,
-          name: "画面キャプチャ",
-          kind: { kind: "screen", source_id: "screen-0" },
-          transform: defaultTransform({ x: 320, y: 180, width: 1280, height: 720, z_index: z }),
+        screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
+        window: () => sourceLayer("ウィンドウ", { kind: "window", source_id: "", title: "" }),
+        image: () => sourceLayer("画像", { kind: "image", path: "" }),
+        media: () => sourceLayer("メディア", {
+          kind: "media", path: "", playing: true, looping: true, volume: 1, muted: false,
+        }),
+        browser: () => sourceLayer("ブラウザ", {
+          kind: "browser", url: "", width: 1280, height: 720, fps: 30, css: "",
         }),
         camera: () => ({
           ...base,
@@ -618,26 +1006,19 @@ export const useStudio = create<StudioState>()((set, get) => {
           }),
         }),
       };
-      const layer = layers[type]();
-      const targets = type === "privacy" ? get().project.slides.map((s) => s.id) : [slide.id];
-      for (const slideId of targets) {
-        patchSlide(slideId, (s) => ({ ...s, layers: [...s.layers, layer] }));
-      }
-      // 追加した層の z が既存の目隠し以上なら目隠しを繰り上げる
-      if (type !== "privacy") keepPrivacyOnTop();
-      set({ selectedLayerId: layer.id, tab: "inspector" });
-      await write("レイヤーの追加に失敗しました", async () => {
-        for (const slideId of targets) await api().addLayer(slideId, layer);
-      });
+      await insertLayer(slide, layers[type]());
     },
 
-    patchLayer(layerId, patch, onlySlideId) {
+    patchLayer(layerId, patch, onlySlideId, group) {
       const slide = onlySlideId
         ? get().project.slides.find((s) => s.id === onlySlideId)
         : currentSlide(get());
       const current = slide?.layers.find((layer) => layer.id === layerId);
       if (!current || !slide) return;
-      const next = patch(current);
+      const edited = patch(current);
+      const next = edited.kind.kind === "media" || edited.kind.kind === "browser" ? sanitizeLayer(edited) : edited;
+      if (sameValue(current, next)) return;
+      checkpoint(group);
       layerEditSeq++;
       // 目隠しの変更は同じ ID の目隠しがある他スライドへ同期する(onlySlideId 指定時は対象スライドだけ更新する)。
       // 他スライドで同じ ID が通常レイヤーなら別の層なので触れない。
@@ -664,7 +1045,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
-    async commitRect(layerId, rect, snap) {
+    async commitRect(layerId, rect, snap, group) {
       // 開始時のスライドと世代を捕捉し、スナップ応答の到着時に変わっていたら捨てる
       // (切替後のスライドや、同じ層への新しい移動を古い応答で上書きしない)
       const slideId = get().currentSlideId;
@@ -691,7 +1072,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         layerEditSeq !== startEdit;
       if (latestMove.get(key) === seq) latestMove.delete(key);
       if (stale) return;
-      get().patchLayer(layerId, (l) => ({ ...l, transform: { ...l.transform, ...target } }));
+      get().patchLayer(layerId, (l) => ({ ...l, transform: { ...l.transform, ...target } }), undefined, group);
     },
 
     moveLayer(layerId, direction) {
@@ -703,16 +1084,17 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (index < 0 || other < 0 || other >= ordered.length) return;
       if (isPrivacyLayer(ordered[index]!) || isPrivacyLayer(ordered[other]!)) return;
       [ordered[index], ordered[other]] = [ordered[other]!, ordered[index]!];
+      const group = Symbol();
       let z = 0;
       for (const layer of ordered) {
         if (isPrivacyLayer(layer)) continue;
         const z_index = z;
         z += 10;
         if (layer.transform.z_index !== z_index) {
-          get().patchLayer(layer.id, (l) => ({ ...l, transform: { ...l.transform, z_index } }), slide.id);
+          get().patchLayer(layer.id, (l) => ({ ...l, transform: { ...l.transform, z_index } }), slide.id, group);
         }
       }
-      keepPrivacyOnTop();
+      keepPrivacyOnTop(group);
     },
 
     async deleteLayer(layerId) {
@@ -721,6 +1103,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (!slide || !layer) return;
       const targets = isPrivacyLayer(layer) ? privacySlidesWith(layerId).map((s) => s.id) : [slide.id];
       // 元に戻す時は各スライド自身の層を戻す(現在のスライドの座標で他スライドを上書きしない)
+      checkpoint();
       const owned = new Map<string, Layer>();
       for (const s of get().project.slides) {
         const own = s.layers.find((l) => l.id === layerId);
@@ -739,7 +1122,11 @@ export const useStudio = create<StudioState>()((set, get) => {
         },
         `「${layer.name}」を削除しました`,
         () => {
-          const alive = targets.filter((id) => get().project.slides.some((s) => s.id === id));
+          const alive = targets.filter((id) => get().project.slides.some(
+            (s) => s.id === id && !s.layers.some((l) => l.id === layerId),
+          ));
+          if (!alive.length) return;
+          checkpoint();
           for (const slideId of alive) {
             const own = owned.get(slideId) ?? layer;
             patchSlide(slideId, (s) => ({ ...s, layers: [...s.layers, own] }));
@@ -754,7 +1141,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     patchAudio(sourceId, patch) {
       const current = get().project.audio_sources.find((s) => s.id === sourceId);
       if (!current) return;
-      const next = { ...current, ...patch };
+      const next = sanitizeAudio({ ...current, ...patch });
       patchProject((p) => ({
         audio_sources: p.audio_sources.map((s) => (s.id === sourceId ? next : s)),
       }));
@@ -795,7 +1182,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     async simulateComment() {
       const comment = await write("コメントの受信に失敗しました", () => api().simulateComment());
-      if (comment) patchProject((p) => ({ comments: [...p.comments, comment] }));
+      if (comment) patchProject((p) => ({ comments: appendNew(p.comments, [comment]) }));
     },
 
     async addComment(author, message) {
@@ -809,7 +1196,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           pinned: false,
         }),
       );
-      if (comment) patchProject((p) => ({ comments: [...p.comments, comment] }));
+      if (comment) patchProject((p) => ({ comments: appendNew(p.comments, [comment]) }));
     },
 
     async togglePin(commentId) {
@@ -867,7 +1254,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           id: makeId("mark"),
           timestamp_ms: 0,
           label: label || `ハイライト ${count}`,
-          duration_ms: 15000,
+          duration_ms: get().project.output.replay_buffer_seconds * 1000,
         }),
       );
       if (marker) {
@@ -893,6 +1280,9 @@ export const useStudio = create<StudioState>()((set, get) => {
     async pushSubtitle({ speaker, text, translation }) {
       if (!text.trim()) return false;
       const now = Math.round(performance.now());
+      const seq = ++subtitleSeq;
+      const epoch = projectEpoch;
+      subtitleWrites++;
       const entry = await write("字幕の表示に失敗しました", () =>
         api().pushSubtitle({
           id: makeId("sub"),
@@ -902,16 +1292,48 @@ export const useStudio = create<StudioState>()((set, get) => {
           language: "ja",
           translation: translation.trim() || null,
         }),
-      );
+      ).finally(() => subtitleWrites--);
       if (!entry) return false;
-      patchProject((p) => ({ subtitles: [...p.subtitles, entry] }));
-      set({ subtitle: { state: "live", entry } });
+      patchProject((p) => ({ subtitles: appendNew(p.subtitles, [entry]) }));
+      // 応答待ちの間に消去・別の表示操作が入ったら、古い表示で上書きしない
+      if (seq === subtitleSeq && epoch === projectEpoch) set({ subtitle: { state: "live", entry } });
       return true;
     },
 
     async clearSubtitle() {
+      // 表示の正本はエンジンの liveSubtitle。画面は先に消し、失敗したら送信前の表示へ戻す
+      const seq = ++subtitleSeq;
+      const epoch = projectEpoch;
+      if (subtitleWrites === 0) subtitleBeforeClear = get().subtitle;
       set({ subtitle: { state: "cleared" } });
-      await write("字幕の消去に失敗しました", () => api().clearSubtitle());
+      subtitleWrites++;
+      const ok = await write("字幕の消去に失敗しました", async () => {
+        await api().clearSubtitle();
+        return true;
+      }).finally(() => {
+        subtitleWrites--;
+      });
+      if (ok) {
+        if (subtitleWrites === 0) {
+          subtitleBeforeClear = null;
+          liveSubtitleSkipped = false;
+        }
+        return;
+      }
+      if (seq === subtitleSeq && epoch === projectEpoch) {
+        // 最後の字幕操作が失敗した。同時の消去がすべて失敗しても最初の表示へ戻す
+        const fallback = subtitleBeforeClear;
+        subtitleBeforeClear = null;
+        if (fallback) set({ subtitle: fallback });
+        if (liveSubtitleSkipped) {
+          // 消去前に始めた取得の表示を捨てていたので、エンジンの表示をもう一度取り込む
+          liveSubtitleSkipped = false;
+          liveSubtitleMissed = true;
+          set({ liveSyncPending: true });
+        }
+      } else if (subtitleWrites === 0) {
+        subtitleBeforeClear = null;
+      }
     },
 
     async toggleSubtitleOverlay() {
@@ -934,6 +1356,29 @@ export const useStudio = create<StudioState>()((set, get) => {
       sendDualCanvas((config) => ({ ...config, auto_reframe }));
     },
 
+    pauseRecording: () => changeOutput("recording", () => api().pauseRecording()),
+    resumeRecording: () => changeOutput("recording", () => api().resumeRecording()),
+    startReplayBuffer: () => changeOutput("replay", () => api().startReplayBuffer()),
+    stopReplayBuffer: () => changeOutput("replay", () => api().stopReplayBuffer()),
+
+    async saveSettings(output, dual) {
+      setPending("project", true);
+      try {
+        await enqueue(async () => {
+          const next = await api().updateOutputConfig(output);
+          patchProject(() => ({ output: next }));
+          const dual_canvas = await api().updateDualCanvas(dual);
+          patchProject(() => ({ dual_canvas }));
+        });
+        await get().pollOutput();
+        return null;
+      } catch (error) {
+        return String(error);
+      } finally {
+        setPending("project", false);
+      }
+    },
+
     async toggleRecording() {
       if (get().pending.recording) return;
       setPending("recording", true);
@@ -948,7 +1393,9 @@ export const useStudio = create<StudioState>()((set, get) => {
           );
         } else {
           const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
-          const path = `flat-stream-${stamp}.mp4`;
+          const { record_format, record_path } = get().project.output;
+          const path = record_path === `recording.${record_format}`
+            ? `flat-stream-${stamp}.${record_format}` : record_path;
           await enqueue(() => api().startRecording(path));
           set({ recordingPath: path });
         }
@@ -1006,6 +1453,178 @@ export const useStudio = create<StudioState>()((set, get) => {
       } catch {
         // 次の周期で再試行する
       }
+    },
+
+    async connectChat(config) {
+      if (get().pending.chat) return null;
+      chatSeq++;
+      setPending("chat", true);
+      try {
+        const chatStatus = await api().connectChat(config);
+        chatSeq++;
+        set({ chatStatus, chatConnecting: !chatStatus.connected && chatStatus.lastError === null });
+        return null;
+      } catch (error) {
+        set({ chatConnecting: false });
+        // 失敗しても前の接続は切れているので、実際の状態を取り直す
+        await get().refreshChat();
+        return String(error);
+      } finally {
+        setPending("chat", false);
+      }
+    },
+
+    async disconnectChat() {
+      if (get().pending.chat) return;
+      chatSeq++;
+      setPending("chat", true);
+      try {
+        const chatStatus = await api().disconnectChat();
+        chatSeq++;
+        set({ chatStatus, chatConnecting: false });
+        await mergeLive();
+      } catch (error) {
+        notify("error", `チャットの切断: ${String(error)}`);
+      } finally {
+        setPending("chat", false);
+      }
+    },
+
+    async refreshChat() {
+      const seq = ++chatSeq;
+      try {
+        const chatStatus = await api().getChatStatus();
+        if (seq === chatSeq) applyChat(chatStatus);
+      } catch {
+        // 状態が取れなくても操作は続けられる
+      }
+    },
+
+    async startWhisper(config) {
+      if (get().pending.whisper) return null;
+      whisperSeq++;
+      setPending("whisper", true);
+      try {
+        const token = liveToken();
+        const whisperStatus = await api().startWhisperSubtitles(config);
+        whisperSeq++;
+        set({ whisperStatus });
+        applyLiveSubtitle(whisperStatus, token);
+        return null;
+      } catch (error) {
+        await get().refreshWhisper();
+        return String(error);
+      } finally {
+        setPending("whisper", false);
+      }
+    },
+
+    async stopWhisper() {
+      if (get().pending.whisper) return;
+      whisperSeq++;
+      setPending("whisper", true);
+      try {
+        const token = liveToken();
+        const whisperStatus = await api().stopWhisperSubtitles();
+        whisperSeq++;
+        set({ whisperStatus });
+        applyLiveSubtitle(whisperStatus, token);
+        // 直前の周期以降に確定した字幕を取りこぼさない
+        await mergeLive();
+      } catch (error) {
+        notify("error", `自動字幕の停止: ${String(error)}`);
+      } finally {
+        setPending("whisper", false);
+      }
+    },
+
+    async refreshWhisper() {
+      const seq = ++whisperSeq;
+      const token = liveToken();
+      try {
+        const whisperStatus = await api().getWhisperStatus();
+        if (seq !== whisperSeq) return;
+        set({ whisperStatus });
+        applyLiveSubtitle(whisperStatus, token);
+      } catch {
+        // 状態が取れなくても操作は続けられる
+      }
+    },
+
+    async pollLive() {
+      const epoch = projectEpoch;
+      // 自分より前に始めた取得の応答が後から届いても、新しい状態を巻き戻さない
+      const chat = ++chatSeq;
+      const whisper = ++whisperSeq;
+      const token = liveToken();
+      // 片方の取得失敗で、もう片方の状態更新と取り込みを止めない
+      const [chatResult, whisperResult] = await Promise.allSettled([
+        api().getChatStatus(),
+        api().getWhisperStatus(),
+      ]);
+      if (epoch !== projectEpoch) return;
+      if (chatResult.status === "fulfilled" && chat === chatSeq) applyChat(chatResult.value);
+      if (whisperResult.status === "fulfilled" && whisper === whisperSeq) {
+        set({ whisperStatus: whisperResult.value });
+        applyLiveSubtitle(whisperResult.value, token);
+      }
+      // 両方失敗したらエンジンに届いていない。取り込みは次の周期に任せる
+      if (chatResult.status === "rejected" && whisperResult.status === "rejected") return;
+      // 状態より後に取ることで、停止を検知した周期でも最後の分まで入る
+      await mergeLive();
+    },
+
+    async refreshVideoTargets() {
+      const seq = ++videoTargetSeq;
+      setPending("videoTargets", true);
+      try {
+        const videoTargets = await api().listVideoTargets();
+        if (seq === videoTargetSeq) {
+          set(({ capabilities }) => ({
+            videoTargets,
+            capabilities: capabilities && { ...capabilities, videoSources: videoTargets.map((t) => t.sourceSpec) },
+          }));
+        }
+      } catch (error) {
+        if (seq === videoTargetSeq) notify("error", `映像入力の検出に失敗しました: ${String(error)}`);
+      } finally {
+        if (seq === videoTargetSeq) setPending("videoTargets", false);
+      }
+    },
+
+    async refreshAudioTargets() {
+      const seq = ++targetSeq;
+      setPending("targets", true);
+      try {
+        const audioTargets = await api().listAudioTargets();
+        if (seq === targetSeq) set({ audioTargets });
+      } catch (error) {
+        if (seq === targetSeq) notify("error", `音声入力の検出に失敗しました: ${String(error)}`);
+      } finally {
+        if (seq === targetSeq) setPending("targets", false);
+      }
+    },
+
+    bindAudioTarget(sourceId, target) {
+      // kind が virtual のままだとエンジンは実デバイスを開かないので、対象の種類に合わせる
+      get().patchAudio(
+        sourceId,
+        target
+          ? { device_spec: target.deviceSpec, app_name: target.appName, kind: target.kind }
+          : { device_spec: null, app_name: null },
+      );
+    },
+
+    async addAudioSourceFromTarget(target) {
+      const source = defaultAudioSource({
+        id: makeId("audio"),
+        name: target.name,
+        kind: target.kind,
+        app_name: target.appName,
+        device_spec: target.deviceSpec,
+      });
+      const added = await write("音声ソースの追加に失敗しました", () => api().addAudioSource(source));
+      if (added) patchProject((p) => ({ audio_sources: [...p.audio_sources, added] }));
     },
   };
 });

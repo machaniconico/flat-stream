@@ -1,4 +1,4 @@
-import { X } from "lucide-react";
+import { ChevronRight, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 
 export function Segmented<T extends string>({
@@ -7,26 +7,90 @@ export function Segmented<T extends string>({
   options,
   onChange,
   disabled,
+  focusFirst,
 }: {
   label: string;
   value: T | null;
   options: { value: T; label: string }[];
   onChange: (value: T) => void;
   disabled?: boolean;
+  focusFirst?: boolean;
 }) {
   return (
     <div className="seg" role="group" aria-label={label}>
-      {options.map((option) => (
+      {options.map((option, index) => (
         <button
           key={option.value}
           type="button"
           aria-pressed={value === option.value}
           disabled={disabled}
+          data-autofocus={focusFirst && index === 0 ? true : undefined}
           onClick={() => onChange(option.value)}
         >
           {option.label}
         </button>
       ))}
+    </div>
+  );
+}
+
+const PILL_DOT = {
+  idle: "bg-faint",
+  wait: "bg-select",
+  on: "bg-mon",
+  warn: "bg-warn",
+} as const;
+
+/** 色だけに頼らないよう、点と必ず文言を組にする */
+export function StatusPill({ tone, children }: { tone: keyof typeof PILL_DOT; children: string }) {
+  return (
+    <span className="flex min-w-0 items-center gap-1.5 text-[11px] text-muted" title={children}>
+      <span aria-hidden="true" className={`size-1.5 flex-none rounded-full ${PILL_DOT[tone]}`} />
+      <span className="num min-w-0 [overflow-wrap:anywhere]">{children}</span>
+    </span>
+  );
+}
+
+/** 閉じている間も中身は保持する(入力途中の値を失わない) */
+export function Disclosure({
+  title,
+  status,
+  children,
+  notice,
+  defaultOpen = false,
+}: {
+  title: string;
+  status: ReactNode;
+  children: ReactNode;
+  /** 閉じていても見せる内容(エラーや直近の結果) */
+  notice?: ReactNode;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const id = useId();
+  return (
+    <div className="rounded-md border border-line">
+      <div className="flex items-center gap-2 pr-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={id}
+          onClick={() => setOpen(!open)}
+          className="flex min-h-[30px] flex-none items-center gap-1 rounded-md pr-2 pl-1.5 font-medium hover:bg-raised"
+        >
+          <ChevronRight
+            size={13}
+            aria-hidden="true"
+            className={`text-faint transition-transform duration-150 ${open ? "rotate-90" : ""}`}
+          />
+          {title}
+        </button>
+        <div className="flex min-w-0 flex-1 justify-end">{status}</div>
+      </div>
+      {notice}
+      <div id={id} hidden={!open} className="border-t border-line p-2">
+        {children}
+      </div>
     </div>
   );
 }
@@ -139,7 +203,7 @@ export function Modal({
     const focusable = () =>
       Array.from(
         panel.querySelectorAll<HTMLElement>(
-          "button:not(:disabled), input:not(:disabled), select, textarea, [tabindex='0']",
+          "button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex='0']:not(:disabled)",
         ),
       );
     (panel.querySelector<HTMLElement>("[data-autofocus]") ?? focusable()[0])?.focus();

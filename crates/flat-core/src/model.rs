@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -197,6 +198,30 @@ pub enum LayerKind {
         #[serde(default)]
         device_id: String,
     },
+    Media {
+        #[serde(default)]
+        path: String,
+        #[serde(default = "default_true")]
+        looping: bool,
+        #[serde(default = "default_true")]
+        playing: bool,
+        #[serde(default = "default_one")]
+        volume: f32,
+        #[serde(default)]
+        muted: bool,
+    },
+    Browser {
+        #[serde(default)]
+        url: String,
+        #[serde(default = "default_browser_width")]
+        width: u32,
+        #[serde(default = "default_browser_height")]
+        height: u32,
+        #[serde(default)]
+        css: String,
+        #[serde(default = "default_browser_fps")]
+        fps: u32,
+    },
     Image {
         #[serde(default)]
         path: String,
@@ -228,6 +253,27 @@ pub enum LayerKind {
         language: Option<String>,
     },
 }
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_browser_width() -> u32 {
+    1280
+}
+
+fn default_browser_height() -> u32 {
+    720
+}
+
+fn default_browser_fps() -> u32 {
+    30
+}
+
 
 fn default_font_size() -> f32 {
     32.0
@@ -423,6 +469,103 @@ fn css_number(s: &str) -> Option<(f64, bool)> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LayerFilter {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub kind: LayerFilterKind,
+}
+
+fn default_key_color() -> String {
+    "#00b140".into()
+}
+fn default_similarity() -> f32 {
+    0.35
+}
+fn default_smoothness() -> f32 {
+    0.1
+}
+fn default_spill() -> f32 {
+    0.2
+}
+fn default_sharpen() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LayerFilterKind {
+    ChromaKey {
+        #[serde(default = "default_key_color")]
+        key_color: String,
+        #[serde(default = "default_similarity")]
+        similarity: f32,
+        #[serde(default = "default_smoothness")]
+        smoothness: f32,
+        #[serde(default = "default_spill")]
+        spill: f32,
+    },
+    ColorCorrection {
+        #[serde(default)]
+        brightness: f32,
+        #[serde(default)]
+        contrast: f32,
+        #[serde(default)]
+        saturation: f32,
+        #[serde(default = "default_one")]
+        gamma: f32,
+    },
+    Sharpen {
+        #[serde(default = "default_sharpen")]
+        amount: f32,
+    },
+    Flip {
+        #[serde(default)]
+        horizontal: bool,
+        #[serde(default)]
+        vertical: bool,
+    },
+}
+
+impl LayerFilterKind {
+    fn sanitize(&mut self) {
+        match self {
+            Self::ChromaKey {
+                key_color,
+                similarity,
+                smoothness,
+                spill,
+            } => {
+                if !key_color
+                    .strip_prefix('#')
+                    .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    *key_color = default_key_color();
+                }
+                *similarity = finite_or(*similarity, default_similarity()).clamp(0.0, 1.0);
+                *smoothness = finite_or(*smoothness, default_smoothness()).clamp(0.0, 1.0);
+                *spill = finite_or(*spill, default_spill()).clamp(0.0, 1.0);
+            }
+            Self::ColorCorrection {
+                brightness,
+                contrast,
+                saturation,
+                gamma,
+            } => {
+                *brightness = finite_or(*brightness, 0.0).clamp(-1.0, 1.0);
+                *contrast = finite_or(*contrast, 0.0).clamp(-1.0, 1.0);
+                *saturation = finite_or(*saturation, 0.0).clamp(-1.0, 1.0);
+                *gamma = finite_or(*gamma, 1.0).clamp(0.1, 3.0);
+            }
+            Self::Sharpen { amount } => {
+                *amount = finite_or(*amount, default_sharpen()).clamp(0.0, 2.0);
+            }
+            Self::Flip { .. } => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Layer {
     pub id: String,
     pub name: String,
@@ -431,6 +574,8 @@ pub struct Layer {
     #[serde(default)]
     pub transform: Transform,
     pub kind: LayerKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filters: Vec<LayerFilter>,
 }
 
 impl Layer {
@@ -439,6 +584,7 @@ impl Layer {
             id: id.into(),
             name: name.into(),
             group_id: None,
+            filters: Vec::new(),
             transform: Transform::default(),
             kind,
         }
@@ -447,6 +593,19 @@ impl Layer {
     pub fn with_transform(mut self, transform: Transform) -> Self {
         self.transform = transform;
         self
+    }
+
+    pub fn validate_filter_ids(&self) -> Result<(), CoreError> {
+        let mut ids = HashSet::new();
+        for filter in &self.filters {
+            if !ids.insert(&filter.id) {
+                return Err(CoreError::Invalid(format!(
+                    "Duplicate filter id '{}' in layer '{}'",
+                    filter.id, self.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Privacy masks (blurred layers or the "privacy" group) must cover other layers.
@@ -476,8 +635,27 @@ impl Layer {
 
     pub fn sanitize(&mut self) {
         self.transform.sanitize();
-        if let LayerKind::Text { font_size, .. } = &mut self.kind {
-            *font_size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0);
+        for filter in &mut self.filters {
+            filter.kind.sanitize();
+        }
+        match &mut self.kind {
+            LayerKind::Text { font_size, .. } => {
+                *font_size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0);
+            }
+            LayerKind::Media { path, volume, .. } => {
+                path.retain(|c| !c.is_control());
+                *volume = finite_or(*volume, 1.0).clamp(0.0, 2.0);
+            }
+            LayerKind::Browser { url, width, height, fps, .. } => {
+                url.retain(|c| !c.is_control());
+                if !url.starts_with("https://") && !url.starts_with("http://") {
+                    url.clear();
+                }
+                *width = (*width).clamp(64, 3840);
+                *height = (*height).clamp(64, 3840);
+                *fps = (*fps).clamp(1, 60);
+            }
+            _ => {}
         }
     }
 }
@@ -653,6 +831,8 @@ pub struct AudioSourceConfig {
     pub name: String,
     #[serde(default)]
     pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_spec: Option<String>,
     #[serde(default)]
     pub kind: AudioSourceKind,
     #[serde(default)]
@@ -667,6 +847,30 @@ pub struct AudioSourceConfig {
     pub noise_gate_db: f32,
     #[serde(default = "default_limiter_enabled")]
     pub limiter_enabled: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub sync_offset_ms: i32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub balance: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mono_downmix: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub eq_low_db: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub eq_mid_db: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub eq_high_db: f32,
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_noise_gate_db() -> f32 {
@@ -683,6 +887,7 @@ impl Default for AudioSourceConfig {
             id: String::new(),
             name: String::new(),
             app_name: None,
+            device_spec: None,
             kind: AudioSourceKind::Virtual,
             gain_db: 0.0,
             muted: false,
@@ -690,6 +895,12 @@ impl Default for AudioSourceConfig {
             dsp_preset: DspPreset::Off,
             noise_gate_db: default_noise_gate_db(),
             limiter_enabled: default_limiter_enabled(),
+            sync_offset_ms: 0,
+            balance: 0.0,
+            mono_downmix: false,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
         }
     }
 }
@@ -704,7 +915,17 @@ impl AudioSourceConfig {
     }
 
     pub fn sanitize(&mut self) {
+        self.device_spec = self.device_spec.take().and_then(|mut spec| {
+            spec.retain(|c| !c.is_control());
+            let trimmed = spec.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
         self.gain_db = finite_or(self.gain_db, 0.0).clamp(-96.0, 24.0);
+        self.sync_offset_ms = self.sync_offset_ms.clamp(-500, 2000);
+        self.balance = finite_or(self.balance, 0.0).clamp(-1.0, 1.0);
+        for band in [&mut self.eq_low_db, &mut self.eq_mid_db, &mut self.eq_high_db] {
+            *band = finite_or(*band, 0.0).clamp(-12.0, 12.0);
+        }
         self.noise_gate_db = finite_or(self.noise_gate_db, -50.0).clamp(-120.0, -1.0);
     }
 }
@@ -778,6 +999,8 @@ pub struct SubtitleEntry {
     pub language: Option<String>,
     #[serde(default)]
     pub translation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 impl SubtitleEntry {
@@ -860,6 +1083,16 @@ impl DualCanvasConfig {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum RecordFormat {
+    #[default]
+    Mp4,
+    Mkv,
+    Webm,
+    Flv,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum VideoEncoderKind {
     #[default]
     Auto,
@@ -882,11 +1115,17 @@ pub struct OutputConfig {
     pub audio_sample_rate: u32,
     pub audio_channels: u16,
     pub encoder: VideoEncoderKind,
+    pub record_format: RecordFormat,
+    pub encoder_preset: String,
+    pub keyframe_interval_secs: u32,
+    pub replay_buffer_seconds: u32,
     pub record_enabled: bool,
     pub stream_enabled: bool,
     pub record_path: String,
     pub rtmp_url: Option<String>,
 }
+
+const DEFAULT_ENCODER_PRESET: &str = "veryfast";
 
 impl Default for OutputConfig {
     fn default() -> Self {
@@ -899,6 +1138,10 @@ impl Default for OutputConfig {
             audio_sample_rate: 48_000,
             audio_channels: 2,
             encoder: VideoEncoderKind::Auto,
+            record_format: RecordFormat::Mp4,
+            encoder_preset: DEFAULT_ENCODER_PRESET.into(),
+            keyframe_interval_secs: 2,
+            replay_buffer_seconds: 30,
             record_enabled: false,
             stream_enabled: false,
             record_path: "recording.mp4".to_string(),
@@ -911,6 +1154,23 @@ impl OutputConfig {
     pub fn sanitize(&mut self) {
         (self.width, self.height) = clamp_canvas_size(self.width, self.height);
         self.fps = self.fps.clamp(1, 240);
+        self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
+        self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);
+        self.encoder_preset.make_ascii_lowercase();
+        if !matches!(
+            self.encoder_preset.as_str(),
+            "ultrafast"
+                | "superfast"
+                | "veryfast"
+                | "faster"
+                | "fast"
+                | "medium"
+                | "slow"
+                | "slower"
+                | "veryslow"
+        ) {
+            self.encoder_preset = DEFAULT_ENCODER_PRESET.into();
+        }
         self.video_bitrate_kbps = self.video_bitrate_kbps.clamp(100, 200_000);
         self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(16, 2048);
         self.audio_sample_rate = self.audio_sample_rate.clamp(8_000, 192_000);
@@ -1004,6 +1264,9 @@ impl Project {
 
     pub fn from_json(json: &str) -> Result<Self, CoreError> {
         let mut project: Self = serde_json::from_str(json)?;
+        for layer in project.slides.iter().flat_map(|slide| &slide.layers) {
+            layer.validate_filter_ids()?;
+        }
         project.sanitize();
         Ok(project)
     }
@@ -1018,4 +1281,35 @@ impl Project {
         let json = fs::read_to_string(path)?;
         Self::from_json(&json)
     }
+}
+
+#[test]
+fn source_defaults_and_sanitization() {
+    let parse = |json| {
+        let mut layer = Layer::new("id", "layer", serde_json::from_str(json).unwrap());
+        layer.sanitize();
+        layer.kind
+    };
+    assert_eq!(
+        parse(r#"{"kind":"media"}"#),
+        LayerKind::Media {
+            path: String::new(),
+            playing: true,
+            looping: true,
+            muted: false,
+            volume: 1.0,
+        }
+    );
+    assert!(matches!(
+        parse(r#"{"kind":"media","path":"clip\n.mp4","volume":3}"#),
+        LayerKind::Media { path, volume: 2.0, .. } if path == "clip.mp4"
+    ));
+    assert!(matches!(
+        parse(r#"{"kind":"browser","url":"https://ex\tample.org"}"#),
+        LayerKind::Browser { url, width: 1280, height: 720, fps: 30, .. } if url == "https://example.org"
+    ));
+    assert!(matches!(
+        parse(r#"{"kind":"browser","width":0,"height":9999,"fps":80,"url":"file:///etc"}"#),
+        LayerKind::Browser { url, width: 64, height: 3840, fps: 60, .. } if url.is_empty()
+    ));
 }

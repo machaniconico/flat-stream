@@ -1,5 +1,6 @@
+import { filterPixels } from "../lib/filters";
 import { describe, expect, it } from "vitest";
-import { defaultTransform, interpolateSlides, PRIVACY_GROUP, sampleTransition } from "../lib/scene";
+import { defaultTransform, filterDefaults, sanitizeLayer, interpolateSlides, PRIVACY_GROUP, sampleTransition } from "../lib/scene";
 import type { Layer, Slide } from "../lib/types";
 
 // flat-core の lib.rs tests(privacy_mask_*_mid_transition)と同じ入力・期待値
@@ -150,4 +151,28 @@ describe("magic move の目隠し(同じ ID で形が変わる遷移)", () => {
       if (x > 0) expect(layers[2]).toMatchObject({ id: "magic-to-mask", kind: to.kind });
     }
   });
+});
+
+it("sanitizes nonfinite filter values and switches stacks with Magic Move content", () => {
+  const base = { ...mask(0, 100, 0), group_id: null };
+  const from = sanitizeLayer({ ...base, filters: [
+    { id: "s", enabled: true, kind: { type: "sharpen", amount: NaN } },
+    { id: "c", enabled: false, kind: { ...filterDefaults.color_correction, gamma: Infinity } },
+  ] });
+  expect(from.filters?.map((f) => f.kind)).toEqual([filterDefaults.sharpen, filterDefaults.color_correction]);
+  expect(at(from, base, 0.49)[0]?.filters).toEqual(from.filters);
+  expect(at(from, base, 0.5)[0]).not.toHaveProperty("filters");
+  expect(at(base, from, 0.5)[0]?.filters).toEqual(from.filters);
+});
+
+it("applies ordered Canvas filters to RGBA without overwriting alpha", () => {
+  const pixels = new Uint8ClampedArray([0, 255, 0, 255, 255, 0, 0, 91]);
+  filterPixels(pixels, 2, [
+    { id: "k", enabled: true, kind: filterDefaults.chroma_key },
+    { id: "c", enabled: true, kind: { ...filterDefaults.color_correction, saturation: -1 } },
+    { id: "s", enabled: false, kind: filterDefaults.sharpen },
+  ]);
+  expect(Array.from(pixels)).toEqual([182, 182, 182, 0, 54, 54, 54, 91]);
+  filterPixels(pixels, 2, [{ id: "s", enabled: true, kind: filterDefaults.sharpen }]);
+  expect(Array.from(pixels)).toEqual([246, 246, 246, 0, 0, 0, 0, 91]);
 });

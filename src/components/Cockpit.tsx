@@ -1,16 +1,284 @@
+import { clipPath } from "../lib/clipBuffer";
 import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Plus, Smartphone } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { formatClock } from "../lib/format";
+import type { ChatPlatform, WhisperMode } from "../lib/types";
 import { useStudio } from "../store/studio";
+import { Disclosure, Segmented, StatusPill } from "./ui";
+
+const PLATFORMS: { value: ChatPlatform; label: string }[] = [
+  { value: "twitch", label: "Twitch" },
+  { value: "youtube", label: "YouTube" },
+];
+
+const MODES: { value: WhisperMode; label: string }[] = [
+  { value: "cli", label: "CLI" },
+  { value: "server", label: "Server" },
+];
+
+const DEFAULT_WHISPER_URL = "http://127.0.0.1:8080/inference";
+const VISIBLE_COMMENTS = 200;
+
+/** 稼働中の入力欄は readOnly。Enter で停止が暴発しないようにする */
+const blockEnter = (blocked: boolean) => (event: KeyboardEvent<HTMLFormElement>) => {
+  if (blocked && event.key === "Enter" && event.target instanceof HTMLInputElement) {
+    event.preventDefault();
+  }
+};
+
+function LiveChat() {
+  const status = useStudio((s) => s.chatStatus);
+  const connecting = useStudio((s) => s.chatConnecting);
+  const pending = useStudio((s) => s.pending.chat);
+  const connected = status?.connected ?? false;
+  const active = connected || connecting;
+  const [platform, setPlatform] = useState<ChatPlatform>(status?.platform ?? "twitch");
+  const [target, setTarget] = useState(status?.target ?? "");
+  // API キーは画面内にだけ持ち、ストアやプロジェクトには保存しない
+  const [apiKey, setApiKey] = useState("");
+  const [failure, setFailure] = useState<string | null>(null);
+  const errorId = useId();
+
+  const youtube = platform === "youtube";
+  const error = failure ?? (active ? null : status?.lastError ?? null);
+  const name = status?.target
+    ? status.platform === "twitch"
+      ? `#${status.target}`
+      : status.target
+    : "";
+  const label = connected
+    ? `接続中: ${name} (${status!.receivedCount}件)`
+    : connecting
+      ? `接続試行中: ${name}`
+      : error
+        ? "接続エラー"
+        : "未接続";
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setFailure(null);
+    if (active) {
+      await useStudio.getState().disconnectChat();
+      return;
+    }
+    const message = await useStudio
+      .getState()
+      .connectChat({ platform, target: target.trim(), apiKey: youtube ? apiKey : null });
+    setFailure(message);
+  };
+
+  return (
+    <Disclosure
+      title="ライブチャット"
+      defaultOpen={active}
+      status={
+        <span role="status" className="flex min-w-0">
+          <StatusPill tone={connected ? "on" : connecting ? "wait" : error ? "warn" : "idle"}>
+            {label}
+          </StatusPill>
+        </span>
+      }
+      notice={
+        error && (
+          <p id={errorId} role="alert" className="px-2 pb-1.5 text-[11px] break-words text-warn">
+            {error}
+          </p>
+        )
+      }
+    >
+      <form
+        className="space-y-1.5"
+        onSubmit={(event) => void submit(event)}
+        onKeyDown={blockEnter(active)}
+      >
+        <Segmented
+          label="配信プラットフォーム"
+          value={platform}
+          options={PLATFORMS}
+          disabled={active}
+          onChange={(next) => {
+            setPlatform(next);
+            setTarget("");
+            setFailure(null);
+          }}
+        />
+        <label className="block">
+          <span className="label">{youtube ? "動画 ID または Chat ID" : "チャンネル名"}</span>
+          <input
+            className="field read-only:text-muted"
+            value={target}
+            readOnly={active}
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={failure ? true : undefined}
+            aria-describedby={error ? errorId : undefined}
+            onChange={(event) => {
+              setTarget(event.target.value);
+              setFailure(null);
+            }}
+          />
+        </label>
+        {youtube && (
+          <label className="block">
+            <span className="label">YouTube API キー</span>
+            <input
+              type="password"
+              className="field read-only:text-muted"
+              value={apiKey}
+              readOnly={active}
+              autoComplete="off"
+              onChange={(event) => {
+                setApiKey(event.target.value);
+                setFailure(null);
+              }}
+            />
+          </label>
+        )}
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="btn"
+            disabled={pending || (!active && (!target.trim() || (youtube && !apiKey.trim())))}
+          >
+            {active ? "チャットを切断" : "チャットに接続"}
+          </button>
+        </div>
+      </form>
+    </Disclosure>
+  );
+}
+
+function AutoSubtitle({ speaker }: { speaker: string }) {
+  const status = useStudio((s) => s.whisperStatus);
+  const pending = useStudio((s) => s.pending.whisper);
+  const cliDetected = useStudio((s) => s.capabilities?.whisperCliAvailable ?? false);
+  const running = status?.running ?? false;
+  const [mode, setMode] = useState<WhisperMode>(status?.mode ?? "cli");
+  const [language, setLanguage] = useState(status?.language || "ja");
+  const [modelPath, setModelPath] = useState("");
+  const [serverUrl, setServerUrl] = useState(DEFAULT_WHISPER_URL);
+  const [failure, setFailure] = useState<string | null>(null);
+  const errorId = useId();
+
+  const cli = mode === "cli";
+  const cliMissing = cli && !running && !cliDetected && status?.cliAvailable === false;
+  const error = failure ?? status?.lastError ?? null;
+  const transcript = status?.lastTranscript ?? null;
+  const label = running ? "稼働中" : error ? "エラー" : cliMissing ? "cli未検出" : "停止中";
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    setFailure(null);
+    if (running) {
+      await useStudio.getState().stopWhisper();
+      return;
+    }
+    const message = await useStudio.getState().startWhisper({
+      mode,
+      modelPath: cli ? modelPath.trim() : null,
+      serverUrl: cli ? null : serverUrl.trim(),
+      language,
+      speaker: speaker.trim() || "配信者",
+      segmentSeconds: 3,
+      vadThresholdDb: -45,
+    });
+    setFailure(message);
+  };
+
+  return (
+    <Disclosure
+      title="自動字幕 (Whisper)"
+      defaultOpen={running}
+      status={
+        <span role="status" className="flex min-w-0">
+          <StatusPill tone={running ? "on" : error || cliMissing ? "warn" : "idle"}>{label}</StatusPill>
+        </span>
+      }
+      notice={
+        (error || transcript) && (
+          <div className="space-y-0.5 px-2 pb-1.5 text-[11px] break-words">
+            {transcript && <p className="line-clamp-2 text-muted">直近の認識: {transcript}</p>}
+            {error && (
+              <p id={errorId} role="alert" className="text-warn">
+                {error}
+              </p>
+            )}
+          </div>
+        )
+      }
+    >
+      <form className="space-y-1.5" onSubmit={(event) => void submit(event)} onKeyDown={blockEnter(running)}>
+        <div className="flex items-center justify-between gap-2">
+          <Segmented
+            label="Whisper の実行方式"
+            value={mode}
+            options={MODES}
+            disabled={running}
+            onChange={(next) => {
+              setMode(next);
+              setFailure(null);
+            }}
+          />
+          <label className="flex items-center gap-1.5">
+            <span className="text-[11px] text-muted">言語</span>
+            <select
+              className="field !w-20"
+              value={language}
+              disabled={running}
+              onChange={(event) => setLanguage(event.target.value)}
+            >
+              <option value="ja">ja</option>
+              <option value="en">en</option>
+              <option value="auto">auto</option>
+            </select>
+          </label>
+        </div>
+        <label className="block">
+          <span className="label">{cli ? "モデルファイルのパス" : "Whisper サーバー URL"}</span>
+          <input
+            className="field num read-only:text-muted"
+            value={cli ? modelPath : serverUrl}
+            placeholder={cli ? "/path/to/ggml-model.bin" : DEFAULT_WHISPER_URL}
+            readOnly={running}
+            autoComplete="off"
+            spellCheck={false}
+            aria-invalid={failure ? true : undefined}
+            aria-describedby={error ? errorId : undefined}
+            onChange={(event) => {
+              (cli ? setModelPath : setServerUrl)(event.target.value);
+              setFailure(null);
+            }}
+          />
+        </label>
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="btn"
+            disabled={pending || (!running && !(cli ? modelPath : serverUrl).trim())}
+          >
+            {running ? "自動字幕を停止" : "自動字幕を開始"}
+          </button>
+        </div>
+      </form>
+    </Disclosure>
+  );
+}
 
 function Comments() {
   const comments = useStudio((s) => s.project.comments);
   const list = useRef<HTMLUListElement>(null);
+  // 遡って読んでいる間は、新着で末尾へ引き戻さない
+  const follow = useRef(true);
   const [draft, setDraft] = useState("");
   useEffect(() => {
     const node = list.current;
-    if (node) node.scrollTop = node.scrollHeight;
+    if (node && follow.current) node.scrollTop = node.scrollHeight;
   }, [comments.length]);
+
+  // ライブチャットは増え続けるので描画は直近分に絞る。ピン留めは外せるよう常に残す
+  const oldest = comments.length - VISIBLE_COMMENTS;
+  const shown =
+    oldest > 0 ? comments.filter((comment, index) => comment.pinned || index >= oldest) : comments;
 
   const post = (event: FormEvent) => {
     event.preventDefault();
@@ -28,9 +296,19 @@ function Comments() {
           コメント擬似受信
         </button>
       </div>
+      <div className="mb-2">
+        <LiveChat />
+      </div>
       {comments.length ? (
-        <ul ref={list} className="max-h-56 space-y-1 overflow-y-auto">
-          {comments.map((comment) => (
+        <ul
+          ref={list}
+          className="max-h-56 space-y-1 overflow-y-auto"
+          onScroll={(event) => {
+            const node = event.currentTarget;
+            follow.current = node.scrollHeight - node.scrollTop - node.clientHeight < 24;
+          }}
+        >
+          {shown.map((comment) => (
             <li
               key={comment.id}
               className={`enter flex items-start gap-2 rounded-md px-2 py-1 ${
@@ -92,7 +370,10 @@ function SubtitleForm() {
 
   return (
     <section className="section" aria-label="AI字幕">
-      <h3 className="heading mb-2">AI字幕（手入力で送出）</h3>
+      <h3 className="heading mb-2">AI字幕</h3>
+      <div className="mb-2">
+        <AutoSubtitle speaker={form.speaker} />
+      </div>
       <form className="space-y-1.5" onSubmit={(event) => void submit(event)}>
         <div className="flex gap-1.5">
           <input className="field !w-24 flex-none" aria-label="話者" placeholder="話者" value={form.speaker} onChange={set("speaker")} />
@@ -204,8 +485,7 @@ function Highlights() {
   };
 
   const exportClip = (vertical: boolean, markerId: string | null) => {
-    const stem = file.trim().replace(/\.(mp4|webm)$/i, "") || `highlight-${Date.now()}`;
-    const path = `${stem}-${vertical ? "short" : "wide"}.mp4`;
+    const path = clipPath(vertical, file);
     void useStudio.getState().exportClip(vertical, markerId, path);
   };
 
@@ -264,7 +544,7 @@ function Highlights() {
         {buttons(null, "直近の映像")}
       </div>
       {seconds <= 0 && (
-        <p className="mt-1 text-[11px] text-muted">録画か配信を始めると直近 15 秒を書き出せます。</p>
+        <p className="mt-1 text-[11px] text-muted">リプレイ、録画、配信のいずれかを開始すると書き出せます。</p>
       )}
       {exporting && (
         <p role="status" className="mt-1 text-[11px] text-mon">

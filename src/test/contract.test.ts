@@ -33,7 +33,7 @@ describe("Tauri IPC 契約", () => {
   const registered = [...read("src-tauri/src/lib.rs").matchAll(/commands::(\w+)/g)].map((m) => m[1]!);
   const parameters = new Map<string, string[]>();
   for (const match of commandsSource.matchAll(
-    /#\[tauri::command\]\s*pub (?:async )?fn (\w+)\(([\s\S]*?)\)\s*(?:->|\{)/g,
+    /#\[tauri::command(?:\([^)]*\))?\]\s*pub (?:async )?fn (\w+)\(([\s\S]*?)\)\s*(?:->|\{)/g,
   )) {
     const names = match[2]!
       .split(/,(?![^<]*>)/)
@@ -53,7 +53,9 @@ describe("Tauri IPC 契約", () => {
 
     const called = invoke.mock.calls.map((call) => call[0] as string);
     expect([...called].sort()).toEqual([...registered].sort());
-    expect(registered.length).toBeGreaterThanOrEqual(37);
+    expect(registered.length).toBeGreaterThanOrEqual(44);
+    expect(called).toContain("list_video_targets");
+    expect(called).toEqual(expect.arrayContaining(["get_studio_mode", "set_studio_mode", "transition_to_program"]));
     for (const [command, args] of invoke.mock.calls as [string, object?][]) {
       expect(Object.keys(args ?? {}).sort(), command).toEqual([...parameters.get(command)!].sort());
     }
@@ -71,6 +73,16 @@ describe("flat-core との一致", () => {
     for (const project of Object.values(presets)) {
       expectClose(parseProject(JSON.stringify(project)), project);
     }
+  });
+
+  it.each([
+    ["p4", "veryfast"],
+    ["bogus", "veryfast"],
+    ["FaStEr", "faster"],
+    ["VERYSLOW", "veryslow"],
+  ])("エンコーダープリセット %s を %s にサニタイズする", (preset, expected) => {
+    const project = parseProject(JSON.stringify({ output: { encoder_preset: preset } }));
+    expect(project.output.encoder_preset).toBe(expected);
   });
 
   it("Magic Move の補間", () => {
@@ -91,4 +103,26 @@ describe("flat-core との一致", () => {
       expectClose(snapRectToCanvas(rect, 1920, 1080, 14), result);
     }
   });
+});
+
+it("filter stacks round-trip with Rust defaults and bounds, omitting empty stacks", () => {
+  const parse = (filters: unknown) => parseProject(JSON.stringify({
+    slides: [{ id: "s", name: "S", layers: [{ id: "a", name: "A", kind: { kind: "camera" }, filters }] }],
+  })).slides[0]!.layers[0]!;
+  expect(parse([])).not.toHaveProperty("filters");
+  const layer = parse([
+    { id: "k", kind: { type: "chroma_key", key_color: "#oops", smoothness: -1, spill: 5 } },
+    { id: "c", enabled: false, kind: { type: "color_correction", brightness: 2, contrast: -3, saturation: 4, gamma: 0 } },
+    { id: "s", kind: { type: "sharpen", amount: 5 } },
+    { id: "f", kind: { type: "flip", horizontal: true } },
+  ]);
+  expect(layer.filters).toEqual([
+    { id: "k", enabled: true, kind: { type: "chroma_key", key_color: "#00b140", similarity: 0.35, smoothness: 0, spill: 1 } },
+    { id: "c", enabled: false, kind: { type: "color_correction", brightness: 1, contrast: -1, saturation: 1, gamma: 0.1 } },
+    { id: "s", enabled: true, kind: { type: "sharpen", amount: 2 } },
+    { id: "f", enabled: true, kind: { type: "flip", horizontal: true, vertical: false } },
+  ]);
+  expect(parse(layer.filters)).toEqual(layer);
+  expect(() => parse([{ id: "x", kind: { type: "unknown" } }])).toThrow();
+  expect(() => parse([{ id: "x", kind: { type: "flip", horizontal: 1 } }])).toThrow();
 });

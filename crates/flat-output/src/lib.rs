@@ -3,9 +3,12 @@ pub mod highlight;
 pub mod rtmp;
 pub mod stats;
 
-pub use ffmpeg::{FfmpegConfig, FfmpegOutput, OutputTarget};
+pub use ffmpeg::{
+    detect_available_encoders, parse_available_encoders, resolve_encoder, FfmpegConfig,
+    FfmpegOutput, OutputTarget,
+};
 pub use highlight::{ClipOrientation, ExportInfo, HighlightRingBuffer};
-pub use rtmp::{validate_rtmp_url, RtmpUrl};
+pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
 pub use stats::OutputStats;
 
 use thiserror::Error;
@@ -48,6 +51,7 @@ mod tests {
     use super::*;
     use flat_core::{OutputConfig, PresetKind, Project};
     use flat_render::Frame;
+    #[cfg(unix)]
     use std::process::Command;
 
     fn base_config(width: u32, height: u32, fps: u32) -> FfmpegConfig {
@@ -58,6 +62,7 @@ mod tests {
         config
     }
 
+    #[cfg(unix)]
     fn ffprobe_stream(
         path: &std::path::Path,
         selector: &str,
@@ -90,6 +95,7 @@ mod tests {
         map
     }
 
+    #[cfg(unix)]
     fn ffprobe_duration(path: &std::path::Path) -> f64 {
         let output = Command::new("ffprobe")
             .args([
@@ -152,6 +158,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_ffmpeg_record_and_rtmp_return_safe_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -164,6 +171,24 @@ mod tests {
         let rtmp_err =
             FfmpegOutput::stream_rtmp(config.clone(), "rtmp://localhost:1935/live/key").err();
         assert!(matches!(rtmp_err, Some(OutputError::FfmpegNotFound(_))));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn recording_and_streaming_report_unsupported_audio_pipe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.mp4");
+        let config = base_config(160, 90, 10);
+        let record = FfmpegOutput::record_mp4(config.clone(), &path);
+        let stream = FfmpegOutput::stream_rtmp(config, "rtmp://localhost:1935/live/key");
+        for result in [record, stream] {
+            assert!(matches!(
+                result,
+                Err(OutputError::InvalidConfig(message))
+                    if message == "audio pipe output is currently supported on Unix only"
+            ));
+        }
+        assert!(!path.exists());
     }
 
     #[test]
@@ -184,6 +209,33 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recording_containers_use_compatible_codecs() {
+        use flat_core::RecordFormat::*;
+        let dir = tempfile::tempdir().unwrap();
+        for (format, file, video, audio) in [
+            (Mkv, "clip.mkv", "h264", "aac"),
+            (Flv, "clip.flv", "h264", "aac"),
+            (Webm, "clip.webm", "vp9", "opus"),
+        ] {
+            let mut config = base_config(160, 90, 10);
+            config.record_format = format;
+            let path = dir.path().join(file);
+            let mut output = FfmpegOutput::record_file(config, &path).unwrap();
+            let frame = Frame::filled(160, 90, [0, 42, 84, 255]);
+            for _ in 0..3 {
+                output
+                    .write_frame_with_audio(&frame, &vec![0.0; 9600])
+                    .unwrap();
+            }
+            output.finish().unwrap();
+            assert_eq!(ffprobe_stream(&path, "v:0")["codec_name"], video);
+            assert_eq!(ffprobe_stream(&path, "a:0")["codec_name"], audio);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn record_mp4_with_real_ffmpeg_and_ffprobe() {
         let dir = tempfile::tempdir().unwrap();
@@ -218,6 +270,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn record_rejects_mismatched_frame_size() {
         let dir = tempfile::tempdir().unwrap();
@@ -276,6 +329,7 @@ mod tests {
         assert!(matches!(err, Err(OutputError::InvalidConfig(_))));
     }
 
+    #[cfg(unix)]
     #[test]
     fn highlight_export_landscape_and_portrait_mp4() {
         let dir = tempfile::tempdir().unwrap();
@@ -328,6 +382,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn highlight_export_fills_missing_audio_with_silence() {
         let dir = tempfile::tempdir().unwrap();

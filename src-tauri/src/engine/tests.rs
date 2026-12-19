@@ -1,5 +1,6 @@
 use super::*;
-use flat_core::{BusRouting, CanvasSpec, Easing};
+use flat_core::{BusRouting, CanvasSpec, Easing, LayerFilter, LayerFilterKind};
+#[cfg(unix)]
 use std::{path::Path, process::Command, thread, time::Duration};
 
 fn small_preview(engine: &StudioEngine) {
@@ -27,6 +28,22 @@ fn decode_preview(preview: &PreviewFrame) -> image::DynamicImage {
 }
 
 #[test]
+fn replacing_slides_is_atomic_and_keeps_program_and_audio() {
+    let engine = StudioEngine::new();
+    let before = engine.get_project();
+    let program = engine.set_studio_mode(true).program_slide;
+    let slide = Slide::new("edit", "Edited");
+    assert!(engine.replace_slides(vec![slide.clone(), slide.clone()], "edit").is_err());
+    assert_eq!(engine.get_project(), before);
+    engine.replace_slides(vec![slide.clone()], "edit").unwrap();
+    assert_eq!(engine.get_project().slides, vec![slide]);
+    assert_eq!(engine.get_project().audio_sources, before.audio_sources);
+    assert_eq!(engine.get_studio_mode().program_slide, program);
+    engine.replace_slides(Vec::new(), "").unwrap();
+    assert!(engine.get_project().slides.is_empty());
+}
+
+#[test]
 fn preset_switch_and_project_round_trip() {
     let engine = StudioEngine::new();
     assert_eq!(
@@ -38,6 +55,42 @@ fn preset_switch_and_project_round_trip() {
     let json = engine.export_project_json().unwrap();
     engine.apply_preset(PresetKind::TechPresentation).unwrap();
     assert_eq!(engine.import_project_json(&json).unwrap(), talk);
+}
+
+#[test]
+fn adding_and_updating_layers_reject_duplicate_filter_ids() {
+    let engine = StudioEngine::new();
+    let project = engine.get_project();
+    let slide = &project.slides[0];
+    let mut layer = slide.layers[0].clone();
+    layer.filters = vec![
+        LayerFilter {
+            id: "duplicate".into(),
+            enabled: true,
+            kind: LayerFilterKind::Sharpen { amount: 0.5 },
+        },
+        LayerFilter {
+            id: "duplicate".into(),
+            enabled: false,
+            kind: LayerFilterKind::Flip {
+                horizontal: false,
+                vertical: false,
+            },
+        },
+    ];
+    let mut new_layer = layer.clone();
+    new_layer.id = "new-layer".into();
+
+    assert_eq!(
+        engine.add_layer(&slide.id, new_layer).unwrap_err(),
+        "invalid project: Duplicate filter id 'duplicate' in layer 'new-layer'"
+    );
+    let message = format!(
+        "invalid project: Duplicate filter id 'duplicate' in layer '{}'",
+        layer.id
+    );
+    assert_eq!(engine.update_layer(&slide.id, layer).unwrap_err(), message);
+    assert_eq!(engine.get_project(), project);
 }
 
 #[test]
@@ -159,6 +212,48 @@ fn subtitle_is_rendered_hidden_restored_and_cleared() {
 }
 
 #[test]
+fn whisper_status_reports_and_serializes_the_live_subtitle_display() {
+    use serde_json::{json, to_value};
+
+    let engine = StudioEngine::new();
+    let assert_status = |expected, expected_json| {
+        let status = engine.get_whisper_status();
+        assert_eq!(status.live_subtitle, expected);
+        assert_eq!(to_value(status).unwrap()["liveSubtitle"], expected_json);
+    };
+
+    assert_status(LiveSubtitleState::Slide, json!({"state": "slide"}));
+
+    let entry = engine.push_subtitle(SubtitleEntry {
+        id: "first".into(),
+        text: "First subtitle".into(),
+        ..SubtitleEntry::default()
+    });
+    assert_status(
+        LiveSubtitleState::Live {
+            entry: entry.clone(),
+        },
+        json!({"state": "live", "entry": entry}),
+    );
+
+    engine.clear_subtitle();
+    assert_eq!(engine.get_project().subtitles, vec![entry]);
+    assert_status(LiveSubtitleState::Cleared, json!({"state": "cleared"}));
+
+    let entry = engine.push_subtitle(SubtitleEntry {
+        id: "second".into(),
+        text: "Second subtitle".into(),
+        ..SubtitleEntry::default()
+    });
+    assert_status(
+        LiveSubtitleState::Live {
+            entry: entry.clone(),
+        },
+        json!({"state": "live", "entry": entry}),
+    );
+}
+
+#[test]
 fn hidden_subtitle_layer_suppresses_the_generated_fallback() {
     let engine = StudioEngine::new();
     let mut layer = Layer::new(
@@ -253,6 +348,7 @@ fn meters_follow_the_three_bus_routes() {
     assert!(meters.monitor.peak_db > -60.0 && meters.record.peak_db > -60.0);
 }
 
+#[cfg(unix)]
 fn assert_mp4(path: &Path, width: u32, height: u32) {
     assert!(std::fs::metadata(path).unwrap().len() > 500);
     let output = Command::new("ffprobe")
@@ -282,6 +378,7 @@ fn assert_mp4(path: &Path, width: u32, height: u32) {
     assert!(streams.lines().any(|line| line == "aac"), "{streams}");
 }
 
+#[cfg(unix)]
 #[test]
 fn records_half_a_second_and_exports_portrait_highlight() {
     let engine = StudioEngine::new();
@@ -326,6 +423,7 @@ fn records_half_a_second_and_exports_portrait_highlight() {
     assert_mp4(&clip, 90, 160);
 }
 
+#[cfg(unix)]
 #[test]
 fn immediate_stop_finalizes_recording() {
     let engine = StudioEngine::new();
@@ -347,4 +445,93 @@ fn immediate_stop_finalizes_recording() {
     let stats = engine.stop_recording().unwrap();
     assert_eq!(stats.video_frames, 1);
     assert_mp4(&path, 160, 90);
+}
+
+#[test]
+fn studio_preview_edits_are_isolated_until_cut_and_disable_restores_live() {
+    let engine = StudioEngine::new();
+    let mut slide = Slide::new("studio", "Studio");
+    slide.transition.duration_ms = 0;
+    engine.add_slide(slide).unwrap();
+    engine.select_slide("studio").unwrap();
+    let program = || lock(&engine.scene).render_program((320, 180)).unwrap().0;
+    let preview = || lock(&engine.scene).render((320, 180)).unwrap().0;
+    let before = program();
+    assert_eq!(engine.set_studio_mode(true).program_slide_id, "studio");
+    let card = Layer::new("card", "Card", LayerKind::ColorCard { color: "#ff0000".into() })
+        .with_transform(Transform::new(0.0, 0.0, 900.0, 600.0));
+    engine.add_layer("studio", card).unwrap();
+    let edited = preview();
+    assert_ne!(edited, before);
+    assert_eq!(program(), before);
+    let cut = engine.transition_to_program(Some(0), None);
+    assert!(!cut.transitioning);
+    assert_eq!(cut.program_slide.unwrap().layers.len(), 1);
+    assert_eq!(program(), edited);
+    engine.delete_layer("studio", "card").unwrap();
+    assert_eq!(program(), edited);
+    assert!(engine.set_studio_mode(false).program_slide.is_none());
+    assert_eq!(program(), before);
+    assert_eq!(program(), preview());
+}
+
+#[test]
+fn studio_take_survives_preview_deletion_and_resets_on_project_change() {
+    let engine = StudioEngine::new();
+    let project = engine.get_project();
+    engine.set_studio_mode(true);
+    let target = &project.slides[1];
+    engine.select_slide(&target.id).unwrap();
+    let take = engine.transition_to_program(Some(30_000), Some(Easing::Linear));
+    assert!(take.transitioning);
+    assert_eq!(take.program_slide.as_ref(), Some(target));
+    engine.delete_slide(&target.id).unwrap();
+    let mut scene = lock(&engine.scene);
+    assert!(scene.render_program((320, 180)).unwrap().1);
+    scene.program_transition.as_mut().unwrap().started -= std::time::Duration::from_secs(31);
+    assert_eq!(scene.sample_program(), (target.clone(), false));
+    drop(scene);
+    let next = engine.apply_preset(PresetKind::TalkCamera).unwrap();
+    assert_eq!(engine.get_studio_mode().program_slide.as_ref(), next.slides.first());
+    engine.import_project_json(&project.to_json().unwrap()).unwrap();
+    assert_eq!(engine.get_studio_mode().program_slide.as_ref(), project.slides.first());
+}
+
+#[test]
+fn timed_take_renders_intermediate_and_final_frames_from_frozen_layers() {
+    let engine = StudioEngine::new();
+    let mut card = Layer::new(
+        "card",
+        "Card",
+        LayerKind::ColorCard { color: "#ff0000".into() },
+    )
+    .with_transform(Transform::new(0.0, 0.0, 300.0, 300.0));
+    let slide = Slide::new("take", "Take")
+        .with_layers(vec![card.clone()])
+        .with_transition(MagicMoveTransition::new(0, Easing::Linear));
+    engine.add_slide(slide).unwrap();
+    engine.select_slide("take").unwrap();
+    engine.set_studio_mode(true);
+    let program = || lock(&engine.scene).render_program((320, 180)).unwrap();
+    let start = program().0;
+    engine.update_transition("take", MagicMoveTransition::new(30_000, Easing::Linear)).unwrap();
+    card.transform.x = 1200.0;
+    engine.update_layer("take", card.clone()).unwrap();
+    let target = lock(&engine.scene).render((320, 180)).unwrap().0;
+    assert_eq!(program().0, start);
+    assert!(engine.transition_to_program(None, None).transitioning);
+    card.transform.x = 50.0;
+    engine.update_layer("take", card).unwrap();
+    let advance = || {
+        lock(&engine.scene).program_transition.as_mut().unwrap().started -=
+            std::time::Duration::from_secs(15);
+    };
+    advance();
+    let (mid, interpolating) = program();
+    assert!(interpolating);
+    assert_ne!(mid, start);
+    assert_ne!(mid, target);
+    advance();
+    assert_eq!(program(), (target, false));
+    assert!(!engine.get_studio_mode().transitioning);
 }

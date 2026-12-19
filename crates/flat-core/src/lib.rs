@@ -1,6 +1,7 @@
 pub mod magic_move;
 pub mod model;
 pub mod preset;
+pub mod probe;
 pub mod snap;
 
 pub use magic_move::{
@@ -14,6 +15,50 @@ pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frontend_fixture_matches_serialized_presets() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/test/fixtures/rust-core.json"
+        )).unwrap();
+        for kind in PresetKind::all() {
+            let project = Project::from_preset(kind);
+            let actual: serde_json::Value = serde_json::from_str(&project.to_json().unwrap()).unwrap();
+            assert_eq!(fixture["presets"][kind.as_str()], actual);
+        }
+    }
+
+    #[test]
+    fn legacy_output_defaults_and_limits() {
+        let mut output: OutputConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(output.record_format, RecordFormat::Mp4);
+        assert_eq!(output.replay_buffer_seconds, 30);
+        assert_eq!(output.keyframe_interval_secs, 2);
+        output.encoder_preset = " ".into();
+        output.keyframe_interval_secs = 0;
+        output.replay_buffer_seconds = 500;
+        output.sanitize();
+        assert_eq!(output.encoder_preset, "veryfast");
+        assert_eq!(output.keyframe_interval_secs, 1);
+        assert_eq!(output.replay_buffer_seconds, 300);
+    }
+
+    #[test]
+    fn output_encoder_preset_is_normalized_or_defaulted() {
+        for (preset, expected) in [
+            ("p4", "veryfast"),
+            ("bogus", "veryfast"),
+            ("FaStEr", "faster"),
+            ("VERYSLOW", "veryslow"),
+        ] {
+            let mut output = OutputConfig {
+                encoder_preset: preset.into(),
+                ..OutputConfig::default()
+            };
+            output.sanitize();
+            assert_eq!(output.encoder_preset, expected, "preset {preset:?}");
+        }
+    }
 
     #[test]
     fn transform_sanitize_nan_and_negative_sizes() {
@@ -373,13 +418,36 @@ mod tests {
     }
 
     #[test]
+    fn advanced_audio_defaults_are_omitted_and_non_defaults_round_trip() {
+        let mut cfg = AudioSourceConfig::new("mic", "Mic");
+        let json = serde_json::to_value(&cfg).unwrap();
+        for key in ["balance", "mono_downmix", "sync_offset_ms", "eq_low_db", "eq_mid_db", "eq_high_db"] {
+            assert!(json.get(key).is_none());
+        }
+        cfg.mono_downmix = true;
+        cfg.sync_offset_ms = -999;
+        cfg.sanitize();
+        assert_eq!(cfg.sync_offset_ms, -500);
+        let saved = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(serde_json::from_value::<AudioSourceConfig>(saved).unwrap(), cfg);
+    }
+
+    #[test]
     fn audio_and_output_configs_sanitize() {
         let mut cfg = AudioSourceConfig::new("mic", "Mic");
         cfg.gain_db = f32::NAN;
         cfg.noise_gate_db = 20.0;
+        cfg.sync_offset_ms = 3000;
+        cfg.balance = -2.0;
+        cfg.eq_low_db = f32::NAN;
+        cfg.eq_mid_db = 13.0;
+        cfg.eq_high_db = -13.0;
         cfg.sanitize();
         assert_eq!(cfg.gain_db, 0.0);
         assert_eq!(cfg.noise_gate_db, -1.0);
+        assert_eq!(cfg.sync_offset_ms, 2000);
+        assert_eq!(cfg.balance, -1.0);
+        assert_eq!([cfg.eq_low_db, cfg.eq_mid_db, cfg.eq_high_db], [0.0, 12.0, -12.0]);
         let mut out = OutputConfig {
             fps: 0,
             audio_sample_rate: 0,
@@ -1263,5 +1331,83 @@ mod tests {
         assert_eq!(parse_color("#12345"), [0, 0, 0, 255]);
         assert_eq!(parse_color("#zzzz"), [0, 0, 0, 0]);
         assert_eq!(parse_color("#日本"), [0, 0, 0, 255]);
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn project_json_rejects_duplicate_filter_ids_in_one_layer() {
+        let json = r#"{
+            "slides": [{
+                "id": "slide", "name": "Slide",
+                "layers": [{
+                    "id": "layer", "name": "Layer", "kind": {"kind": "color_card"},
+                    "filters": [
+                        {"id": "k", "kind": {"type": "sharpen"}},
+                        {"id": "k", "kind": {"type": "flip"}}
+                    ]
+                }]
+            }]
+        }"#;
+        let result = Project::from_json(json);
+        assert!(matches!(
+            result,
+            Err(CoreError::Invalid(message)) if message == "Duplicate filter id 'k' in layer 'layer'"
+        ));
+    }
+
+    #[test]
+    fn project_json_allows_one_empty_filter_id_per_layer() {
+        let json = r#"{
+            "slides": [{
+                "id": "slide", "name": "Slide",
+                "layers": [
+                    {"id": "a", "name": "A", "kind": {"kind": "color_card"},
+                     "filters": [{"id": "", "kind": {"type": "sharpen"}}]},
+                    {"id": "b", "name": "B", "kind": {"kind": "color_card"},
+                     "filters": [{"id": "", "kind": {"type": "flip"}}]}
+                ]
+            }]
+        }"#;
+        let project = Project::from_json(json).unwrap();
+        for layer in &project.slides[0].layers {
+            assert_eq!(layer.filters[0].id, "");
+        }
+    }
+
+    #[test]
+    fn filter_defaults_ranges_round_trip_and_magic_move() {
+        let mut layer: Layer = serde_json::from_str(r#"{
+            "id":"a","name":"A","kind":{"kind":"camera","device_id":"cam"},
+            "filters":[
+                {"id":"key","kind":{"type":"chroma_key","key_color":"bad","spill":2}},
+                {"id":"cc","kind":{"type":"color_correction","gamma":0,"brightness":-2}},
+                {"id":"sharp","kind":{"type":"sharpen"}},
+                {"id":"flip","enabled":false,"kind":{"type":"flip"}}
+            ]
+        }"#).unwrap();
+        if let LayerFilterKind::ChromaKey { similarity, .. } = &mut layer.filters[0].kind {
+            *similarity = f32::NAN;
+        }
+        layer.sanitize();
+        let value = serde_json::to_value(&layer).unwrap();
+        assert_eq!(value["filters"][0]["enabled"], true);
+        assert_eq!(value["filters"][0]["kind"]["key_color"], "#00b140");
+        assert_eq!(value["filters"][0]["kind"]["similarity"], 0.35_f32);
+        assert_eq!(value["filters"][0]["kind"]["spill"], 1.0);
+        assert_eq!(value["filters"][1]["kind"]["brightness"], -1.0);
+        assert_eq!(value["filters"][1]["kind"]["gamma"], 0.1_f32);
+        assert_eq!(value["filters"][2]["kind"]["amount"], 0.5);
+        assert_eq!(value["filters"][3]["kind"]["vertical"], false);
+        assert_eq!(serde_json::from_value::<Layer>(value).unwrap(), layer);
+        let from = Slide::new("from", "From").with_layers(vec![layer]);
+        let mut to = from.clone();
+        to.layers[0].filters.clear();
+        assert!(serde_json::to_value(&to.layers[0]).unwrap().get("filters").is_none());
+        assert_eq!(interpolate_slides(&from, &to, 0.4).layers[0].filters, from.layers[0].filters);
+        assert!(interpolate_slides(&from, &to, 0.5).layers[0].filters.is_empty());
     }
 }

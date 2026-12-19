@@ -82,6 +82,10 @@ pub fn interpolate_slides(from: &Slide, to: &Slide, t: f32) -> Slide {
     for target in &to.layers {
         if let Some(source) = from.layers.iter().find(|l| l.id == target.id) {
             let mut layer = target.clone();
+            // Switch the stack with the content at the raw midpoint.
+            if raw < 0.5 {
+                layer.filters.clone_from(&source.filters);
+            }
             // 片側でも目隠しなら遷移中は目隠しとして扱う(privacy -> 別グループでも途中で透けない。描画順も保つ)
             let privacy = source.is_privacy_group() || target.is_privacy_group();
             layer.group_id = if privacy {

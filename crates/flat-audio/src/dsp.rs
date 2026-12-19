@@ -154,8 +154,104 @@ impl PresetParams {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct DelayLine {
+    buffer: Vec<f32>,
+    cursor: usize,
+}
+
+impl DelayLine {
+    fn apply(&mut self, samples: &mut [f32], len: usize) {
+        if self.buffer.len() != len {
+            self.buffer = vec![0.0; len];
+            self.cursor = 0;
+        }
+        if len == 0 {
+            return;
+        }
+        for sample in samples {
+            std::mem::swap(sample, &mut self.buffer[self.cursor]);
+            self.cursor = (self.cursor + 1) % len;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Band {
+    LowShelf,
+    Peaking,
+    HighShelf,
+}
+
+#[derive(Debug, Clone)]
+struct Biquad {
+    b: [f64; 3],
+    a: [f64; 2],
+    state: [[f64; 2]; 8],
+}
+
+impl Biquad {
+    // Audio EQ Cookbook, shelf slope S=1 and peaking Q=1.
+    fn new(band: Band, db: f32, rate: u32) -> Self {
+        let hz: f64 = match band {
+            Band::LowShelf => 120.0,
+            Band::Peaking => 1000.0,
+            Band::HighShelf => 6000.0,
+        };
+        let rate = f64::from(rate);
+        let (sin, cos) = (std::f64::consts::TAU * (hz / rate).min(0.45)).sin_cos();
+        let gain = 10f64.powf(f64::from(db) / 40.0);
+        let p = gain + 1.0;
+        let m = gain - 1.0;
+        let beta = (2.0 * gain).sqrt() * sin;
+        let alpha = sin / 2.0;
+        let [b0, b1, b2, a0, a1, a2] = match band {
+            Band::LowShelf => [
+                gain * (p - m * cos + beta),
+                2.0 * gain * (m - p * cos),
+                gain * (p - m * cos - beta),
+                p + m * cos + beta,
+                -2.0 * (m + p * cos),
+                p + m * cos - beta,
+            ],
+            Band::Peaking => [
+                1.0 + alpha * gain,
+                -2.0 * cos,
+                1.0 - alpha * gain,
+                1.0 + alpha / gain,
+                -2.0 * cos,
+                1.0 - alpha / gain,
+            ],
+            Band::HighShelf => [
+                gain * (p + m * cos + beta),
+                -2.0 * gain * (m + p * cos),
+                gain * (p + m * cos - beta),
+                p - m * cos + beta,
+                2.0 * (m - p * cos),
+                p - m * cos - beta,
+            ],
+        };
+        Self {
+            b: [b0 / a0, b1 / a0, b2 / a0],
+            a: [a1 / a0, a2 / a0],
+            state: [[0.0; 2]; 8],
+        }
+    }
+
+    fn tick(&mut self, x: f64, channel: usize) -> f64 {
+        let z = &mut self.state[channel];
+        let y = self.b[0] * x + z[0];
+        z[0] = self.b[1] * x - self.a[0] * y + z[1];
+        z[1] = self.b[2] * x - self.a[1] * y;
+        y
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DspChain {
+    delay: DelayLine,
+    gains: [f32; 3],
+    filters: Vec<Biquad>,
     sample_rate: u32,
     gate_env: f32,
     comp_env: f32,
@@ -171,6 +267,9 @@ impl DspChain {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
+            delay: DelayLine::default(),
+            gains: [0.0; 3],
+            filters: Vec::new(),
             gate_env: 0.0,
             comp_env: 0.0,
         }
@@ -181,8 +280,48 @@ impl DspChain {
     }
 
     pub fn reset(&mut self) {
+        self.delay = DelayLine::default();
+        self.filters.clear();
+        self.gains = [0.0; 3];
         self.gate_env = 0.0;
         self.comp_env = 0.0;
+    }
+
+    pub(crate) fn prepare(
+        &mut self,
+        samples: &mut [f32],
+        config: &flat_core::AudioSourceConfig,
+        channels: u16,
+    ) {
+        let channels = usize::from(channels.clamp(1, 8));
+        let ms = config.sync_offset_ms.clamp(0, 2000) as usize;
+        let frames = (ms * self.sample_rate.min(192_000) as usize + 500) / 1000;
+        self.delay.apply(samples, frames * channels);
+        let gains = [config.eq_low_db, config.eq_mid_db, config.eq_high_db].map(|db| {
+            if db.is_finite() && db.abs() > 0.05 {
+                db.clamp(-12.0, 12.0)
+            } else {
+                0.0
+            }
+        });
+        if gains != self.gains {
+            self.gains = gains;
+            self.filters.clear();
+            for (band, db) in [Band::LowShelf, Band::Peaking, Band::HighShelf].into_iter().zip(gains) {
+                if db != 0.0 {
+                    self.filters.push(Biquad::new(band, db, self.sample_rate));
+                }
+            }
+        }
+        if !self.filters.is_empty() {
+            for (index, sample) in samples.iter_mut().enumerate() {
+                let mut x = f64::from(sanitize_sample(*sample));
+                for filter in &mut self.filters {
+                    x = filter.tick(x, index % channels);
+                }
+                *sample = sanitize_sample(x as f32);
+            }
+        }
     }
 
     pub fn process(

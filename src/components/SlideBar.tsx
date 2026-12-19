@@ -1,4 +1,4 @@
-import { Play, Plus, Trash2 } from "lucide-react";
+import { Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { composeProgram } from "../lib/compositor";
 import type { Slide } from "../lib/types";
@@ -30,6 +30,8 @@ export function SlideBar() {
   const current = useStudio((s) => currentSlide(s));
   const { selectSlide, addSlide, deleteSlide, updateTransition, replayTransition } =
     useStudio.getState();
+  const durationGroup = useRef<symbol | undefined>(undefined);
+  const [editing, setEditing] = useState<string | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
 
   return (
@@ -38,6 +40,26 @@ export function SlideBar() {
         <h2 className="heading">Magic Move</h2>
         {current && (
           <>
+            <div className="flex items-center gap-1">
+              {editing === current.id ? (
+                <input autoFocus className="field !w-32" aria-label="スライド名" defaultValue={current.name}
+                  onFocus={(e) => e.target.select()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Escape") e.currentTarget.value = current.name;
+                    if (e.key === "Enter" || e.key === "Escape") e.currentTarget.blur();
+                  }}
+                  onBlur={(e) => {
+                    setEditing(null);
+                    void useStudio.getState().renameSlide(current.id, e.target.value);
+                  }} />
+              ) : (
+                <button className="btn btn-icon btn-quiet" aria-label="スライド名を変更" title="スライド名を変更"
+                  onClick={() => setEditing(current.id)}><Pencil size={14} /></button>
+              )}
+              <button className="btn btn-icon btn-quiet" aria-label="スライドを複製" title="スライドを複製"
+                onClick={() => void useStudio.getState().duplicateSlide()}><Copy size={14} /></button>
+            </div>
             <Segmented
               label="イージング"
               value={current.transition.easing}
@@ -58,8 +80,12 @@ export function SlideBar() {
                 step={50}
                 value={current.transition.duration_ms}
                 aria-valuetext={`${current.transition.duration_ms} ミリ秒`}
+                onPointerDown={() => { durationGroup.current = Symbol(); }}
+                onPointerUp={() => { durationGroup.current = undefined; }}
+                onPointerCancel={() => { durationGroup.current = undefined; }}
+                onBlur={() => { durationGroup.current = undefined; }}
                 onChange={(event) =>
-                  updateTransition({ duration_ms: Number(event.target.value) })
+                  updateTransition({ duration_ms: Number(event.target.value) }, durationGroup.current)
                 }
               />
               <span className="num w-14 text-[11px] text-muted">
@@ -88,6 +114,8 @@ export function SlideBar() {
                 aria-pressed={active}
                 aria-label={`スライド ${index + 1}: ${slide.name}`}
                 onClick={() => void selectSlide(slide.id)}
+                onDoubleClick={() => setEditing(slide.id)}
+                onKeyDown={(e) => { if (active && e.key === "F2") setEditing(slide.id); }}
                 className={`block overflow-hidden rounded-md border ${
                   active ? "border-select ring-1 ring-select" : "border-line hover:border-line-strong"
                 }`}

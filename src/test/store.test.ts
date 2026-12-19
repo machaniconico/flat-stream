@@ -15,6 +15,7 @@ import {
   compareDrawOrder,
   COORD_LIMIT,
   defaultTransform,
+  filterDefaults,
   ease,
   interpolateSlides,
   privacyPriority,
@@ -23,9 +24,10 @@ import {
   sanitizeTransform,
   sortByZ,
 } from "../lib/scene";
-import type { Layer } from "../lib/types";
+import { parseProject } from "../lib/projectJson";
+import type { ChatStatus, Layer, WhisperConfig } from "../lib/types";
 import type { StudioApi } from "../lib/studioApi";
-import { displaySlide, flushWrites, resetStudio, useStudio } from "../store/studio";
+import { displaySlide, programSlide, flushWrites, needsLivePolling, resetStudio, useStudio } from "../store/studio";
 
 let api: StudioApi;
 const state = () => useStudio.getState();
@@ -697,6 +699,44 @@ describe("ストア", () => {
     }) as unknown as CanvasRenderingContext2D;
     return { ctx, calls };
   };
+
+  it("mirrors and keys the offscreen layer only, leaving privacy masks intact", () => {
+    const { project, subtitle } = state();
+    const main = recordingContext();
+    const off = recordingContext();
+    const data = new Uint8ClampedArray([0, 255, 0, 255, 255, 0, 0, 255]);
+    const read = vi.fn(() => ({ data }));
+    Object.assign(off.ctx, { getImageData: read });
+    const context = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(off.ctx);
+    const layer: Layer = {
+      id: "card", name: "Card", group_id: null,
+      kind: { kind: "color_card", color: "#00ff00" },
+      transform: defaultTransform({ width: 2, height: 1 }),
+      filters: [
+        { id: "flip", enabled: true, kind: { type: "flip", horizontal: true, vertical: false } },
+        { id: "key", enabled: true, kind: filterDefaults.chroma_key },
+      ],
+    };
+    const draw = () => composeProgram(main.ctx, {
+      project, slide: { ...project.slides[0]!, layers: [layer] },
+      subtitle, subtitleEnabled: false, vertical: false, time: 0,
+    });
+    try {
+      draw();
+      expect(off.calls.find((c) => c.name === "scale")?.args).toEqual([-1, 1]);
+      expect(off.calls.some((c) => c.name === "putImageData")).toBe(true);
+      expect(main.calls.some((c) => c.name === "drawImage")).toBe(true);
+      expect(Array.from(data)).toEqual([0, 255, 0, 0, 255, 0, 0, 255]);
+      layer.group_id = "privacy";
+      draw();
+      layer.group_id = null;
+      layer.transform.blur_radius = 5;
+      draw();
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      context.mockRestore();
+    }
+  });
 
   const coverSubtitleArea = async () => {
     await state().addLayer("privacy");
@@ -1503,4 +1543,627 @@ describe("ストア", () => {
     expect(h).toBeLessThanOrEqual(1080 + 512);
     expect((main.ctx as unknown as { filter: string }).filter).toBe(`blur(${MAX_BLUR_RADIUS}px)`);
   });
+});
+
+const idleChat: ChatStatus = {
+  connected: false,
+  platform: "twitch",
+  target: "flat",
+  receivedCount: 0,
+  lastError: null,
+};
+
+/** エンジン側でコメントや字幕が増える Tauri を、ブラウザエンジンで模す */
+const liveEngine = async (patch: Partial<StudioApi> = {}) => {
+  const inner = createBrowserApi();
+  const fake: StudioApi = { ...inner, backend: "tauri", ...patch };
+  await resetStudio(fake);
+  return { inner, fake };
+};
+
+const subtitle = (id: string, text: string) => ({
+  id,
+  start_ms: 0,
+  end_ms: 3000,
+  text,
+  language: "ja",
+  translation: null,
+  speaker: "配信者",
+});
+
+const chatComment = (id: string) => ({
+  id,
+  author: "viewer",
+  message: id,
+  platform: "twitch",
+  timestamp_ms: 1,
+  pinned: false,
+});
+
+const whisperCli = {
+  mode: "cli" as const,
+  modelPath: "/models/ggml-base.bin",
+  language: "ja",
+  segmentSeconds: 3,
+  vadThresholdDb: -45,
+};
+
+const deferred = <T>() => {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => (resolve = done));
+  return { promise, resolve };
+};
+
+describe("ライブチャット", () => {
+  it("接続と切断で状態が更新される", async () => {
+    expect(await state().connectChat({ platform: "twitch", target: " #Flat_Stream " })).toBeNull();
+    expect(state().chatStatus).toMatchObject({
+      connected: true,
+      platform: "twitch",
+      target: "flat_stream",
+      receivedCount: 0,
+      lastError: null,
+    });
+    expect(needsLivePolling(state())).toBe(true);
+    await state().disconnectChat();
+    expect(state().chatStatus?.connected).toBe(false);
+    expect(needsLivePolling(state())).toBe(false);
+    expect(state().pending.chat).toBe(false);
+  });
+
+  it.each([
+    [{ platform: "twitch" as const, target: "   " }, "Invalid Twitch channel"],
+    [{ platform: "twitch" as const, target: "two words" }, "Invalid Twitch channel"],
+    [{ platform: "twitch" as const, target: "a\nb" }, "Invalid chat target"],
+    [{ platform: "youtube" as const, target: "abc123", apiKey: " " }, "A valid YouTube API key is required"],
+    [{ platform: "youtube" as const, target: "", apiKey: "key" }, "Invalid YouTube video or chat ID"],
+  ])("入力 %o はエラーになり、接続しない", async (config, message) => {
+    expect(await state().connectChat(config)).toBe(message);
+    expect(state().chatStatus?.connected).toBe(false);
+    expect(needsLivePolling(state())).toBe(false);
+    expect(state().pending.chat).toBe(false);
+  });
+
+  it("接続完了前に返る応答は試行中として扱い、エラーが届いたら終える", async () => {
+    let status = idleChat;
+    await liveEngine({
+      connectChat: async () => idleChat,
+      getChatStatus: async () => status,
+    });
+    await state().connectChat({ platform: "twitch", target: "flat" });
+    expect(needsLivePolling(state())).toBe(true);
+    await state().pollLive();
+    expect(state().chatConnecting).toBe(true);
+    status = { ...idleChat, lastError: "Twitch connection refused" };
+    await state().pollLive();
+    expect(state().chatConnecting).toBe(false);
+    expect(state().chatStatus?.lastError).toBe("Twitch connection refused");
+    expect(needsLivePolling(state())).toBe(false);
+  });
+
+  it("取り込みは新着だけを足し、画面のピン留めを巻き戻さない", async () => {
+    const { inner } = await liveEngine();
+    await inner.addComment(chatComment("chat-1"));
+    await state().pollLive();
+    // 画面だけピン留め済み(エンジンへの書き込みが未反映の状態)
+    useStudio.setState((s) => ({
+      project: { ...s.project, comments: s.project.comments.map((c) => ({ ...c, pinned: true })) },
+    }));
+    await inner.addComment(chatComment("chat-2"));
+    await state().pollLive();
+    await state().pollLive();
+    const chat = state().project.comments.filter((c) => c.id.startsWith("chat-"));
+    expect(chat.map((c) => [c.id, c.pinned])).toEqual([
+      ["chat-1", true],
+      ["chat-2", false],
+    ]);
+  });
+
+  it("切断より前に始めた状態取得で、接続中へ戻さない", async () => {
+    const stale = deferred<ChatStatus>();
+    const { fake } = await liveEngine();
+    await state().connectChat({ platform: "twitch", target: "flat" });
+    const connected = state().chatStatus!;
+    fake.getChatStatus = () => stale.promise;
+    const polling = state().pollLive();
+    await state().disconnectChat();
+    stale.resolve(connected);
+    await polling;
+    expect(state().chatStatus?.connected).toBe(false);
+  });
+
+  it("取得中にプロジェクトが切り替わった応答は捨てる", async () => {
+    const stale = deferred<ChatStatus>();
+    const { fake, inner } = await liveEngine();
+    await state().refreshChat();
+    fake.getChatStatus = () => stale.promise;
+    const polling = state().pollLive();
+    await state().applyPreset("talk_camera");
+    await inner.addComment(chatComment("late"));
+    stale.resolve({ ...idleChat, connected: true, receivedCount: 9 });
+    await polling;
+    expect(state().chatStatus?.receivedCount).toBe(0);
+    expect(state().project.comments.map((c) => c.id)).not.toContain("late");
+  });
+});
+
+describe("自動字幕", () => {
+  it("開始と停止で状態が更新される", async () => {
+    expect(await state().startWhisper(whisperCli)).toBeNull();
+    expect(state().whisperStatus).toMatchObject({ running: true, mode: "cli", language: "ja" });
+    expect(needsLivePolling(state())).toBe(true);
+    await state().stopWhisper();
+    expect(state().whisperStatus?.running).toBe(false);
+    expect(needsLivePolling(state())).toBe(false);
+  });
+
+  it.each<[WhisperConfig, string]>([
+    [{ ...whisperCli, modelPath: "  " }, "Whisper requires an existing model file"],
+    [{ ...whisperCli, language: "j" }, "Invalid Whisper language"],
+    ...[
+      "http://example.com:8080/inference",
+      "https://127.0.0.1:8080/inference",
+      "http://127.0.0.1/inference",
+      "http://127.0.0.1:0/inference",
+      "http://localhost:70000/inference",
+      "http://127.0.0.1:8080@evil.test/",
+    ].map(
+      (serverUrl): [WhisperConfig, string] => [
+        { ...whisperCli, mode: "server", serverUrl },
+        "Whisper requires a loopback HTTP URL with a port",
+      ],
+    ),
+  ])("設定 %o は拒否する", async (config, message) => {
+    expect(await state().startWhisper(config)).toBe(message);
+    expect(state().whisperStatus?.running).toBe(false);
+    expect(state().pending.whisper).toBe(false);
+  });
+
+  it("ループバックのサーバー URL は受け付ける", async () => {
+    const config = { ...whisperCli, mode: "server" as const };
+    expect(await state().startWhisper({ ...config, serverUrl: "http://localhost:9000" })).toBeNull();
+    expect(state().whisperStatus?.mode).toBe("server");
+  });
+
+  it("文字起こしされた字幕を表示し、消去した分は再表示しない", async () => {
+    const { inner } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    await inner.pushSubtitle(subtitle("whisper-1", "一本目"));
+    await state().pollLive();
+    expect(state().subtitle).toMatchObject({ state: "live", entry: { text: "一本目" } });
+
+    // 画面がまだ取り込んでいない分があるまま消去する
+    await inner.pushSubtitle(subtitle("whisper-2", "二本目"));
+    await state().clearSubtitle();
+    await state().pollLive();
+    expect(state().subtitle.state).toBe("cleared");
+
+    await inner.pushSubtitle(subtitle("whisper-3", "三本目"));
+    await state().pollLive();
+    expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "whisper-3" } });
+    expect(state().project.subtitles.map((s) => s.id)).toEqual(["whisper-1", "whisper-2", "whisper-3"]);
+  });
+
+  it("消去より前に積んだ取り込みは、表示を戻さない", async () => {
+    const { inner } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    await inner.pushSubtitle(subtitle("whisper-1", "消される字幕"));
+    const polling = state().pollLive();
+    const clearing = state().clearSubtitle();
+    await Promise.all([polling, clearing]);
+    expect(state().subtitle.state).toBe("cleared");
+  });
+
+  it("停止の直前に確定した字幕を取りこぼさない", async () => {
+    const { inner } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    await inner.pushSubtitle(subtitle("whisper-last", "締めの一言"));
+    await state().stopWhisper();
+    expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "whisper-last" } });
+  });
+
+  it("消去時の取り込みに失敗しても、エンジンの字幕は消去する", async () => {
+    const { inner, fake } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    await inner.pushSubtitle(subtitle("w1", "一本目"));
+    await state().pollLive();
+    const clear = vi.spyOn(fake, "clearSubtitle");
+    vi.spyOn(fake, "getProject").mockRejectedValue("boom");
+    await state().clearSubtitle();
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(state().subtitle.state).toBe("cleared");
+  });
+
+  it("消去の処理中に確定した字幕は、次の取り込みで復活しない", async () => {
+    const { inner, fake } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    fake.clearSubtitle = async () => {
+      await inner.pushSubtitle(subtitle("w-mid", "消去中に確定"));
+      await inner.clearSubtitle();
+    };
+    await state().clearSubtitle();
+    await state().pollLive();
+    expect(state().subtitle.state).toBe("cleared");
+    expect(state().project.subtitles.map((s) => s.id)).toContain("w-mid");
+  });
+
+  it("停止時の取り込みに失敗しても表示は停止の応答で揃い、取り込みは次の周期で再試行してから止める", async () => {
+    const { inner, fake } = await liveEngine();
+    await state().startWhisper(whisperCli);
+    await inner.pushSubtitle(subtitle("w2", "締めの一言"));
+    vi.spyOn(fake, "getProject").mockRejectedValueOnce("boom");
+    await state().stopWhisper();
+    expect(state().whisperStatus?.running).toBe(false);
+    // 表示中の字幕は停止の応答(liveSubtitle)で履歴にも入る
+    expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "w2" } });
+    expect(state().project.subtitles.map((s) => s.id)).toContain("w2");
+    expect(needsLivePolling(state())).toBe(true);
+    await state().pollLive();
+    expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "w2" } });
+    expect(needsLivePolling(state())).toBe(false);
+  });
+
+  it("ブラウザエンジンの liveSubtitle は engine.rs と同じく遷移する", async () => {
+    const live = async () => (await api.getWhisperStatus()).liveSubtitle;
+    expect(await live()).toEqual({ state: "slide" });
+    await api.pushSubtitle(subtitle("s1", "一本目"));
+    expect(await live()).toMatchObject({ state: "live", entry: { id: "s1" } });
+    expect((await api.startWhisperSubtitles(whisperCli)).liveSubtitle).toMatchObject({
+      state: "live",
+      entry: { id: "s1" },
+    });
+    await api.clearSubtitle();
+    expect(await live()).toEqual({ state: "cleared" });
+    expect((await api.stopWhisperSubtitles()).liveSubtitle).toEqual({ state: "cleared" });
+    // 読込時は最後の字幕(無ければ slide)
+    const json = await api.exportProjectJson();
+    await api.applyPreset("talk_camera");
+    expect(await live()).toEqual({ state: "slide" });
+    await api.importProjectJson(json);
+    expect(await live()).toMatchObject({ state: "live", entry: { id: "s1" } });
+  });
+
+  describe("消去と取り込みの競合(回帰)", () => {
+    it("#1 probe missing snapshot: getProject が失敗し続けても、消去後の新着は表示して履歴にも入れる", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("w1", "消去前の字幕"));
+      vi.spyOn(fake, "getProject").mockRejectedValue("boom");
+      await state().clearSubtitle();
+      await state().pollLive();
+      // 消去前の字幕は復活しない
+      expect(state().subtitle.state).toBe("cleared");
+      await inner.pushSubtitle(subtitle("w2", "消去後の字幕"));
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "w2" } });
+      expect(state().project.subtitles.map((s) => s.id)).toContain("w2");
+      // 履歴の取り込みは失敗したままなので、再試行を続ける
+      expect(needsLivePolling(state())).toBe(true);
+    });
+
+    it("#2 自動停止の検知と消去が競合しても、消去前の字幕は復活せず取り込みは止まる", async () => {
+      const { inner } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("w1", "消去前の字幕"));
+      await inner.stopWhisperSubtitles();
+      await Promise.all([state().pollLive(), state().clearSubtitle()]);
+      expect(state().whisperStatus?.running).toBe(false);
+      expect(state().subtitle.state).toBe("cleared");
+      expect(state().project.subtitles.map((s) => s.id)).toContain("w1");
+      expect(needsLivePolling(state())).toBe(false);
+    });
+
+    it("#3 probe mid clear: 消去の応答直前に確定した字幕は、履歴に入っても表示しない", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      const gate = deferred<void>();
+      fake.clearSubtitle = async () => {
+        await gate.promise;
+        await inner.pushSubtitle(subtitle("w1", "消去直前に確定"));
+        await inner.clearSubtitle();
+      };
+      const getWhisperStatus = vi.spyOn(fake, "getWhisperStatus");
+      const clearing = state().clearSubtitle();
+      // 消去の送信中に始めた状態取得は、エンジンが消去前の字幕を返しても表示しない
+      await inner.pushSubtitle(subtitle("w0", "消去前に確定"));
+      const polling = state().pollLive();
+      await vi.waitFor(() => expect(getWhisperStatus).toHaveBeenCalled());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const during = state().subtitle.state;
+      gate.resolve();
+      await Promise.all([clearing, polling]);
+      expect(during).toBe("cleared");
+      await state().pollLive();
+      expect(state().subtitle.state).toBe("cleared");
+      expect(state().project.subtitles.map((s) => s.id)).toEqual(expect.arrayContaining(["w0", "w1"]));
+    });
+
+    it("#4 消去より前に始めた手動字幕の応答で、消去を上書きしない", async () => {
+      await Promise.all([
+        state().pushSubtitle({ speaker: "", text: "manual", translation: "" }),
+        state().clearSubtitle(),
+      ]);
+      expect(state().subtitle.state).toBe("cleared");
+      expect((await engine()).subtitles.map((s) => s.text)).toContain("manual");
+    });
+
+    it("#4b 消去の開始後に応答した手動字幕は、消去を上書きしない", async () => {
+      const { inner, fake } = await liveEngine();
+      const gate = deferred<void>();
+      fake.pushSubtitle = async (entry) => {
+        await gate.promise;
+        return inner.pushSubtitle(entry);
+      };
+      const pushing = state().pushSubtitle({ speaker: "", text: "manual", translation: "" });
+      const clearing = state().clearSubtitle();
+      expect(state().subtitle.state).toBe("cleared");
+      gate.resolve();
+      expect(await pushing).toBe(true);
+      await clearing;
+      expect(state().subtitle.state).toBe("cleared");
+      expect(state().project.subtitles.map((s) => s.text)).toContain("manual");
+      await state().pollLive();
+      expect(state().subtitle.state).toBe("cleared");
+    });
+
+    it("#4c 消去より前に取得を始めた状態(消去前の live)で、消去を上書きしない", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("w1", "消去前の字幕"));
+      const gate = deferred<void>();
+      fake.getWhisperStatus = () => {
+        // エンジンは呼ばれた時点の状態を返し、応答だけが遅れる
+        const snap = inner.getWhisperStatus();
+        return gate.promise.then(() => snap);
+      };
+      const polling = state().pollLive();
+      await state().clearSubtitle();
+      gate.resolve();
+      await polling;
+      expect(state().subtitle.state).toBe("cleared");
+      expect(state().whisperStatus?.liveSubtitle).toMatchObject({ state: "live", entry: { id: "w1" } });
+    });
+
+    it("#5 チャット状態の取得が失敗し続けても、自動字幕の状態と字幕表示は反映する", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      fake.getChatStatus = () => Promise.reject("chat down");
+      const getProject = vi.spyOn(fake, "getProject");
+      await inner.pushSubtitle(subtitle("w1", "新着"));
+      await inner.stopWhisperSubtitles();
+      await state().pollLive();
+      expect(state().whisperStatus?.running).toBe(false);
+      expect(getProject).toHaveBeenCalled();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "w1" } });
+
+      // getProject も失敗していても、liveSubtitle だけで表示と履歴を揃える
+      getProject.mockRejectedValue("boom");
+      await inner.pushSubtitle(subtitle("w2", "次の字幕"));
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "w2" } });
+      expect(state().project.subtitles.map((s) => s.id)).toContain("w2");
+    });
+
+    it("#6 後から始めた pollLive が先に返っても、遅れて届いた古い応答で字幕を巻き戻さない", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "一本目"));
+      const gate = deferred<void>();
+      let calls = 0;
+      fake.getWhisperStatus = () => {
+        // エンジンは呼ばれた時点の状態を返し、最初の応答だけが遅れる
+        const snap = inner.getWhisperStatus();
+        return calls++ === 0 ? gate.promise.then(() => snap) : snap;
+      };
+      const older = state().pollLive();
+      await inner.pushSubtitle(subtitle("B", "二本目"));
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "B" } });
+      gate.resolve();
+      await older;
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "B" } });
+    });
+
+    it("#7 最初の取り込み前に続けて確定した字幕 A, B は、履歴で [B, A] に逆転しない", async () => {
+      const { inner } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "一本目"));
+      await inner.pushSubtitle(subtitle("B", "二本目"));
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "B" } });
+      const ids = state().project.subtitles.map((s) => s.id);
+      expect(ids.filter((id) => id === "A" || id === "B")).toEqual(["A", "B"]);
+      expect(ids).toEqual((await inner.getProject()).subtitles.map((s) => s.id));
+    });
+
+    it("#8 消去の送信中に新着が届き自動字幕が止まっても、消去の完了後にもう一度取り込んで表示を揃える", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "消去前の字幕"));
+      await state().pollLive();
+      const gate = deferred<void>();
+      const engineCleared = deferred<void>();
+      fake.clearSubtitle = async () => {
+        // エンジンは消去を済ませたが、応答が届く前に新着と停止が起きる
+        await inner.clearSubtitle();
+        engineCleared.resolve();
+        await gate.promise;
+      };
+      const getWhisperStatus = vi.spyOn(fake, "getWhisperStatus");
+      const clearing = state().clearSubtitle();
+      await engineCleared.promise;
+      await inner.pushSubtitle(subtitle("B", "消去後の新着"));
+      await inner.stopWhisperSubtitles();
+      const polling = state().pollLive();
+      await vi.waitFor(() => expect(getWhisperStatus).toHaveBeenCalled());
+      gate.resolve();
+      await Promise.all([clearing, polling]);
+      expect(state().whisperStatus?.running).toBe(false);
+      // 送信中に取った liveSubtitle は捨てたので、取り込みを続けて次の周期で揃える
+      expect(needsLivePolling(state())).toBe(true);
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "B" } });
+      expect(needsLivePolling(state())).toBe(false);
+    });
+
+    it("#9 自動字幕の停止後に消去が失敗したら、表示を消去前に戻す", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "残る字幕"));
+      await state().stopWhisper();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      fake.clearSubtitle = () => Promise.reject("boom");
+      await state().clearSubtitle();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      expect((await inner.getWhisperStatus()).liveSubtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      expect(needsLivePolling(state())).toBe(false);
+    });
+
+    it("#10 同時に 2 回消去してどちらも失敗しても、表示は消去前の live(A) のまま", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "残る字幕"));
+      await state().stopWhisper();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      fake.clearSubtitle = () => Promise.reject("boom");
+      await Promise.all([state().clearSubtitle(), state().clearSubtitle()]);
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      expect((await inner.getWhisperStatus()).liveSubtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+    });
+
+    it("#11 取得の開始直後に始めた消去が失敗しても、取り込みを続けて次の周期で live(B) に揃える", async () => {
+      const { inner, fake } = await liveEngine();
+      await state().startWhisper(whisperCli);
+      await inner.pushSubtitle(subtitle("A", "一本目"));
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "A" } });
+      await inner.pushSubtitle(subtitle("B", "二本目"));
+      await inner.stopWhisperSubtitles();
+      fake.clearSubtitle = () => Promise.reject("boom");
+      // pollLive が先に印を取り、その後の消去で印が古くなる
+      await Promise.all([state().pollLive(), state().clearSubtitle()]);
+      expect(state().whisperStatus?.running).toBe(false);
+      expect(needsLivePolling(state())).toBe(true);
+      await state().pollLive();
+      expect(state().subtitle).toMatchObject({ state: "live", entry: { id: "B" } });
+      expect(needsLivePolling(state())).toBe(false);
+    });
+  });
+
+  it("話者は JSON を往復しても残る", async () => {
+    await api.pushSubtitle(subtitle("s1", "こんにちは"));
+    const restored = parseProject(await api.exportProjectJson());
+    expect(restored.subtitles[0]!.speaker).toBe("配信者");
+  });
+});
+
+describe("音声入力の検出", () => {
+  it("アプリ・マイク・システム音声を一覧する", async () => {
+    useStudio.setState({ audioTargets: [] });
+    await state().refreshAudioTargets();
+    expect(state().audioTargets.map((t) => [t.name, t.kind])).toEqual([
+      ["Discord", "application"],
+      ["Game Audio", "system_audio"],
+      ["USB Mic", "microphone"],
+    ]);
+    expect(state().pending.targets).toBe(false);
+  });
+
+  it("検出に失敗しても起動し、通知する", async () => {
+    await resetStudio({
+      ...createBrowserApi(),
+      listAudioTargets: () => Promise.reject("pactl not found"),
+      getChatStatus: () => Promise.reject("x"),
+      getWhisperStatus: () => Promise.reject("y"),
+    });
+    expect(state().status).toBe("ready");
+    expect(state().audioTargets).toEqual([]);
+    expect(state().toasts.at(-1)?.message).toContain("pactl not found");
+  });
+
+  it("割り当ては指定・アプリ名・種類をエンジンに反映し、解除もできる", async () => {
+    const [discord, , mic] = state().audioTargets;
+    await state().addAudio("BGM", "virtual");
+    const id = state().project.audio_sources.at(-1)!.id;
+    const saved = async () => (await engine()).audio_sources.find((s) => s.id === id)!;
+
+    state().bindAudioTarget(id, discord!);
+    await flushWrites();
+    expect(await saved()).toMatchObject({
+      kind: "application",
+      app_name: "Discord",
+      device_spec: "virtual:discord",
+    });
+    state().bindAudioTarget(id, mic!);
+    await flushWrites();
+    expect(await saved()).toMatchObject({ kind: "microphone", app_name: null, device_spec: "virtual:usb-mic" });
+
+    state().bindAudioTarget(id, null);
+    await flushWrites();
+    expect(await saved()).not.toHaveProperty("device_spec");
+    expect((await saved()).app_name).toBeNull();
+  });
+
+  it("検出した入力を新しいトラックとして追加し、JSON を往復できる", async () => {
+    const count = state().project.audio_sources.length;
+    await state().addAudioSourceFromTarget(state().audioTargets[0]!);
+    expect(state().project.audio_sources).toHaveLength(count + 1);
+    const added = parseProject(await api.exportProjectJson()).audio_sources.at(-1)!;
+    expect(added).toMatchObject({
+      name: "Discord",
+      kind: "application",
+      app_name: "Discord",
+      device_spec: "virtual:discord",
+    });
+  });
+
+  it("device_spec は制御文字と前後の空白を除き、空なら項目ごと落とす", async () => {
+    state().patchAudio("mic", { device_spec: " pulse:mic\u0007 " });
+    await flushWrites();
+    expect((await engine()).audio_sources[0]!.device_spec).toBe("pulse:mic");
+    state().patchAudio("mic", { device_spec: "  " });
+    await flushWrites();
+    expect((await engine()).audio_sources[0]).not.toHaveProperty("device_spec");
+  });
+});
+
+it("映像入力の候補を読み込み、新しいソースをプロジェクトに保存する", async () => {
+  expect(state().videoTargets).toEqual(await api.listVideoTargets());
+  for (const kind of ["window", "image", "media", "browser"] as const) {
+    await state().addLayer(kind);
+    const id = state().selectedLayerId!;
+    expect((await engine()).slides[0]!.layers.find((l) => l.id === id)?.kind.kind).toBe(kind);
+  }
+  state().patchLayer(state().selectedLayerId!, (layer) => ({
+    ...layer, kind: { kind: "browser", url: "file://test", width: 20, height: 4000, fps: 0, css: "" },
+  }));
+  await flushWrites();
+  const layer = (await engine()).slides[0]!.layers.find((l) => l.id === state().selectedLayerId);
+  expect(layer?.kind).toMatchObject({ url: "", width: 64, height: 3840, fps: 1 });
+});
+
+it("samples Program independently and keeps coalesced edits on their side of the take", async () => {
+  const cameraX = (now?: number) =>
+    programSlide(state(), now)!.slide.layers.find((l) => l.id === "camera")!.transform.x;
+  const move = (x: number) => state().patchLayer("camera", (l) => ({
+    ...l, transform: { ...l.transform, x },
+  }));
+  const start = cameraX();
+  await state().toggleStudioMode();
+  move(200);
+  expect(cameraX()).toBe(start);
+  const take = state().transitionToProgram({ duration_ms: 1000, easing: "linear" });
+  move(400);
+  await take;
+  await flushWrites();
+  const { startedAt } = state().programTransition!;
+  expect(cameraX(startedAt + 500)).toBeCloseTo((start + 200) / 2);
+  expect(cameraX(startedAt + 1000)).toBeCloseTo(200);
+  await state().transitionToProgram({ duration_ms: 0 });
+  expect(state().programTransition).toBeNull();
+  expect(cameraX()).toBe(400);
+  await state().applyPreset("talk_camera");
+  expect(programSlide(state())!.slide).toEqual(state().project.slides[0]);
+  await state().toggleStudioMode();
+  expect(programSlide(state())).toEqual(displaySlide(state()));
 });

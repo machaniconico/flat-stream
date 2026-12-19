@@ -1,16 +1,18 @@
-import { Plus, Trash2, Volume2, VolumeX } from "lucide-react";
+import { Plus, RefreshCw, Trash2, Volume2, VolumeX } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { formatDb } from "../lib/format";
 import { clamp } from "../lib/scene";
 import type {
+  AudioCaptureTarget,
   AudioSourceConfig,
   AudioSourceKind,
+  AudioTargetKind,
   BusName,
   DspPreset,
   MeterReading,
 } from "../lib/types";
 import { useStudio } from "../store/studio";
-import { Segmented } from "./ui";
+import { Disclosure, NumberField, Segmented, Slider } from "./ui";
 
 const BUSES: { bus: BusName; label: string; en: string; on: string }[] = [
   { bus: "monitor", label: "自分", en: "Monitor", on: "border-mon bg-mon/18 text-mon" },
@@ -31,6 +33,122 @@ const KINDS: { value: AudioSourceKind; label: string; name: string }[] = [
   { value: "system_audio", label: "システム音声", name: "デスクトップ音声" },
   { value: "virtual", label: "仮想（BGM など）", name: "BGM" },
 ];
+
+const TARGET_GROUPS: { kind: AudioTargetKind; label: string }[] = [
+  { kind: "application", label: "アプリ" },
+  { kind: "microphone", label: "マイク" },
+  { kind: "system_audio", label: "システム音声" },
+];
+
+/** capture.rs は Linux の再生ストリーム指定を、PC 全体の出力モニターとして開く */
+const capturesWholeDesktop = ({ kind, device_spec }: AudioSourceConfig) =>
+  kind === "application" && /^(pulse:sink-input:|pipewire:)/.test(device_spec ?? "");
+
+function TargetOptions({ targets }: { targets: AudioCaptureTarget[] }) {
+  return TARGET_GROUPS.map(({ kind, label }) => {
+    const group = targets.filter((target) => target.kind === kind);
+    return group.length ? (
+      <optgroup key={kind} label={label}>
+        {group.map((target) => (
+          <option key={target.deviceSpec} value={target.deviceSpec}>
+            {target.name}
+          </option>
+        ))}
+      </optgroup>
+    ) : null;
+  });
+}
+
+function InputBinding({ source }: { source: AudioSourceConfig }) {
+  const targets = useStudio((s) => s.audioTargets);
+  const spec = source.device_spec ?? "";
+  const missing = spec !== "" && !targets.some((target) => target.deviceSpec === spec);
+  return (
+    <>
+      <div className="mb-2 flex items-center gap-2">
+        <span aria-hidden="true" className="flex-none text-[11px] text-muted">
+          入力
+        </span>
+        <select
+          className="field !min-h-[32px] text-[12px]"
+          aria-label={`${source.name} の入力`}
+          title={spec || undefined}
+          value={spec}
+          onChange={(event) =>
+            useStudio
+              .getState()
+              .bindAudioTarget(
+                source.id,
+                targets.find((target) => target.deviceSpec === event.target.value) ?? null,
+              )
+          }
+        >
+          <option value="">{source.app_name ? `未指定（${source.app_name}）` : "未指定"}</option>
+          {missing && <option value={spec}>未検出: {source.app_name ?? spec}</option>}
+          <TargetOptions targets={targets} />
+        </select>
+      </div>
+      {capturesWholeDesktop(source) && (
+        <p className="-mt-1 mb-2 text-[11px] text-warn">
+          このアプリだけではなく、PC 全体の再生音が入ります。
+        </p>
+      )}
+    </>
+  );
+}
+
+function Detection() {
+  const targets = useStudio((s) => s.audioTargets);
+  const scanning = useStudio((s) => s.pending.targets);
+  const [picked, setPicked] = useState("");
+  // 再検出で消えた選択は持ち越さない
+  const selected = targets.find((target) => target.deviceSpec === picked);
+
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    if (!selected) return;
+    void useStudio.getState().addAudioSourceFromTarget(selected);
+    setPicked("");
+  };
+
+  return (
+    <div className="border-t border-line pt-2">
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <h3 className="heading">
+          デバイス / アプリ検出
+          <span role="status" className="num ml-2 font-normal text-faint">
+            {scanning ? "検出中" : `${targets.length} 件`}
+          </span>
+        </h3>
+        <button
+          type="button"
+          className="btn btn-quiet !min-h-[26px] !px-2"
+          disabled={scanning}
+          onClick={() => void useStudio.getState().refreshAudioTargets()}
+        >
+          <RefreshCw size={13} aria-hidden="true" className={scanning ? "animate-spin" : ""} />
+          再検出
+        </button>
+      </div>
+      <form className="flex gap-2" onSubmit={add}>
+        <select
+          className="field"
+          aria-label="検出した入力"
+          value={selected ? picked : ""}
+          disabled={!targets.length}
+          onChange={(event) => setPicked(event.target.value)}
+        >
+          <option value="">{targets.length ? "追加する入力を選ぶ" : "検出できる入力がありません"}</option>
+          <TargetOptions targets={targets} />
+        </select>
+        <button type="submit" className="btn" aria-label="検出した入力を追加" disabled={!selected}>
+          <Plus size={14} aria-hidden="true" />
+          追加
+        </button>
+      </form>
+    </div>
+  );
+}
 
 const percent = (db: number) => clamp(((db + 60) / 60) * 100, 0, 100);
 
@@ -55,6 +173,39 @@ function Meter({ label, reading }: { label: string; reading: MeterReading | unde
       </div>
       <span className="num w-11 text-right text-[10px] text-muted">{formatDb(peak)}</span>
     </div>
+  );
+}
+
+function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
+  const patch = (changes: Partial<AudioSourceConfig>) => useStudio.getState().patchAudio(source.id, changes);
+  const pan = source.balance ?? 0;
+  const offset = source.sync_offset_ms ?? 0;
+  return (
+    <Disclosure title="詳細 DSP / 同期" status={<span className="num text-muted">{offset} ms</span>}>
+      <div className="space-y-2">
+        <NumberField label="同期オフセット (ms)" value={offset} min={-500} max={2000}
+          onCommit={(ms) => patch({ sync_offset_ms: Math.round(ms) })} />
+        {offset < 0 && <p className="text-warn">負の値は保存されますが、音声を早めることはできません。</p>}
+        <Slider label="L/R バランス" min={-1} max={1} step={0.01} value={pan}
+          display={pan ? `${pan < 0 ? "L" : "R"} ${Math.round(Math.abs(pan) * 100)}%` : "中央"}
+          onChange={(balance) => patch({ balance })} />
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={source.mono_downmix ?? false}
+            onChange={(e) => patch({ mono_downmix: e.target.checked })} />
+          モノラルにダウンミックス
+        </label>
+        <div className="flex items-center justify-between border-t border-line pt-2">
+          <h4 className="heading">3 バンド EQ</h4>
+          <button type="button" className="btn btn-quiet" onClick={() =>
+            patch({ eq_low_db: 0, eq_mid_db: 0, eq_high_db: 0 })}>EQ をリセット</button>
+        </div>
+        {([["eq_low_db", "Low 120 Hz"], ["eq_mid_db", "Mid 1 kHz"], ["eq_high_db", "High 6 kHz"]] as const)
+          .map(([key, label]) => (
+            <Slider key={key} label={label} min={-12} max={12} step={0.5} value={source[key] ?? 0}
+              display={`${(source[key] ?? 0).toFixed(1)} dB`} onChange={(db) => patch({ [key]: db })} />
+          ))}
+      </div>
+    </Disclosure>
   );
 }
 
@@ -85,6 +236,7 @@ function Channel({ source }: { source: AudioSourceConfig }) {
           <Trash2 size={14} />
         </button>
       </div>
+      <InputBinding source={source} />
       <div className="grid grid-cols-3 gap-1.5">
         {BUSES.map(({ bus, label, en, on }) => (
           <button
@@ -131,6 +283,7 @@ function Channel({ source }: { source: AudioSourceConfig }) {
           onChange={(dsp_preset) => patchAudio(source.id, { dsp_preset })}
         />
       </div>
+      <div className="mt-2"><AdvancedAudio source={source} /></div>
     </li>
   );
 }
@@ -162,6 +315,7 @@ export function AudioMatrix() {
             </div>
           </div>
         ))}
+        <Detection />
       </div>
       {sources.length ? (
         <ul>

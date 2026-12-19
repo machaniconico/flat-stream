@@ -2,11 +2,13 @@
 import {
   canvasMapping,
   isPrivacyLayer,
+  privacyPriority,
   resolveOverlays,
   type Overlay,
   type StackItem,
   type SubtitleDisplay,
 } from "./scene";
+import { filterPixels } from "./filters";
 import type { Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
@@ -199,6 +201,30 @@ function drawContent(
       ctx.font = `600 ${r.height * 0.07}px ${FONT_STACK}`;
       fillText(ctx, kind.title || "Window", r.x + r.height * 0.05, r.y + r.height * 0.035, r.width * 0.9);
       break;
+    case "media":
+    case "browser": {
+      const media = kind.kind === "media";
+      const bar = r.height * 0.18;
+      const pad = Math.min(r.width * 0.05, bar * 0.3);
+      // Hide credentials, query strings and overlay tokens from the program feed.
+      const hostname = media ? "" : kind.url.split("://", 2)[1]?.split(/[/?#]/, 1)[0]?.split("@").pop();
+      const title = media ? kind.path.split(/[\\/]/).pop() || "ファイル未指定" : hostname || "URL 未指定";
+      const detail = media
+        ? `${kind.playing ? "▶ 再生" : "Ⅱ 一時停止"}${kind.looping ? "  /  ループ" : ""}`
+        : `${kind.width} × ${kind.height}  /  ${kind.fps} FPS`;
+      const accent = media ? "#67debe" : "#91bdff";
+      ctx.fillStyle = "#171d29";
+      ctx.fillRect(r.x, r.y, r.width, r.height);
+      ctx.fillStyle = "#2a3447";
+      ctx.fillRect(r.x, r.y, r.width, bar);
+      ctx.fillStyle = accent;
+      ctx.fillRect(r.x, r.y, pad * 0.2, bar);
+      ctx.font = `600 ${bar * 0.38}px ${FONT_STACK}`;
+      fillText(ctx, detail, r.x + pad, r.y + r.height * 0.55, r.width - pad * 2);
+      ctx.fillStyle = "#ebf0fa";
+      fillText(ctx, title.slice(0, 128), r.x + pad, r.y + bar * 0.3, r.width - pad * 2);
+      break;
+    }
     case "image":
       ctx.fillStyle = "#262b36";
       ctx.fillRect(r.x, r.y, r.width, r.height);
@@ -287,7 +313,12 @@ function drawLayer(
   scale: number,
   time: number,
   canvas: Rect,
+  overlay?: Overlay,
 ) {
+  const paint = (target: CanvasRenderingContext2D, rect: Rect, bounds: Rect) => {
+    if (overlay) drawOverlayContent(target, overlay, rect, canvas.width, Math.max(layer.transform.corner_radius * scale, r.height * 0.12));
+    else drawContent(target, layer, rect, scale, time, bounds);
+  };
   const t = layer.transform;
   const { crop } = t;
   const visible: Rect = {
@@ -301,7 +332,8 @@ function drawLayer(
   const blur = outputBlurRadius(t.blur_radius, scale);
   ctx.save();
   ctx.globalAlpha = t.opacity;
-  if (blur > 0) {
+  const filters = privacyPriority(layer) > 0 ? undefined : layer.filters?.filter((f) => f.enabled);
+  if (blur > 0 || filters?.length) {
     // flat-render と同じく「レイヤー自身」をぼかす(背後の映像はぼかさない)。
     // scratch はレイヤー全体ではなく「レイヤー矩形 ∩ (キャンバスを各辺 pad 広げた領域)」だけ確保する。
     // 巨大なレイヤーでも (キャンバス + 2*MAX_BLUR_RADIUS) 四方に収まる
@@ -315,21 +347,37 @@ function drawLayer(
       if (off) {
         // ローカル座標の原点は交差矩形の左上(ix, iy)
         const local = { x: r.x - ix, y: r.y - iy, width: r.width, height: r.height };
-        roundedPath(
-          off,
-          { ...visible, x: visible.x - ix, y: visible.y - iy },
-          t.corner_radius * scale,
-        );
-        off.clip();
-        drawContent(off, layer, local, scale, time, { ...canvas, x: canvas.x - ix, y: canvas.y - iy });
-        ctx.filter = `blur(${blur}px)`;
+        // Blur needs the clipped source. Other filters sample before the
+        // crop so sharpen can read neighbors outside the final mask.
+        if (blur > 0) {
+          roundedPath(off, { ...visible, x: visible.x - ix, y: visible.y - iy }, t.corner_radius * scale);
+          off.clip();
+        } else {
+          roundedPath(ctx, visible, t.corner_radius * scale);
+          ctx.clip();
+        }
+        for (const { kind } of filters ?? []) {
+          if (kind.type !== "flip") continue;
+          const { horizontal: h, vertical: v } = kind;
+          off.translate?.(h ? local.x * 2 + local.width : 0, v ? local.y * 2 + local.height : 0);
+          off.scale?.(h ? -1 : 1, v ? -1 : 1);
+        }
+        paint(off, local, { ...canvas, x: canvas.x - ix, y: canvas.y - iy });
+        if (filters?.some((f) => f.kind.type !== "flip") && off.getImageData && off.putImageData) {
+          const image = off.getImageData(0, 0, area.width, area.height);
+          if (image?.data?.length === area.width * area.height * 4) {
+            filterPixels(image.data, area.width, filters);
+            off.putImageData(image, 0, 0);
+          }
+        }
+        if (blur > 0) ctx.filter = `blur(${blur}px)`;
         ctx.drawImage(scratch, ix, iy);
       }
     }
   } else {
     roundedPath(ctx, visible, t.corner_radius * scale);
     ctx.clip();
-    drawContent(ctx, layer, r, scale, time, canvas);
+    paint(ctx, r, canvas);
   }
   ctx.restore();
 }
@@ -356,6 +404,12 @@ export function drawOverlays(
     // 内容は flat-render と同じく画面外クランプ前の矩形に配置する
     const r = { x: offsetX + t.x * scale, y: offsetY + t.y * scale, width: t.width * scale, height: t.height * scale };
     if (!(r.width > 0 && r.height > 0)) continue;
+    if (privacyPriority(overlay.layer) === 0 && overlay.layer.filters?.some((f) => f.enabled)) {
+      // Native output already contains the filtered card. Painting it twice
+      // would fill keyed holes or compound partial alpha.
+      if (!exactCover) drawLayer(ctx, overlay.layer, r, scale, 0, { x: 0, y: 0, width: spec.width, height: spec.height }, overlay);
+      continue;
+    }
     // 通常レイヤー(drawLayer)と同じ crop 領域・blur をオーバーレイにも適用する。
     // crop は元の矩形に適用してから画面と交差させる(先にクランプすると、画面外へ出た分だけ crop がずれて見えてしまう)
     const { crop } = t;
@@ -373,40 +427,44 @@ export function drawOverlays(
     ctx.rect(visible.x, visible.y, visible.width, visible.height);
     ctx.clip();
     if (blur > 0) ctx.filter = `blur(${blur}px)`;
-    roundedPath(ctx, r, radius);
-    ctx.fillStyle = "#10141b";
-    ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
-    ctx.lineWidth = Math.max(1, spec.width / 1280);
-    ctx.stroke();
-    ctx.clip();
-    ctx.textBaseline = "middle";
-    const pad = r.height * 0.18;
-    if (overlay.type === "comment") {
-      const { author, message, platform } = overlay.comment;
-      ctx.fillStyle = PLATFORM_COLORS[platform] ?? "#38c6e0";
-      ctx.fillRect(r.x, r.y, Math.max(3, r.height * 0.06), r.height);
-      ctx.textAlign = "left";
-      ctx.font = `600 ${r.height * 0.24}px ${FONT_STACK}`;
-      ctx.fillStyle = "#9aa6b8";
-      fillText(ctx, platform ? `${author}  ${platform}` : author, r.x + pad, r.y + r.height * 0.28, r.width - pad * 1.5);
-      ctx.font = `600 ${r.height * 0.34}px ${FONT_STACK}`;
-      ctx.fillStyle = "#f4f6fa";
-      fillText(ctx, message, r.x + pad, r.y + r.height * 0.68, r.width - pad * 1.5);
-    } else {
-      ctx.textAlign = "center";
-      const cx = r.x + r.width / 2;
-      const two = Boolean(overlay.translation);
-      ctx.font = `700 ${r.height * (two ? 0.34 : 0.42)}px ${FONT_STACK}`;
-      ctx.fillStyle = "#ffffff";
-      fillText(ctx, overlay.text, cx, r.y + r.height * (two ? 0.33 : 0.5), r.width - pad * 2);
-      if (overlay.translation) {
-        ctx.font = `500 ${r.height * 0.27}px ${FONT_STACK}`;
-        ctx.fillStyle = "#8fdcec";
-        fillText(ctx, overlay.translation, cx, r.y + r.height * 0.74, r.width - pad * 2);
-      }
-    }
+    drawOverlayContent(ctx, overlay, r, spec.width, radius);
     ctx.restore();
+  }
+}
+
+function drawOverlayContent(ctx: CanvasRenderingContext2D, overlay: Overlay, r: Rect, canvasWidth: number, radius: number) {
+  roundedPath(ctx, r, radius);
+  ctx.fillStyle = "#10141b";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.16)";
+  ctx.lineWidth = Math.max(1, canvasWidth / 1280);
+  ctx.stroke();
+  ctx.clip();
+  ctx.textBaseline = "middle";
+  const pad = r.height * 0.18;
+  if (overlay.type === "comment") {
+    const { author, message, platform } = overlay.comment;
+    ctx.fillStyle = PLATFORM_COLORS[platform] ?? "#38c6e0";
+    ctx.fillRect(r.x, r.y, Math.max(3, r.height * 0.06), r.height);
+    ctx.textAlign = "left";
+    ctx.font = `600 ${r.height * 0.24}px ${FONT_STACK}`;
+    ctx.fillStyle = "#9aa6b8";
+    fillText(ctx, platform ? `${author}  ${platform}` : author, r.x + pad, r.y + r.height * 0.28, r.width - pad * 1.5);
+    ctx.font = `600 ${r.height * 0.34}px ${FONT_STACK}`;
+    ctx.fillStyle = "#f4f6fa";
+    fillText(ctx, message, r.x + pad, r.y + r.height * 0.68, r.width - pad * 1.5);
+  } else {
+    ctx.textAlign = "center";
+    const cx = r.x + r.width / 2;
+    const two = Boolean(overlay.translation);
+    ctx.font = `700 ${r.height * (two ? 0.34 : 0.42)}px ${FONT_STACK}`;
+    ctx.fillStyle = "#ffffff";
+    fillText(ctx, overlay.text, cx, r.y + r.height * (two ? 0.33 : 0.5), r.width - pad * 2);
+    if (overlay.translation) {
+      ctx.font = `500 ${r.height * 0.27}px ${FONT_STACK}`;
+      ctx.fillStyle = "#8fdcec";
+      fillText(ctx, overlay.translation, cx, r.y + r.height * 0.74, r.width - pad * 2);
+    }
   }
 }
 

@@ -1,4 +1,5 @@
 use super::lock;
+use flat_audio::devices::{pipewire_source_name, valid_audio_device_name};
 use flat_audio::{AudioCapture, AudioError, FfmpegAudioSource, VirtualToneSource};
 use flat_capture::{
     CameraMockSource, CaptureError, ColorBarsSource, FfmpegCaptureKind, FfmpegCaptureSource,
@@ -28,6 +29,8 @@ pub enum CaptureMode {
 #[derive(Default, Serialize)]
 pub struct CaptureStatus {
     pub screen: BTreeMap<String, CaptureMode>,
+    pub media: BTreeMap<String, CaptureMode>,
+    pub window: BTreeMap<String, CaptureMode>,
     pub camera: BTreeMap<String, CaptureMode>,
     pub audio: BTreeMap<String, CaptureMode>,
 }
@@ -35,6 +38,7 @@ pub struct CaptureStatus {
 #[derive(Default)]
 pub(super) struct CaptureDevices {
     linux: bool,
+    windows: bool,
     display: Option<String>,
     default_camera: bool,
     pulse: bool,
@@ -51,13 +55,17 @@ pub(super) enum VideoKind {
 impl CaptureDevices {
     pub(super) fn detect() -> Self {
         if cfg!(test) || !cfg!(target_os = "linux") {
-            return Self::default();
+            return Self {
+                windows: !cfg!(test) && cfg!(target_os = "windows"),
+                ..Self::default()
+            };
         }
         let runtime_socket = |var, socket| {
             std::env::var_os(var).is_some_and(|dir| PathBuf::from(dir).join(socket).exists())
         };
         Self {
             linux: true,
+            windows: false,
             display: std::env::var("DISPLAY").ok().filter(|id| !id.is_empty()),
             default_camera: Path::new("/dev/video0").exists(),
             pulse: std::env::var_os("PULSE_SERVER").is_some_and(|server| !server.is_empty())
@@ -77,16 +85,14 @@ impl CaptureDevices {
         }
         match kind {
             VideoKind::Screen => {
+                if id.starts_with("x11grab:") && !id.starts_with("x11grab::") {
+                    return flat_capture::devices::monitor_input(id, self.local_display()?);
+                }
                 let display = id
                     .strip_prefix("x11grab:")
                     .or_else(|| id.starts_with(':').then_some(id))
                     .or(self.display.as_deref())?;
-                let display_number = display.strip_prefix(':')?;
-                let local = match display_number.split_once('.') {
-                    Some((display, screen)) => ascii_digits(display) && ascii_digits(screen),
-                    None => ascii_digits(display_number),
-                };
-                local.then(|| FfmpegCaptureKind::X11Grab {
+                local_display(display).then(|| FfmpegCaptureKind::X11Grab {
                     display: display.into(),
                     offset_x: 0,
                     offset_y: 0,
@@ -102,32 +108,93 @@ impl CaptureDevices {
                     device: device.into(),
                 })
             }
-            VideoKind::Window => None,
+            VideoKind::Window => Some(FfmpegCaptureKind::Window {
+                display: self.local_display()?.into(),
+                id: flat_capture::devices::window_id(id.strip_prefix("window:")?)?,
+            }),
         }
     }
 
+    fn local_display(&self) -> Option<&str> {
+        let display = self.display.as_deref()?;
+        local_display(display).then_some(display)
+    }
+
     fn audio_device(&self, source: &AudioSourceConfig) -> Option<(&'static str, String)> {
-        if !self.linux || is_virtual(&source.id) {
+        self.audio_device_with(source, pipewire_source_name)
+    }
+
+    fn audio_device_with(
+        &self,
+        source: &AudioSourceConfig,
+        resolve_node: impl FnOnce(u32) -> Option<String>,
+    ) -> Option<(&'static str, String)> {
+        let spec = source.device_spec.as_deref().unwrap_or(&source.id);
+        if source.kind == AudioSourceKind::Virtual
+            || is_virtual(spec)
+            || !valid_audio_device_name(spec)
+        {
             return None;
+        }
+        if let Some((driver, device)) = spec.split_once(':') {
+            if !valid_audio_device_name(device) {
+                return None;
+            }
+            return match driver {
+                "pulse" if self.linux => {
+                    if let Some(index) = device.strip_prefix("sink-input:") {
+                        // Playback streams are not Pulse sources. The monitor captures the whole mix.
+                        return device_index(index).map(|_| ("pulse", "@DEFAULT_MONITOR@".into()));
+                    }
+                    Some(("pulse", device.into()))
+                }
+                "alsa" if self.linux => Some(("alsa", device.into())),
+                "pipewire" if self.linux => {
+                    let index = device_index(device)?;
+                    let input = match source.kind {
+                        AudioSourceKind::Microphone => resolve_node(index)?,
+                        _ => "@DEFAULT_MONITOR@".into(),
+                    };
+                    Some(("pulse", input))
+                }
+                "dshow" if self.windows => {
+                    let name = device.strip_prefix("audio=")?;
+                    (valid_audio_device_name(name) && !name.contains(':'))
+                        .then(|| ("dshow", device.into()))
+                }
+                _ => None,
+            };
+        }
+        if !self.linux
+            || source.device_spec.is_some()
+            || source.kind == AudioSourceKind::Application
+        {
+            return None;
+        }
+        if spec.starts_with("alsa_input.") || spec.ends_with(".monitor") {
+            return Some(("pulse", spec.into()));
         }
         let default_device = match source.kind {
             AudioSourceKind::Microphone => "default",
             AudioSourceKind::SystemAudio => "@DEFAULT_MONITOR@",
             _ => return None,
         };
-        let id = source.id.as_str();
-        if let Some((driver, device)) = id.split_once(':') {
-            return match driver {
-                "pulse" if !device.is_empty() => Some(("pulse", device.into())),
-                "alsa" if !device.is_empty() => Some(("alsa", device.into())),
-                _ => None,
-            };
-        }
-        if id.starts_with("alsa_input.") || id.ends_with(".monitor") {
-            return Some(("pulse", id.into()));
-        }
         self.pulse.then(|| ("pulse", default_device.into()))
     }
+}
+
+fn local_display(display: &str) -> bool {
+    display.strip_prefix(':').is_some_and(|number| match number.split_once('.') {
+        Some((display, screen)) => ascii_digits(display) && ascii_digits(screen),
+        None => ascii_digits(number),
+    })
+}
+
+fn device_index(value: &str) -> Option<u32> {
+    if !ascii_digits(value) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn ascii_digits(value: &str) -> bool {
@@ -231,6 +298,13 @@ impl<P, B: Default + Send + 'static, F> CaptureInput<P, B, F> {
     }
 }
 
+fn start_video(
+    mut process: FfmpegCaptureSource,
+) -> Option<LiveCapture<FfmpegCaptureSource, Option<Frame>>> {
+    let read = process.take_reader()?;
+    LiveCapture::start(process, read, |latest, frame| *latest = Some(frame))
+}
+
 pub(super) struct VideoInput(
     CaptureInput<FfmpegCaptureSource, Option<Frame>, Box<dyn VideoSource + Send>>,
 );
@@ -251,13 +325,10 @@ impl VideoInput {
                 VideoKind::Camera => (640, 480),
                 _ => (1280, 720),
             };
-            let mut process =
-                FfmpegCaptureSource::native_input(devices.ffmpeg(), device, width, height, 30)
-                    .ok()?;
-            let read = process.take_reader()?;
-            LiveCapture::start(process, read, |latest, frame| *latest = Some(frame))
+            let process = FfmpegCaptureSource::native_input(devices.ffmpeg(), device, width, height, 30).ok()?;
+            start_video(process)
         });
-        let fallback_mode = if is_virtual(id) || kind == VideoKind::Window {
+        let fallback_mode = if is_virtual(id) || (kind == VideoKind::Window && !id.starts_with("window:")) {
             CaptureMode::Virtual
         } else {
             CaptureMode::Fallback
@@ -281,6 +352,40 @@ impl VideoInput {
     }
 }
 
+pub(super) struct MediaInput {
+    pub path: String,
+    pub looping: bool,
+    input: CaptureInput<FfmpegCaptureSource, Option<Frame>, ()>,
+}
+
+impl MediaInput {
+    pub fn new(devices: &CaptureDevices, path: &str, looping: bool) -> Self {
+        let live = (|| {
+            if cfg!(test) || path.starts_with('-') || !Path::new(path).is_file() {
+                return None;
+            }
+            let kind = FfmpegCaptureKind::MediaFile {
+                path: path.into(),
+                looping,
+            };
+            start_video(FfmpegCaptureSource::new(devices.ffmpeg(), kind, 1280, 720, 30).ok()?)
+        })();
+        Self {
+            path: path.into(),
+            looping,
+            input: CaptureInput { live, fallback: (), fallback_mode: CaptureMode::Fallback },
+        }
+    }
+
+    pub fn frame(&mut self) -> Option<Frame> {
+        self.input.live_data(|latest| latest.clone())
+    }
+
+    pub fn mode(&self) -> CaptureMode {
+        self.input.mode()
+    }
+}
+
 pub(super) struct AudioInput {
     input: CaptureInput<FfmpegAudioSource, VecDeque<f32>, VirtualToneSource>,
     device: Option<(&'static str, String)>,
@@ -298,11 +403,11 @@ impl AudioInput {
             AudioSourceKind::Application => 330.0,
             _ => 220.0,
         };
-        let virtual_source = is_virtual(&source.id)
-            || !matches!(
-                source.kind,
-                AudioSourceKind::Microphone | AudioSourceKind::SystemAudio
-            );
+        let device = devices.audio_device(source);
+        let virtual_source = source.kind == AudioSourceKind::Virtual
+            || (source.device_spec.is_none()
+                && (is_virtual(&source.id)
+                    || (source.kind == AudioSourceKind::Application && device.is_none())));
         let (fallback_mode, fallback) = if virtual_source {
             (
                 CaptureMode::Virtual,
@@ -320,7 +425,7 @@ impl AudioInput {
                 fallback,
                 fallback_mode,
             },
-            device: devices.audio_device(source),
+            device,
         }
     }
 

@@ -1,6 +1,8 @@
+pub mod chat;
 mod commands;
 pub mod engine;
 mod output;
+pub mod whisper;
 
 pub use output::{OutputStatus, SystemCapabilities};
 
@@ -12,10 +14,14 @@ pub fn run() {
         .manage(studio.clone())
         .invoke_handler(tauri::generate_handler![
             commands::get_project,
+            commands::get_studio_mode,
+            commands::set_studio_mode,
+            commands::transition_to_program,
             commands::apply_preset,
             commands::export_project_json,
             commands::import_project_json,
             commands::select_slide,
+            commands::replace_slides,
             commands::add_slide,
             commands::delete_slide,
             commands::update_transition,
@@ -24,11 +30,19 @@ pub fn run() {
             commands::delete_layer,
             commands::snap_layer_rect,
             commands::render_preview_frame,
+            commands::list_video_targets,
+            commands::list_audio_targets,
             commands::get_audio_state,
             commands::update_audio_source,
             commands::add_audio_source,
             commands::remove_audio_source,
             commands::poll_audio_meters,
+            commands::start_whisper_subtitles,
+            commands::stop_whisper_subtitles,
+            commands::get_whisper_status,
+            commands::connect_chat,
+            commands::disconnect_chat,
+            commands::get_chat_status,
             commands::add_comment,
             commands::simulate_comment,
             commands::pin_comment,
@@ -43,6 +57,10 @@ pub fn run() {
             commands::update_dual_canvas,
             commands::update_output_config,
             commands::start_recording,
+            commands::pause_recording,
+            commands::resume_recording,
+            commands::start_replay_buffer,
+            commands::stop_replay_buffer,
             commands::stop_recording,
             commands::start_streaming,
             commands::stop_streaming,
@@ -53,6 +71,9 @@ pub fn run() {
         .expect("failed to build the Flat Stream desktop app")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                studio.stop_whisper_subtitles();
+                studio.disconnect_chat();
+                let _ = studio.stop_replay_buffer();
                 for result in [studio.stop_recording(), studio.stop_streaming()] {
                     if let Err(error) = result {
                         eprintln!("Failed to finalize studio output: {error}");

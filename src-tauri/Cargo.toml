@@ -12,9 +12,12 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tempfile.workspace = true
 tauri = { version = "2", features = [] }
 base64 = "0.22"
 serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 flat-core.workspace = true
 flat-render.workspace = true
 flat-capture.workspace = true
@@ -23,4 +26,3 @@ flat-output.workspace = true
 
 [dev-dependencies]
 image.workspace = true
-tempfile.workspace = true

@@ -1,7 +1,8 @@
-import { Frame, MousePointerClick, ShieldCheck } from "lucide-react";
-import { isPrivacyLayer, needsNonAsciiGlyphs } from "../lib/scene";
-import type { Layer, LayerKind, Transform } from "../lib/types";
-import { currentSlide, useStudio } from "../store/studio";
+import { useId, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Plus, Trash2, Frame, MousePointerClick, ShieldCheck } from "lucide-react";
+import { filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
+import type { Layer, LayerFilter, LayerFilterKind, LayerKind, Transform } from "../lib/types";
+import { currentSlide, makeId, useStudio } from "../store/studio";
 import { NumberField, Slider } from "./ui";
 
 const KIND_LABEL: Record<LayerKind["kind"], string> = {
@@ -9,6 +10,8 @@ const KIND_LABEL: Record<LayerKind["kind"], string> = {
   window: "ウィンドウ",
   camera: "カメラ",
   image: "画像",
+  media: "メディア",
+  browser: "ブラウザ",
   text: "テキスト",
   color_card: "カラーカード",
   comment_pin: "コメントピン",
@@ -17,18 +20,91 @@ const KIND_LABEL: Record<LayerKind["kind"], string> = {
 
 const hexColor = (value: string) => (/^#[0-9a-f]{6}$/i.test(value) ? value : "#000000");
 
-function ColorInput({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+function ColorInput({ label = "色", value, onChange }: { label?: string; value: string; onChange: (value: string) => void }) {
   return (
     <label className="flex items-center gap-2">
-      <span className="label !mb-0">色</span>
+      <span className="label !mb-0">{label}</span>
       <input
         type="color"
+        aria-label={label}
         value={hexColor(value)}
         onChange={(event) => onChange(event.target.value)}
         className="h-7 w-10 cursor-pointer rounded-md border border-line bg-obsidian"
       />
       <span className="num text-[11px] text-muted">{value}</span>
     </label>
+  );
+}
+
+type VideoKind = Extract<LayerKind, { kind: "screen" | "camera" | "window" }>;
+
+function VideoPicker({ kind, onChange }: { kind: VideoKind; onChange: (value: VideoKind) => void }) {
+  const targets = useStudio((s) => s.videoTargets).filter((target) => target.kind === kind.kind);
+  const scanning = useStudio((s) => s.pending.videoTargets);
+  const value = kind.kind === "camera" ? kind.device_id : kind.source_id;
+  const selected = targets.find((target) => target.sourceSpec === value);
+  const change = (spec: string) => {
+    if (kind.kind === "camera") onChange({ ...kind, device_id: spec });
+    else if (kind.kind === "window") {
+      const title = targets.find((target) => target.sourceSpec === spec)?.name ?? kind.title;
+      onChange({ ...kind, source_id: spec, title });
+    } else onChange({ ...kind, source_id: spec });
+  };
+  return (
+    <div className="space-y-2">
+      <div className="flex items-end gap-2">
+        <label className="min-w-0 flex-1">
+          <span className="label">ソース</span>
+          <select className="field" value={value} onChange={(e) => change(e.target.value)}>
+            {!selected && <option value={value}>{value ? "手動指定（未検出）" : "未指定"}</option>}
+            {targets.map((target) => (
+              <option key={target.id} value={target.sourceSpec}>
+                {target.name}{target.width && target.height ? ` (${target.width}×${target.height})` : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="btn flex-none" disabled={scanning}
+          onClick={() => void useStudio.getState().refreshVideoTargets()}>
+          {scanning ? "検出中…" : "再検出"}
+        </button>
+      </div>
+      {!scanning && !targets.length && <p role="status" className="text-muted">未検出です。ID を直接入力できます。</p>}
+      <label className="block">
+        <span className="label">ソース ID</span>
+        <input className="field" spellCheck={false} value={value} onChange={(e) => change(e.target.value)} />
+      </label>
+      {kind.kind === "window" && (
+        <label className="block">
+          <span className="label">ウィンドウタイトル</span>
+          <input className="field" value={kind.title} onChange={(e) => onChange({ ...kind, title: e.target.value })} />
+        </label>
+      )}
+    </div>
+  );
+}
+
+function BrowserUrl({ url, onChange }: { url: string; onChange: (value: string) => void }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const errorId = useId();
+  return (
+    <div>
+      <label className="block">
+        <span className="label">URL</span>
+        <input className="field" type="url" placeholder="https://" value={draft ?? url}
+          aria-invalid={draft !== null} aria-describedby={draft !== null ? errorId : undefined}
+          onKeyDown={(e) => { if (e.key === "Escape") setDraft(null); }}
+          onChange={(e) => {
+            const value = e.target.value;
+            if (!validBrowserUrl(value)) return setDraft(value);
+            setDraft(null);
+            onChange(value);
+          }} />
+      </label>
+      {draft !== null && (
+        <p id={errorId} role="status" className="text-warn">http:// または https:// で始めてください。変更は未保存です。</p>
+      )}
+    </div>
   );
 }
 
@@ -41,41 +117,54 @@ function KindEditor({ layer }: { layer: Layer }) {
 
   switch (kind.kind) {
     case "screen":
-    case "camera": {
-      const value = kind.kind === "screen" ? kind.source_id : kind.device_id;
-      return (
-        <label className="block">
-          <span className="label">ソース</span>
-          <select
-            className="field"
-            value={value}
-            onChange={(event) =>
-              setKind(
-                kind.kind === "screen"
-                  ? { ...kind, source_id: event.target.value }
-                  : { ...kind, device_id: event.target.value },
-              )
-            }
-          >
-            {Array.from(new Set(["screen-0", "camera-0", "color-bars", value])).map((id) => (
-              <option key={id} value={id}>
-                {id}
-              </option>
-            ))}
-          </select>
-        </label>
-      );
-    }
     case "window":
+    case "camera":
+      return <VideoPicker kind={kind} onChange={setKind} />;
+    case "media":
       return (
-        <label className="block">
-          <span className="label">ウィンドウタイトル</span>
-          <input
-            className="field"
-            value={kind.title}
-            onChange={(event) => setKind({ ...kind, title: event.target.value })}
-          />
-        </label>
+        <div className="space-y-2">
+          <label className="block">
+            <span className="label">ファイルパス</span>
+            <input className="field" spellCheck={false} value={kind.path}
+              onChange={(e) => setKind({ ...kind, path: e.target.value })} />
+          </label>
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className="btn" onClick={() => setKind({ ...kind, playing: !kind.playing })}>
+              {kind.playing ? "一時停止" : "再生"}
+            </button>
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={kind.looping} onChange={(e) => setKind({ ...kind, looping: e.target.checked })} />
+              ループ
+            </label>
+            <label className="flex items-center gap-1">
+              <input type="checkbox" checked={kind.muted} onChange={(e) => setKind({ ...kind, muted: e.target.checked })} />
+              ミュート
+            </label>
+          </div>
+          <Slider label="音量" min={0} max={200} value={Math.round(kind.volume * 100)}
+            display={`${Math.round(kind.volume * 100)}%`} onChange={(value) => setKind({ ...kind, volume: value / 100 })} />
+          <p className="text-muted">音量とミュートは設定のみ保存されます。</p>
+        </div>
+      );
+    case "browser":
+      return (
+        <div className="space-y-2">
+          <BrowserUrl url={kind.url} onChange={(url) => setKind({ ...kind, url })} />
+          <div className="grid grid-cols-3 gap-2">
+            <NumberField label="ページ幅" min={64} max={3840} value={kind.width}
+              onCommit={(width) => setKind({ ...kind, width })} />
+            <NumberField label="ページ高さ" min={64} max={3840} value={kind.height}
+              onCommit={(height) => setKind({ ...kind, height })} />
+            <NumberField label="FPS" min={1} max={60} value={kind.fps}
+              onCommit={(fps) => setKind({ ...kind, fps })} />
+          </div>
+          <label className="block">
+            <span className="label">カスタム CSS</span>
+            <textarea className="field font-mono" rows={3} spellCheck={false} value={kind.css}
+              onChange={(e) => setKind({ ...kind, css: e.target.value })} />
+          </label>
+          <p className="text-muted">出力にはページの代わりにホスト名とサイズを表示します。</p>
+        </div>
       );
     case "image":
       return (
@@ -159,27 +248,142 @@ function KindEditor({ layer }: { layer: Layer }) {
   }
 }
 
+const filterNames = {
+  chroma_key: "クロマキー",
+  color_correction: "色調補正",
+  sharpen: "シャープ",
+  flip: "反転",
+} satisfies Record<LayerFilterKind["type"], string>;
+
+function FilterControls({ kind, change }: { kind: LayerFilterKind; change: (kind: LayerFilterKind) => void }) {
+  const slider = (label: string, value: number, onChange: (value: number) => void, min = 0, max = 1) => (
+    <Slider label={label} value={value} min={min} max={max} step={0.01}
+      display={value.toFixed(2)} onChange={onChange} />
+  );
+  switch (kind.type) {
+    case "chroma_key":
+      return <>
+        <ColorInput label="キー色" value={kind.key_color} onChange={(key_color) => change({ ...kind, key_color })} />
+        {slider("類似度", kind.similarity, (similarity) => change({ ...kind, similarity }))}
+        {slider("滑らかさ", kind.smoothness, (smoothness) => change({ ...kind, smoothness }))}
+        {slider("色かぶり軽減", kind.spill, (spill) => change({ ...kind, spill }))}
+      </>;
+    case "color_correction":
+      return <>
+        {slider("明るさ", kind.brightness, (brightness) => change({ ...kind, brightness }), -1)}
+        {slider("コントラスト", kind.contrast, (contrast) => change({ ...kind, contrast }), -1)}
+        {slider("彩度", kind.saturation, (saturation) => change({ ...kind, saturation }), -1)}
+        {slider("ガンマ", kind.gamma, (gamma) => change({ ...kind, gamma }), 0.1, 3)}
+      </>;
+    case "sharpen":
+      return slider("強さ", kind.amount, (amount) => change({ ...kind, amount }), 0, 2);
+    case "flip":
+      return <div className="flex gap-4">
+        {(["horizontal", "vertical"] as const).map((axis) => (
+          <label key={axis} className="flex min-h-7 items-center gap-2">
+            <input type="checkbox" checked={kind[axis]} onChange={(e) => change({ ...kind, [axis]: e.target.checked })} />
+            {axis === "horizontal" ? "左右反転" : "上下反転"}
+          </label>
+        ))}
+      </div>;
+  }
+}
+
+function FilterEditor({ layer }: { layer: Layer }) {
+  const filters = layer.filters ?? [];
+  const save = (next: LayerFilter[]) => useStudio.getState().patchLayer(layer.id, (current) => {
+    const updated = { ...current };
+    if (next.length) updated.filters = next;
+    else delete updated.filters;
+    return updated;
+  });
+  const move = (index: number, to: number) => {
+    const next = [...filters];
+    next.splice(to, 0, ...next.splice(index, 1));
+    save(next);
+  };
+  return (
+    <section className="section space-y-2" aria-label="フィルタ">
+      <h3 className="heading">フィルタ</h3>
+      <div className="grid grid-cols-2 gap-2">
+        {Object.values(filterDefaults).map((kind) => (
+          <button key={kind.type} type="button" className="btn"
+            onClick={() => save([...filters, { id: makeId("filter"), enabled: true, kind: { ...kind } }])}>
+            <Plus size={14} aria-hidden />{filterNames[kind.type]}
+          </button>
+        ))}
+      </div>
+      {filters.map((filter, i) => {
+        const name = filterNames[filter.kind.type];
+        const update = (patch: Partial<LayerFilter>) =>
+          save(filters.map((f, index) => index === i ? { ...f, ...patch } : f));
+        return (
+          <div key={filter.id} role="group" aria-label={`${i + 1}. ${name}`}
+            className="space-y-2 rounded-md border border-line bg-raised p-2">
+            <div className="flex items-center gap-1">
+              <label className="mr-auto flex min-h-7 items-center gap-2 font-medium">
+                <input type="checkbox" checked={filter.enabled} aria-label={`${name}を有効にする`}
+                  onChange={(e) => update({ enabled: e.target.checked })} />
+                {name}
+              </label>
+              <button type="button" className="btn btn-icon" aria-label={`${name}を上へ`}
+                disabled={i === 0} onClick={() => move(i, i - 1)}><ArrowUp size={14} /></button>
+              <button type="button" className="btn btn-icon" aria-label={`${name}を下へ`}
+                disabled={i === filters.length - 1} onClick={() => move(i, i + 1)}><ArrowDown size={14} /></button>
+              <button type="button" className="btn btn-icon" aria-label={`${name}を削除`}
+                onClick={() => save(filters.filter((_, index) => index !== i))}><Trash2 size={14} /></button>
+            </div>
+            <FilterControls kind={filter.kind} change={(kind) => update({ kind })} />
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
 function LayerForm({ layer }: { layer: Layer }) {
+  const nameGroup = useRef(Symbol());
+  const editGroup = useRef<symbol | undefined>(undefined);
   const patch = (value: Partial<Transform>) =>
     useStudio.getState().patchLayer(layer.id, (l) => ({
       ...l,
       transform: { ...l.transform, ...value },
-    }));
+    }), undefined, editGroup.current);
+  const width = useStudio((s) => s.project.canvas_width);
+  const height = useStudio((s) => s.project.canvas_height);
   const t = layer.transform;
+  const scale = t.width && t.height ? Math.min(width / t.width, height / t.height) : 1;
+  const presets: [string, Partial<Transform>][] = [
+    ["画面にフィット", {
+      x: (width - t.width * scale) / 2, y: (height - t.height * scale) / 2,
+      width: t.width * scale, height: t.height * scale,
+    }],
+    ["引き伸ばし", { x: 0, y: 0, width, height }],
+    ["水平中央", { x: (width - t.width) / 2 }],
+    ["垂直中央", { y: (height - t.height) / 2 }],
+    ["回転リセット", { rotation: 0 }],
+  ];
   const privacy = isPrivacyLayer(layer);
 
   return (
-    <div>
+    <div
+      onPointerDownCapture={(event) => {
+        editGroup.current = event.target instanceof HTMLInputElement && event.target.type === "range" ? Symbol() : undefined;
+      }}
+      onPointerUpCapture={() => { editGroup.current = undefined; }}
+      onPointerCancelCapture={() => { editGroup.current = undefined; }}
+    >
       <div className="section space-y-2">
         <label className="block">
           <span className="label">{KIND_LABEL[layer.kind.kind]} の名前</span>
           <input
             className="field"
             value={layer.name}
+            onFocus={() => { nameGroup.current = Symbol(); }}
             onChange={(event) =>
               useStudio
                 .getState()
-                .patchLayer(layer.id, (l) => ({ ...l, name: event.target.value }))
+                .patchLayer(layer.id, (l) => ({ ...l, name: event.target.value }), undefined, nameGroup.current)
             }
           />
         </label>
@@ -190,8 +394,20 @@ function LayerForm({ layer }: { layer: Layer }) {
           </p>
         )}
       </div>
+      {!privacy && (
+        <div className="section">
+          <h3 className="heading mb-2">内容</h3>
+          <KindEditor layer={layer} />
+        </div>
+      )}
       <div className="section">
         <h3 className="heading mb-2">位置とサイズ</h3>
+        <div className="mb-2 flex flex-wrap gap-1">
+          {presets.map(([label, value]) => (
+            <button type="button" key={label} className="btn !px-2" disabled={t.locked}
+              onClick={() => patch(value)}>{label}</button>
+          ))}
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <NumberField label="X" value={t.x} disabled={t.locked} onCommit={(x) => patch({ x })} />
           <NumberField label="Y" value={t.y} disabled={t.locked} onCommit={(y) => patch({ y })} />
@@ -251,10 +467,9 @@ function LayerForm({ layer }: { layer: Layer }) {
               ))}
             </div>
           </div>
-          <div className="section">
-            <h3 className="heading mb-2">内容</h3>
-            <KindEditor layer={layer} />
-          </div>
+          {t.blur_radius > 0 ? (
+            <p className="section text-muted">目隠しを保護するため、ぼかしがある間はフィルタを適用しません。</p>
+          ) : <FilterEditor layer={layer} />}
         </>
       )}
     </div>

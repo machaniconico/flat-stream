@@ -1,9 +1,13 @@
 use crate::{
-    engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioResult},
+    chat::{ChatConnectConfig, ChatStatus},
+    engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
     output::{OutputStatus, SystemCapabilities},
+    whisper::{WhisperConfig, WhisperStatus},
 };
+use flat_audio::AudioCaptureTarget;
+use flat_capture::VideoCaptureTarget;
 use flat_core::{
-    AudioSourceConfig, CommentItem, DualCanvasConfig, HighlightMarker, Layer, MagicMoveTransition,
+    AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer, MagicMoveTransition,
     OutputConfig, PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem,
 };
 use flat_output::{ExportInfo, OutputStats};
@@ -26,6 +30,25 @@ pub fn get_project(studio: Studio<'_>) -> Project {
 }
 
 #[tauri::command]
+pub fn get_studio_mode(studio: Studio<'_>) -> StudioModeState {
+    studio.get_studio_mode()
+}
+
+#[tauri::command]
+pub fn set_studio_mode(studio: Studio<'_>, enabled: bool) -> StudioModeState {
+    studio.set_studio_mode(enabled)
+}
+
+#[tauri::command]
+pub fn transition_to_program(
+    studio: Studio<'_>,
+    duration_ms: Option<u32>,
+    easing: Option<Easing>,
+) -> StudioModeState {
+    studio.transition_to_program(duration_ms, easing)
+}
+
+#[tauri::command]
 pub fn apply_preset(studio: Studio<'_>, preset: PresetKind) -> StudioResult<Project> {
     studio.apply_preset(preset)
 }
@@ -43,6 +66,11 @@ pub fn import_project_json(studio: Studio<'_>, json: String) -> StudioResult<Pro
 #[tauri::command]
 pub fn select_slide(studio: Studio<'_>, slide_id: String) -> StudioResult<Slide> {
     studio.select_slide(&slide_id)
+}
+
+#[tauri::command]
+pub fn replace_slides(studio: Studio<'_>, slides: Vec<Slide>, slide_id: String) -> StudioResult<()> {
+    studio.replace_slides(slides, &slide_id)
 }
 
 #[tauri::command]
@@ -93,8 +121,19 @@ pub fn snap_layer_rect(
 pub async fn render_preview_frame(
     studio: Studio<'_>,
     vertical: bool,
+    program: Option<bool>,
 ) -> StudioResult<PreviewFrame> {
-    blocking(studio, move |engine| engine.render_preview_frame(vertical)).await
+    blocking(studio, move |engine| engine.render_monitor(vertical, program.unwrap_or(false))).await
+}
+
+#[tauri::command]
+pub async fn list_video_targets(studio: Studio<'_>) -> StudioResult<Vec<VideoCaptureTarget>> {
+    blocking(studio, |engine| Ok(engine.list_video_targets())).await
+}
+
+#[tauri::command]
+pub async fn list_audio_targets(studio: Studio<'_>) -> StudioResult<Vec<AudioCaptureTarget>> {
+    blocking(studio, |engine| Ok(engine.list_audio_targets())).await
 }
 
 #[tauri::command]
@@ -126,6 +165,42 @@ pub fn remove_audio_source(studio: Studio<'_>, source_id: String) -> StudioResul
 #[tauri::command]
 pub fn poll_audio_meters(studio: Studio<'_>) -> StudioResult<AudioMeters> {
     studio.poll_audio_meters()
+}
+
+#[tauri::command]
+pub async fn start_whisper_subtitles(
+    studio: Studio<'_>,
+    config: WhisperConfig,
+) -> StudioResult<WhisperStatus> {
+    blocking(studio, move |engine| engine.start_whisper_subtitles(config)).await
+}
+
+#[tauri::command]
+pub async fn stop_whisper_subtitles(studio: Studio<'_>) -> StudioResult<WhisperStatus> {
+    blocking(studio, |engine| Ok(engine.stop_whisper_subtitles())).await
+}
+
+#[tauri::command]
+pub async fn get_whisper_status(studio: Studio<'_>) -> StudioResult<WhisperStatus> {
+    blocking(studio, |engine| Ok(engine.get_whisper_status())).await
+}
+
+#[tauri::command]
+pub async fn connect_chat(
+    studio: Studio<'_>,
+    config: ChatConnectConfig,
+) -> StudioResult<ChatStatus> {
+    blocking(studio, move |engine| engine.connect_chat(config)).await
+}
+
+#[tauri::command]
+pub async fn disconnect_chat(studio: Studio<'_>) -> StudioResult<ChatStatus> {
+    blocking(studio, |engine| Ok(engine.disconnect_chat())).await
+}
+
+#[tauri::command]
+pub fn get_chat_status(studio: Studio<'_>) -> ChatStatus {
+    studio.get_chat_status()
 }
 
 #[tauri::command]
@@ -220,6 +295,26 @@ pub async fn start_recording(
     path: Option<PathBuf>,
 ) -> StudioResult<OutputStats> {
     blocking(studio, move |engine| engine.start_recording(path)).await
+}
+
+#[tauri::command]
+pub async fn pause_recording(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::pause_recording).await
+}
+
+#[tauri::command]
+pub async fn resume_recording(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::resume_recording).await
+}
+
+#[tauri::command]
+pub async fn start_replay_buffer(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::start_replay_buffer).await
+}
+
+#[tauri::command]
+pub async fn stop_replay_buffer(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::stop_replay_buffer).await
 }
 
 #[tauri::command]

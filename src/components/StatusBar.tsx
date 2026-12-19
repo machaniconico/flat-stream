@@ -1,0 +1,28 @@
+import { formatClock } from "../lib/format";
+import { useStudio } from "../store/studio";
+
+export function StatusBar() {
+  const output = useStudio((s) => s.output);
+  const config = useStudio((s) => s.project.output);
+  const rec = output?.recording;
+  const live = output?.streaming;
+  const sinks = [rec, live].filter((sink) => sink?.live);
+  const dropped = sinks.reduce((sum, sink) => sum + (sink?.dropped_frames ?? 0), 0);
+  const total = sinks.reduce((sum, sink) => sum + (sink?.video_frames ?? 0), dropped);
+  const encoder = rec?.live && !live?.live && config.record_format === "webm"
+    ? "VP9" : (output?.activeEncoder ?? config.encoder).toUpperCase();
+  return (
+    <footer aria-label="出力ステータス" className="num flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-3 py-1.5 text-xs text-muted">
+      {live?.live && <span className="font-semibold text-live">LIVE {formatClock(live.elapsed_ms)}</span>}
+      {rec?.live && <span className={output?.recordingPaused ? "text-warn" : "text-rec"}>
+        {output?.recordingPaused ? "PAUSED" : "REC"} {formatClock(rec.elapsed_ms)}
+      </span>}
+      <span className={output?.replayBufferActive ? "text-mon" : ""}>
+        REPLAY {output?.replayBufferActive ? "ON" : "OFF"} {(output?.highlightSeconds ?? 0).toFixed(1)} / {config.replay_buffer_seconds} s
+      </span>
+      <span className="ml-auto text-ink">{encoder}</span>
+      <span title="出力設定">{config.fps} fps · {config.video_bitrate_kbps} kbps</span>
+      <span className={dropped ? "text-warn" : ""}>DROP {dropped} ({(total ? dropped * 100 / total : 0).toFixed(1)}%)</span>
+    </footer>
+  );
+}

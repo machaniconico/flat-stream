@@ -5,11 +5,12 @@ import type {
   Easing,
   Layer,
   LayerKind,
+  LayerFilterKind,
+  LiveSubtitleState,
   Project,
   Rect,
   Slide,
   SnapResult,
-  SubtitleEntry,
   Transform,
 } from "./types";
 
@@ -80,17 +81,82 @@ export function sanitizeTransform(input: Transform): Transform {
   };
 }
 
+export const validBrowserUrl = (url: string) =>
+  url === "" || url.startsWith("https://") || url.startsWith("http://");
+
+export const filterDefaults = {
+  chroma_key: { type: "chroma_key", key_color: "#00b140", similarity: 0.35, smoothness: 0.1, spill: 0.2 },
+  color_correction: { type: "color_correction", brightness: 0, contrast: 0, saturation: 0, gamma: 1 },
+  sharpen: { type: "sharpen", amount: 0.5 },
+  flip: { type: "flip", horizontal: false, vertical: false },
+} satisfies Record<LayerFilterKind["type"], LayerFilterKind>;
+
+function sanitizeFilter(k: LayerFilterKind): LayerFilterKind {
+  const limit = (v: number, fallback: number, min = 0, max = 1) => clamp(finiteOr(v, fallback), min, max);
+  switch (k.type) {
+    case "chroma_key": {
+      const d = filterDefaults.chroma_key;
+      return {
+        type: k.type,
+        key_color: /^#[0-9a-f]{6}$/i.test(k.key_color) ? k.key_color : d.key_color,
+        similarity: limit(k.similarity, d.similarity),
+        smoothness: limit(k.smoothness, d.smoothness),
+        spill: limit(k.spill, d.spill),
+      };
+    }
+    case "color_correction":
+      return {
+        type: k.type,
+        brightness: limit(k.brightness, 0, -1),
+        contrast: limit(k.contrast, 0, -1),
+        saturation: limit(k.saturation, 0, -1),
+        gamma: limit(k.gamma, 1, 0.1, 3),
+      };
+    case "sharpen":
+      return { type: k.type, amount: limit(k.amount, filterDefaults.sharpen.amount, 0, 2) };
+    case "flip":
+      return { ...k };
+  }
+}
+
 export function sanitizeLayer(layer: Layer): Layer {
-  const kind: LayerKind =
-    layer.kind.kind === "text"
-      ? { ...layer.kind, font_size: clamp(finiteOr(layer.kind.font_size, 32), 1, 1024) }
-      : layer.kind;
-  return { ...layer, group_id: layer.group_id ?? null, transform: sanitizeTransform(layer.transform), kind };
+  let { kind } = layer;
+  if (kind.kind === "text") {
+    kind = { ...kind, font_size: clamp(finiteOr(kind.font_size, 32), 1, 1024) };
+  } else if (kind.kind === "media") {
+    kind = { ...kind, path: kind.path.replace(/\p{Cc}/gu, ""), volume: clamp(finiteOr(kind.volume, 1), 0, 2) };
+  } else if (kind.kind === "browser") {
+    const url = kind.url.replace(/\p{Cc}/gu, "");
+    kind = {
+      ...kind,
+      url: validBrowserUrl(url) ? url : "",
+      width: clamp(Math.round(finiteOr(kind.width, 1280)), 64, 3840),
+      height: clamp(Math.round(finiteOr(kind.height, 720)), 64, 3840),
+      fps: clamp(Math.round(finiteOr(kind.fps, 30)), 1, 60),
+    };
+  }
+  const { filters, ...base } = layer;
+  return {
+    ...base, group_id: layer.group_id ?? null, transform: sanitizeTransform(layer.transform), kind,
+    ...(filters?.length ? { filters: filters.map((f) => ({ ...f, kind: sanitizeFilter(f.kind) })) } : {}),
+  };
 }
 
 export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
+  const { device_spec, ...rest } = source;
+  for (const key of ["sync_offset_ms", "balance", "eq_low_db", "eq_mid_db", "eq_high_db"] as const) {
+    const value = finiteOr(source[key] ?? 0, 0);
+    const limit = key === "balance" ? 1 : 12;
+    const next = key === "sync_offset_ms" ? clamp(Math.round(value), -500, 2000) : clamp(value, -limit, limit);
+    if (next) rest[key] = next;
+    else delete rest[key];
+  }
+  if (source.mono_downmix !== true) delete rest.mono_downmix;
+  // model.rs の sanitize と同じく、空になった指定は項目ごと落とす
+  const spec = device_spec?.replace(/\p{Cc}/gu, "").trim();
   return {
-    ...source,
+    ...rest,
+    ...(spec ? { device_spec: spec } : {}),
     gain_db: clamp(finiteOr(source.gain_db, 0), -96, 24),
     noise_gate_db: clamp(finiteOr(source.noise_gate_db, -50), -120, -1),
   };
@@ -151,7 +217,9 @@ export function interpolateSlides(from: Slide, to: Slide, t: number): Slide {
     }
     // 片側でも目隠しなら遷移中は目隠しとして扱う(privacy -> 別グループでも途中で透けない。描画順も保つ)
     const privacy = isPrivacyLayer(source) || isPrivacyLayer(target);
-    const merged = { ...target, group_id: privacy ? PRIVACY_GROUP : (target.group_id ?? source.group_id) };
+    const { filters, ...base } = target;
+    const stack = raw < 0.5 ? source.filters : filters;
+    const merged = { ...base, ...(stack?.length ? { filters: stack } : {}), group_id: privacy ? PRIVACY_GROUP : (target.group_id ?? source.group_id) };
     // 同じ ID の目隠しも遷移途中は薄くしない。1 -> 0 の補間で半透明になると秘密が透けるので、
     // 両端の opacity の大きい方を保つ(flat-core と同じ。raw = 0 / 1 は上で両端そのものを返す)。
     // visible と z_index も両端の値から決める。退場中の秘密レイヤーより手前に目隠しを保つ
@@ -330,10 +398,8 @@ export function canvasMapping(
   };
 }
 
-export type SubtitleDisplay =
-  | { state: "slide" }
-  | { state: "live"; entry: SubtitleEntry }
-  | { state: "cleared" };
+/** engine.rs の SubtitleDisplay。WhisperStatus.liveSubtitle と同じ形 */
+export type SubtitleDisplay = LiveSubtitleState;
 
 export function initialSubtitle(project: Project): SubtitleDisplay {
   const entry = project.subtitles.at(-1);

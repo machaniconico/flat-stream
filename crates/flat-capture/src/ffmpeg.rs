@@ -5,6 +5,21 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfmpegCaptureKind {
+    MediaFile {
+        path: String,
+        looping: bool,
+    },
+    Monitor {
+        display: String,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    Window {
+        display: String,
+        id: u32,
+    },
     X11Grab {
         display: String,
         offset_x: i32,
@@ -52,6 +67,48 @@ fn capture_args(
         "-nostdin".to_string(),
     ];
     match kind {
+        FfmpegCaptureKind::MediaFile { path, looping } => {
+            if *looping {
+                args.extend(["-stream_loop".into(), "-1".into()]);
+            }
+            args.extend([
+                "-protocol_whitelist".into(),
+                "file".into(),
+                "-re".into(),
+                "-i".into(),
+                path.clone(),
+            ]);
+        }
+        FfmpegCaptureKind::Monitor {
+            display,
+            x,
+            y,
+            width,
+            height,
+        } => {
+            args.extend([
+                "-f".into(),
+                "x11grab".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-video_size".into(),
+                format!("{width}x{height}"),
+                "-i".into(),
+                format!("{display}+{x},{y}"),
+            ]);
+        }
+        FfmpegCaptureKind::Window { display, id } => {
+            args.extend([
+                "-f".into(),
+                "x11grab".into(),
+                "-framerate".into(),
+                fps.to_string(),
+                "-window_id".into(),
+                id.to_string(),
+                "-i".into(),
+                display.clone(),
+            ]);
+        }
         FfmpegCaptureKind::X11Grab {
             display,
             offset_x,
@@ -147,6 +204,10 @@ impl FfmpegCaptureSource {
                 "invalid capture dimensions {width}x{height}@{fps}"
             )));
         }
+        if matches!(&kind, FfmpegCaptureKind::MediaFile { path, .. } if path.trim().is_empty() || path.starts_with('-'))
+        {
+            return Err(CaptureError::InvalidConfig("invalid media path".into()));
+        }
         let args = capture_args(&kind, width, height, fps, native_size);
         let mut command = Command::new(ffmpeg_bin);
         command
@@ -164,11 +225,9 @@ impl FfmpegCaptureSource {
                 }
             }
         })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            CaptureError::Spawn {
-                bin: ffmpeg_bin.to_string(),
-                source: std::io::Error::other("ffmpeg stdout pipe was not created"),
-            }
+        let stdout = child.stdout.take().ok_or_else(|| CaptureError::Spawn {
+            bin: ffmpeg_bin.to_string(),
+            source: std::io::Error::other("ffmpeg stdout pipe was not created"),
         })?;
         Ok(Self {
             name: format!("ffmpeg-{}", capture_kind_name(&kind)),
@@ -210,6 +269,9 @@ impl FfmpegCaptureSource {
 
 fn capture_kind_name(kind: &FfmpegCaptureKind) -> &'static str {
     match kind {
+        FfmpegCaptureKind::MediaFile { .. } => "media",
+        FfmpegCaptureKind::Monitor { .. } => "monitor",
+        FfmpegCaptureKind::Window { .. } => "window",
         FfmpegCaptureKind::X11Grab { .. } => "x11grab",
         FfmpegCaptureKind::V4l2 { .. } => "v4l2",
         FfmpegCaptureKind::Lavfi { .. } => "lavfi",
@@ -243,7 +305,9 @@ impl VideoSource for FfmpegCaptureSource {
 
 fn read_frame(reader: &mut ChildStdout, width: u32, height: u32) -> Result<Frame, CaptureError> {
     let mut data = vec![0; width as usize * height as usize * 4];
-    reader.read_exact(&mut data).map_err(|err| CaptureError::FrameRead(err.to_string()))?;
+    reader
+        .read_exact(&mut data)
+        .map_err(|err| CaptureError::FrameRead(err.to_string()))?;
     Frame::from_rgba(width, height, data).map_err(|err| CaptureError::FrameRead(err.to_string()))
 }
 
@@ -251,5 +315,43 @@ impl Drop for FfmpegCaptureSource {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn media_file_args_and_validation() {
+    for looping in [true, false] {
+        let args = build_ffmpeg_args(
+            &FfmpegCaptureKind::MediaFile {
+                path: "a b.mp4".into(),
+                looping,
+            },
+            640,
+            360,
+            30,
+        );
+        assert_eq!(
+            args.windows(2).any(|pair| pair == ["-stream_loop", "-1"]),
+            looping
+        );
+        assert!(args.windows(3).any(|v| v == ["-re", "-i", "a b.mp4"]));
+        assert!(args
+            .join(" ")
+            .contains("scale=640:360 -f rawvideo -pix_fmt rgba pipe:1"));
+    }
+    for path in ["", " ", "-flag"] {
+        assert!(matches!(
+            FfmpegCaptureSource::new(
+                "unused",
+                FfmpegCaptureKind::MediaFile {
+                    path: path.into(),
+                    looping: false
+                },
+                1,
+                1,
+                1
+            ),
+            Err(CaptureError::InvalidConfig(_))
+        ));
     }
 }

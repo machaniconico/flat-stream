@@ -1,7 +1,8 @@
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
-import { clamp, sanitizeAudio, sanitizeLayer } from "./scene";
-import type { LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
+import { clamp, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
+import { RECORD_FORMATS } from "./types";
+import type { LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
 
@@ -10,6 +11,8 @@ const LAYER_KINDS: LayerKindName[] = [
   "window",
   "camera",
   "image",
+  "media",
+  "browser",
   "text",
   "color_card",
   "comment_pin",
@@ -24,6 +27,18 @@ const ENCODERS: readonly VideoEncoderKind[] = [
   "qsv",
   "vaapi",
   "video_toolbox",
+];
+
+const ENCODER_PRESETS = [
+  "ultrafast",
+  "superfast",
+  "veryfast",
+  "faster",
+  "fast",
+  "medium",
+  "slow",
+  "slower",
+  "veryslow",
 ];
 
 const U16_MAX = 0xffff;
@@ -105,16 +120,50 @@ const oneOf = <T extends string>(value: unknown, allowed: readonly T[], where: s
   return allowed.includes(value as T) ? (value as T) : fail(`${where} is not a known value`);
 };
 
-const unique = (ids: string[], what: string) => {
-  if (new Set(ids).size !== ids.length) fail(`Duplicate ${what} id`);
+const unique = (ids: string[], what: string, describeId?: (id: string) => string) => {
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) fail(`Duplicate ${what} id${describeId?.(id) ?? ""}`);
+    seen.add(id);
+  }
 };
+
+export function assertUniqueFilterIds(filters?: LayerFilter[], layerId?: string) {
+  if (filters) {
+    unique(filters.map((filter) => filter.id), "filter",
+      layerId === undefined ? undefined : (id) => ` '${id}' in layer '${layerId}'`);
+  }
+}
+
+function parseFilter(raw: Json, where: string): LayerFilter {
+  const kind = object(raw.kind, `${where}.kind`);
+  const type = oneOf(kind.type, Object.keys(filterDefaults) as LayerFilterKind["type"][], `${where}.kind.type`);
+  const parsed = { ...filterDefaults[type] };
+  for (const [key, fallback] of Object.entries(parsed)) {
+    if (key === "type") continue;
+    const path = `${where}.kind.${key}`;
+    const value = typeof fallback === "number" ? num(kind[key], path, fallback)
+      : typeof fallback === "boolean" ? bool(kind[key], path, fallback)
+      : str(kind[key], path, fallback);
+    Object.assign(parsed, { [key]: value });
+  }
+  return { id: str(raw.id, `${where}.id`), enabled: bool(raw.enabled, `${where}.enabled`, true), kind: parsed };
+}
 
 function parseLayer(raw: Json, where: string) {
   const kindRaw = object(raw.kind, `${where}.kind`);
   const kind = oneOf(kindRaw.kind, LAYER_KINDS, `${where}.kind.kind`);
   const s = (key: string, fallback = "") => str(kindRaw[key], `${where}.kind.${key}`, fallback);
+  const flag = (key: string, fallback: boolean) => bool(kindRaw[key], `${where}.kind.${key}`, fallback);
+  const uint = (key: string, fallback: number) => integer(kindRaw[key], `${where}.kind.${key}`, fallback, U32_MAX);
   const layerKind =
-    kind === "screen"
+    kind === "media" ? {
+      kind, path: s("path"), looping: flag("looping", true), playing: flag("playing", true),
+      volume: num(kindRaw.volume, `${where}.kind.volume`, 1), muted: flag("muted", false),
+    } : kind === "browser" ? {
+      kind, url: s("url"), width: uint("width", 1280), height: uint("height", 720),
+      css: s("css"), fps: uint("fps", 30),
+    } : kind === "screen"
       ? { kind, source_id: s("source_id") }
       : kind === "window"
         ? { kind, source_id: s("source_id"), title: s("title") }
@@ -138,8 +187,12 @@ function parseLayer(raw: Json, where: string) {
   const t = raw.transform === undefined ? undefined : object(raw.transform, `${where}.transform`);
   const n = (key: string, fallback: number) => (t ? num(t[key], `${where}.transform.${key}`) : fallback);
   const crop = t ? object(t.crop, `${where}.transform.crop`) : {};
+  const filters = list(raw.filters, `${where}.filters`).map((f, i) => parseFilter(f, `${where}.filters[${i}]`));
+  const id = str(raw.id, `${where}.id`);
+  assertUniqueFilterIds(filters, id);
   return sanitizeLayer({
-    id: str(raw.id, `${where}.id`),
+    filters,
+    id,
     name: str(raw.name, `${where}.name`),
     group_id: optional(raw.group_id, `${where}.group_id`),
     kind: layerKind,
@@ -190,13 +243,15 @@ function parseSlide(raw: Json, index: number): Slide {
 }
 
 /** OutputConfig の型を 1 項目ずつ確認し、flat-core の sanitize と同じ範囲に丸める */
-function parseOutput(raw: Json): OutputConfig {
+export function parseOutput(raw: Json): OutputConfig {
   const base = defaultOutput();
   const u = (
     key:
       | "width"
       | "height"
       | "fps"
+      | "keyframe_interval_secs"
+      | "replay_buffer_seconds"
       | "video_bitrate_kbps"
       | "audio_bitrate_kbps"
       | "audio_sample_rate"
@@ -206,6 +261,7 @@ function parseOutput(raw: Json): OutputConfig {
     typeMax = U32_MAX,
   ) => clamp(integer(raw[key], `output.${key}`, base[key], typeMax), min, max);
   // Rust と同じく型は確認したうえで、録画・配信の状態は引き継がない
+  const preset = str(raw.encoder_preset, "output.encoder_preset", base.encoder_preset).toLowerCase();
   bool(raw.record_enabled, "output.record_enabled", false);
   bool(raw.stream_enabled, "output.stream_enabled", false);
   const [width, height] = clampCanvasSize(u("width", 1, U32_MAX), u("height", 1, U32_MAX));
@@ -217,6 +273,10 @@ function parseOutput(raw: Json): OutputConfig {
     audio_bitrate_kbps: u("audio_bitrate_kbps", 16, 2048),
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
+    record_format: oneOf(raw.record_format, RECORD_FORMATS, "output.record_format", base.record_format),
+    encoder_preset: ENCODER_PRESETS.includes(preset) ? preset : base.encoder_preset,
+    keyframe_interval_secs: u("keyframe_interval_secs", 1, 10),
+    replay_buffer_seconds: u("replay_buffer_seconds", 5, 300),
     encoder: oneOf(raw.encoder, ENCODERS, "output.encoder", base.encoder),
     record_enabled: false,
     stream_enabled: false,
@@ -270,6 +330,7 @@ export function parseProject(json: string): Project {
         id: str(s.id, `${where}.id`),
         name: str(s.name, `${where}.name`),
         app_name: optional(s.app_name, `${where}.app_name`),
+        device_spec: optional(s.device_spec, `${where}.device_spec`),
         kind: oneOf(
           s.kind,
           ["microphone", "system_audio", "application", "virtual"] as const,
@@ -290,6 +351,12 @@ export function parseProject(json: string): Project {
           "off",
         ),
         noise_gate_db: num(s.noise_gate_db, `${where}.noise_gate_db`, -50),
+        sync_offset_ms: integer(s.sync_offset_ms, `${where}.sync_offset_ms`, 0, I32_MAX, -I32_MAX - 1),
+        balance: num(s.balance, `${where}.balance`, 0),
+        mono_downmix: bool(s.mono_downmix, `${where}.mono_downmix`, false),
+        eq_low_db: num(s.eq_low_db, `${where}.eq_low_db`, 0),
+        eq_mid_db: num(s.eq_mid_db, `${where}.eq_mid_db`, 0),
+        eq_high_db: num(s.eq_high_db, `${where}.eq_high_db`, 0),
         limiter_enabled: bool(s.limiter_enabled, `${where}.limiter_enabled`, true),
       });
     }),
@@ -328,6 +395,9 @@ export function parseProject(json: string): Project {
         text: str(s.text, "subtitle.text"),
         language: optional(s.language, "subtitle.language"),
         translation: optional(s.translation, "subtitle.translation"),
+        ...(s.speaker === undefined || s.speaker === null
+          ? {}
+          : { speaker: str(s.speaker, "subtitle.speaker") }),
       };
     }),
   };

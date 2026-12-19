@@ -1,9 +1,13 @@
-import { Captions, CaptionsOff, Circle, FolderOpen, Radio, Save, Square } from "lucide-react";
+import { Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, Square } from "lucide-react";
 import { useEffect, useState } from "react";
+import { loadHotkeys } from "../lib/hotkeys";
+import { CollectionsModal } from "./CollectionsModal";
+import { clipPath } from "../lib/clipBuffer";
 import { formatClock } from "../lib/format";
 import type { PresetKind } from "../lib/types";
-import { useStudio, type ViewMode } from "../store/studio";
+import { isOnAir, useStudio, type ViewMode } from "../store/studio";
 import { ExportModal, ImportModal, StreamModal } from "./Modals";
+import { SettingsModal } from "./SettingsModal";
 import { Segmented } from "./ui";
 
 const PRESETS: { value: PresetKind; label: string; name: string }[] = [
@@ -20,18 +24,25 @@ const VIEWS: { value: ViewMode; label: string }[] = [
 
 export function TopBar() {
   const name = useStudio((s) => s.project.name);
+  const studioMode = useStudio((s) => s.studioMode);
   const viewMode = useStudio((s) => s.viewMode);
   const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
   const output = useStudio((s) => s.output);
   const pending = useStudio((s) => s.pending);
   const capabilities = useStudio((s) => s.capabilities);
-  const { applyPreset, setViewMode, toggleSubtitleOverlay, toggleRecording, stopStreaming } =
+  const { applyPreset, setViewMode, toggleSubtitleOverlay, toggleRecording, stopStreaming, pauseRecording, resumeRecording, startReplayBuffer, stopReplayBuffer, exportClip } =
     useStudio.getState();
-  const [modal, setModal] = useState<"export" | "import" | "stream" | null>(null);
+  const [modal, setModal] = useState<"collections" | "settings" | "export" | "import" | "stream" | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
   const streaming = output?.streaming.live ?? false;
-  const onAir = recording || streaming;
+  const onAir = isOnAir(output);
+  const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || onAir;
+  const canUndo = useStudio((s) => s.canUndo);
+  const canRedo = useStudio((s) => s.canRedo);
+  const bindings = loadHotkeys();
+  const paused = output?.recordingPaused;
+  const replay = output?.replayBufferActive ?? false;
 
   useEffect(() => {
     if (!confirmStop) return;
@@ -41,7 +52,7 @@ export function TopBar() {
 
   const recordBlocked = !recording && capabilities?.recordingAvailable === false;
   const streamBlocked = !streaming && capabilities?.streamingAvailable === false;
-  const blockedReason = "この環境では利用できません（ffmpeg と libx264 が必要です）";
+  const blockedReason = "この環境では利用できません（FFmpeg と映像エンコーダー が必要です）";
 
   return (
     <header className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line bg-panel px-3 py-2">
@@ -53,7 +64,15 @@ export function TopBar() {
           {name}
         </p>
       </div>
-      <span title={onAir ? "録画・配信中はプリセットを切り替えられません" : undefined}>
+      <div className="flex gap-1">
+        <button className="btn btn-icon btn-quiet" aria-label="編集を元に戻す"
+          title={onAir ? "録画・配信・リプレイ中は元に戻すを使えません" : `元に戻す ${bindings.undo}`.trim()} disabled={!canUndo || historyBlocked}
+          onClick={() => void useStudio.getState().undo()}><Undo2 size={15} /></button>
+        <button className="btn btn-icon btn-quiet" aria-label="編集をやり直す"
+          title={onAir ? "録画・配信・リプレイ中はやり直すを使えません" : `やり直す ${bindings.redo}`.trim()} disabled={!canRedo || historyBlocked}
+          onClick={() => void useStudio.getState().redo()}><Redo2 size={15} /></button>
+      </div>
+      <span title={onAir ? "録画・配信・リプレイ中はプリセットを切り替えられません" : undefined}>
         <Segmented
           label="プリセット"
           value={PRESETS.find((p) => p.name === name)?.value ?? null}
@@ -63,6 +82,17 @@ export function TopBar() {
         />
       </span>
       <Segmented label="プレビュー画角" value={viewMode} options={VIEWS} onChange={setViewMode} />
+      <button
+        type="button"
+        className="btn aria-pressed:border-select aria-pressed:bg-select/15"
+        aria-pressed={studioMode.enabled}
+        disabled={pending.studio || pending.project}
+        title={studioMode.enabled ? "解除するとプレビューがそのまま出力されます" : "プレビューと番組出力を分けて編集"}
+        onClick={() => void useStudio.getState().toggleStudioMode()}
+      >
+        <Columns2 size={15} aria-hidden="true" />
+        スタジオモード
+      </button>
       <button
         type="button"
         className="btn"
@@ -78,6 +108,12 @@ export function TopBar() {
       </button>
 
       <div className="ml-auto flex flex-wrap items-center gap-2">
+        <button type="button" className="btn btn-quiet" onClick={() => setModal("collections")}>
+          <Library size={15} />コレクション
+        </button>
+        <button type="button" className="btn btn-quiet" onClick={() => setModal("settings")}>
+          <Settings size={15} />設定
+        </button>
         <button type="button" className="btn btn-quiet" onClick={() => setModal("export")}>
           <Save size={15} />
           保存
@@ -85,6 +121,15 @@ export function TopBar() {
         <button type="button" className="btn btn-quiet" onClick={() => setModal("import")}>
           <FolderOpen size={15} />
           読込
+        </button>
+        <button type="button" className="btn" aria-pressed={replay} disabled={pending.replay}
+          onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>
+          <History size={15} className={replay ? "text-mon" : ""} />リプレイ
+        </button>
+        <button type="button" className="btn btn-icon" aria-label="リプレイを保存" title="リプレイを保存"
+          disabled={pending.exporting || !output?.highlightSeconds}
+          onClick={() => void exportClip(false, null, clipPath(false))}>
+          <Download size={15} />
         </button>
         <button
           type="button"
@@ -104,6 +149,11 @@ export function TopBar() {
             {formatClock(recording ? (output?.recording.elapsed_ms ?? 0) : 0)}
           </span>
         </button>
+        {recording && <button type="button" className="btn btn-icon" disabled={pending.recording}
+          aria-label={paused ? "録画を再開" : "録画を一時停止"} title={paused ? "録画を再開" : "録画を一時停止"}
+          onClick={() => void (paused ? resumeRecording() : pauseRecording())}>
+          {paused ? <Play size={15} className="text-warn" /> : <Pause size={15} />}
+        </button>}
         <button
           type="button"
           className={`btn min-w-32 font-semibold ${
@@ -133,6 +183,8 @@ export function TopBar() {
         </button>
       </div>
 
+      {modal === "collections" && <CollectionsModal onClose={() => setModal(null)} />}
+      {modal === "settings" && <SettingsModal onClose={() => setModal(null)} />}
       {modal === "export" && <ExportModal onClose={() => setModal(null)} />}
       {modal === "import" && <ImportModal onClose={() => setModal(null)} />}
       {modal === "stream" && <StreamModal onClose={() => setModal(null)} />}

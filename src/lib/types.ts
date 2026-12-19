@@ -27,6 +27,8 @@ export type LayerKind =
   | { kind: "screen"; source_id: string }
   | { kind: "window"; source_id: string; title: string }
   | { kind: "camera"; device_id: string }
+  | { kind: "media"; path: string; looping: boolean; playing: boolean; volume: number; muted: boolean }
+  | { kind: "browser"; url: string; width: number; height: number; css: string; fps: number }
   | { kind: "image"; path: string }
   | { kind: "text"; text: string; font_size: number; color: string }
   | { kind: "color_card"; color: string }
@@ -35,7 +37,20 @@ export type LayerKind =
 
 export type LayerKindName = LayerKind["kind"];
 
+export type LayerFilterKind =
+  | { type: "chroma_key"; key_color: string; similarity: number; smoothness: number; spill: number }
+  | { type: "color_correction"; brightness: number; contrast: number; saturation: number; gamma: number }
+  | { type: "sharpen"; amount: number }
+  | { type: "flip"; horizontal: boolean; vertical: boolean };
+
+export interface LayerFilter {
+  id: string;
+  enabled: boolean;
+  kind: LayerFilterKind;
+}
+
 export interface Layer {
+  filters?: LayerFilter[];
   id: string;
   name: string;
   group_id: string | null;
@@ -48,6 +63,13 @@ export type Easing = "linear" | "ease_in_out" | "spring";
 export interface MagicMoveTransition {
   duration_ms: number;
   easing: Easing;
+}
+
+export interface StudioModeState {
+  enabled: boolean;
+  programSlideId: string;
+  programSlide: Slide | null;
+  transitioning: boolean;
 }
 
 export interface Slide {
@@ -67,12 +89,20 @@ export interface AudioSourceConfig {
   id: string;
   name: string;
   app_name: string | null;
+  /** 検出した入力の指定。Rust は未指定なら項目ごと省く */
+  device_spec?: string | null;
   kind: AudioSourceKind;
   gain_db: number;
   muted: boolean;
   buses: BusRouting;
   dsp_preset: DspPreset;
   noise_gate_db: number;
+  sync_offset_ms?: number;
+  balance?: number;
+  mono_downmix?: boolean;
+  eq_low_db?: number;
+  eq_mid_db?: number;
+  eq_high_db?: number;
   limiter_enabled: boolean;
 }
 
@@ -106,6 +136,7 @@ export interface SubtitleEntry {
   text: string;
   language: string | null;
   translation: string | null;
+  speaker?: string | null;
 }
 
 export interface CanvasSpec {
@@ -130,7 +161,14 @@ export type VideoEncoderKind =
   | "vaapi"
   | "video_toolbox";
 
+export const RECORD_FORMATS = ["mp4", "mkv", "webm", "flv"] as const;
+export type RecordFormat = (typeof RECORD_FORMATS)[number];
+
 export interface OutputConfig {
+  record_format: RecordFormat;
+  keyframe_interval_secs: number;
+  replay_buffer_seconds: number;
+  encoder_preset: string;
   width: number;
   height: number;
   fps: number;
@@ -209,7 +247,20 @@ export interface OutputStats {
 
 export type CaptureMode = "live" | "virtual" | "fallback";
 
+export type VideoTargetKind = "screen" | "window" | "camera";
+
+export interface VideoCaptureTarget {
+  id: string;
+  name: string;
+  kind: VideoTargetKind;
+  sourceSpec: string;
+  width: number | null;
+  height: number | null;
+}
+
 export interface CaptureStatus {
+  window: Record<string, CaptureMode>;
+  media: Record<string, CaptureMode>;
   screen: Record<string, CaptureMode>;
   camera: Record<string, CaptureMode>;
   audio: Record<string, CaptureMode>;
@@ -217,6 +268,9 @@ export interface CaptureStatus {
 
 /** OutputStatus / SystemCapabilities は Rust 側で camelCase */
 export interface OutputStatus {
+  recordingPaused: boolean;
+  replayBufferActive: boolean;
+  activeEncoder: VideoEncoderKind;
   recording: OutputStats;
   streaming: OutputStats;
   recordingError: string | null;
@@ -226,7 +280,9 @@ export interface OutputStatus {
 }
 
 export interface SystemCapabilities {
+  availableEncoders: VideoEncoderKind[];
   os: string;
+  whisperCliAvailable: boolean;
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
   recordingAvailable: boolean;
@@ -244,4 +300,67 @@ export interface ExportInfo {
   frame_count: number;
   duration_ms: number;
   stats: OutputStats;
+}
+
+/** chat.rs / whisper.rs は camelCase */
+export type ChatPlatform = "twitch" | "youtube";
+
+export interface ChatConnectConfig {
+  platform: ChatPlatform;
+  target: string;
+  apiKey?: string | null;
+  endpointOverride?: string | null;
+}
+
+export interface ChatStatus {
+  connected: boolean;
+  platform: ChatPlatform | null;
+  target: string | null;
+  receivedCount: number;
+  lastError: string | null;
+}
+
+export type WhisperMode = "cli" | "server";
+
+export interface WhisperConfig {
+  mode: WhisperMode;
+  binaryPath?: string | null;
+  modelPath?: string | null;
+  serverUrl?: string | null;
+  language: string;
+  speaker?: string | null;
+  segmentSeconds: number;
+  vadThresholdDb: number;
+}
+
+export interface WhisperStatus {
+  running: boolean;
+  mode: WhisperMode | null;
+  language: string;
+  lastTranscript: string | null;
+  segmentsProcessed: number;
+  lastError: string | null;
+  cliAvailable: boolean;
+  /** engine の現在の字幕表示(正本)。Rust 側は #[serde(default)] で slide */
+  liveSubtitle?: LiveSubtitleState;
+}
+
+/** whisper.rs の LiveSubtitleState(serde tag="state", lowercase) */
+export type LiveSubtitleState =
+  | { state: "slide" }
+  | { state: "live"; entry: SubtitleEntry }
+  | { state: "cleared" };
+
+/** devices.rs は enum が snake_case(PipeWire は "pipe_wire")、struct が camelCase */
+export type AudioTargetKind = "application" | "microphone" | "system_audio";
+export type AudioBackendKind = "pulse" | "pipe_wire" | "wasapi" | "dshow" | "virtual";
+
+export interface AudioCaptureTarget {
+  id: string;
+  name: string;
+  kind: AudioTargetKind;
+  backend: AudioBackendKind;
+  deviceSpec: string;
+  appName: string | null;
+  pid: number | null;
 }
