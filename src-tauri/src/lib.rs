@@ -86,6 +86,7 @@ pub fn run() {
             commands::stop_streaming,
             commands::get_output_stats,
             commands::get_system_capabilities,
+            commands::diagnose_and_optimize_output,
             commands::run_preflight_check,
         ])
         .build(tauri::generate_context!())

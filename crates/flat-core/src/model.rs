@@ -1168,6 +1168,23 @@ pub struct OutputConfig {
 
 const DEFAULT_ENCODER_PRESET: &str = "veryfast";
 
+pub const ENCODER_PRESETS: [&str; 14] = [
+    "realtime_ultra",
+    "ultrafast",
+    "superfast",
+    "low_latency",
+    "veryfast",
+    "faster",
+    "balanced_stream",
+    "fast",
+    "medium",
+    "high_quality",
+    "slow",
+    "slower",
+    "veryslow",
+    "archive_master",
+];
+
 impl Default for OutputConfig {
     fn default() -> Self {
         Self {
@@ -1200,18 +1217,7 @@ impl OutputConfig {
         self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
         self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);
         self.encoder_preset.make_ascii_lowercase();
-        if !matches!(
-            self.encoder_preset.as_str(),
-            "ultrafast"
-                | "superfast"
-                | "veryfast"
-                | "faster"
-                | "fast"
-                | "medium"
-                | "slow"
-                | "slower"
-                | "veryslow"
-        ) {
+        if !ENCODER_PRESETS.contains(&self.encoder_preset.as_str()) {
             self.encoder_preset = DEFAULT_ENCODER_PRESET.into();
         }
         self.video_bitrate_kbps = self.video_bitrate_kbps.clamp(100, 200_000);

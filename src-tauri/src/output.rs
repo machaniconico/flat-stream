@@ -109,6 +109,239 @@ pub struct PreflightReport {
     pub checks: Vec<PreflightCheckItem>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PcPerformanceTier {
+    Ultra,
+    High,
+    Standard,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OptimizeGoal {
+    Auto,
+    Game,
+    Talk,
+    Presentation,
+    #[serde(rename = "quality_2k")]
+    Quality2k,
+    #[serde(rename = "quality_4k")]
+    Quality4k,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PcSpecs {
+    pub os: String,
+    pub cpu_cores: usize,
+    pub total_memory_mb: u64,
+    pub ffmpeg_available: bool,
+    pub ffprobe_available: bool,
+    pub available_encoders: Vec<String>,
+    pub hardware_encoder: Option<String>,
+    pub tier: PcPerformanceTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputOptimization {
+    pub specs: PcSpecs,
+    pub goal: OptimizeGoal,
+    pub recommended: OutputConfig,
+    pub summary: String,
+    pub reasons: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(any(windows, test))]
+impl MemoryStatusEx {
+    fn new() -> Self {
+        Self {
+            dw_length: std::mem::size_of::<Self>() as u32,
+            ..Self::default()
+        }
+    }
+
+    fn total_memory_mb(&self, result: i32) -> Option<u64> {
+        (result != 0 && self.ull_total_phys > 0).then_some(self.ull_total_phys / (1024 * 1024))
+    }
+}
+
+fn memory_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()?
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+            .map(|kb| kb / 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        String::from_utf8(out.stdout)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|bytes| bytes / 1_048_576)
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        }
+
+        let mut status = MemoryStatusEx::new();
+        // SAFETY: status is writable and its length matches the Win32 structure.
+        let result = unsafe { GlobalMemoryStatusEx(&mut status) };
+        status.total_memory_mb(result)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn evaluate_pc_tier(specs: &PcSpecs) -> PcPerformanceTier {
+    use PcPerformanceTier::*;
+    let hw = specs.hardware_encoder.is_some();
+    let cores = specs.cpu_cores;
+    // Allow for memory reserved by the BIOS or kernel on 8 GB and 16 GB systems.
+    let has_16gb = specs.total_memory_mb >= 15_000;
+    let has_8gb = specs.total_memory_mb >= 7_000;
+    if hw && cores >= 8 && has_16gb {
+        Ultra
+    } else if (hw && cores >= 6 && has_8gb) || (cores >= 12 && has_16gb) {
+        High
+    } else if hw || (cores >= 4 && has_8gb) {
+        Standard
+    } else {
+        Light
+    }
+}
+
+fn recommend_output_config(
+    specs: &PcSpecs,
+    current: &OutputConfig,
+    goal: OptimizeGoal,
+) -> OutputOptimization {
+    use OptimizeGoal::*;
+    use PcPerformanceTier::*;
+    let mut specs = specs.clone();
+    specs.tier = evaluate_pc_tier(&specs);
+    let hw = specs.hardware_encoder.is_some() && current.encoder != VideoEncoderKind::X264;
+    let mut warnings = Vec::new();
+    if !specs.ffmpeg_available || specs.available_encoders.is_empty() {
+        warnings.push("配信・録画には H.264 を出力できる FFmpeg が必要です。".into());
+    }
+    if specs.total_memory_mb == 0 {
+        warnings.push("メモリ容量を取得できないため、性能を控えめに見積もりました。".into());
+    }
+    let (width, fps, video_bitrate_kbps, preset) = match (goal, specs.tier) {
+        (Auto | Quality2k, Ultra) => (2560, 60, 16000, "high_quality"),
+        (Auto, High) => (1920, 60, 8000, "balanced_stream"),
+        (Auto, Standard) => (1920, if hw { 60 } else { 30 }, 6000, "veryfast"),
+        (Auto, Light) => (1280, 30, 3000, "low_latency"),
+        (Game, Light | Standard) => (1280, 60, 5000, "low_latency"),
+        (Game, _) => (1920, 60, 8000, "faster"),
+        (Talk, Light) => (1280, 30, 3000, "veryfast"),
+        (Talk, _) => (1920, 30, 5000, "veryfast"),
+        (Presentation, High | Ultra) => (2560, 30, 12000, "high_quality"),
+        (Presentation, _) => (1920, 30, 6000, "balanced_stream"),
+        (Quality2k, High) => (2560, 60, 14000, "fast"),
+        (Quality2k, _) => (2560, 30, 10000, "veryfast"),
+        (Quality4k, Ultra) => (3840, 60, 35000, "high_quality"),
+        (Quality4k, High) => (3840, 30, 22000, "fast"),
+        (Quality4k, _) => (3840, 30, 22000, "veryfast"),
+    };
+    if width == 3840 && specs.tier != Ultra
+        || width == 2560 && matches!(specs.tier, Light | Standard)
+    {
+        warnings.push(
+            "高解像度ではコマ落ちの可能性があります。短いテスト録画で確認してください。".into(),
+        );
+    }
+    if width >= 2560 && !hw {
+        warnings.push("CPU の負荷が高くなります。負荷が続く場合は 1080p に下げてください。".into());
+    }
+    let mut recommended = OutputConfig {
+        width,
+        height: width * 9 / 16,
+        fps,
+        video_bitrate_kbps,
+        audio_bitrate_kbps: if width >= 2560 { 192 } else { 160 },
+        encoder_preset: preset.into(),
+        keyframe_interval_secs: 2,
+        ..current.clone()
+    };
+    recommended.sanitize();
+    let reason = match goal {
+        Auto => "処理性能に合わせて画質と安定性のバランスを取りました。",
+        Game => "動きの速いゲームに合わせて 60 fps と低遅延を優先しました。",
+        Talk => "カメラ映像を安定して配信できるよう 30 fps に抑えました。",
+        Presentation => "画面共有の文字が読みやすいよう、解像度を優先しました。",
+        Quality2k | Quality4k => "細部を保つために映像ビットレートを高めに設定しました。",
+    };
+    OutputOptimization {
+        specs,
+        goal,
+        summary: format!(
+            "{width}×{} · {fps} fps · {video_bitrate_kbps} kbps",
+            recommended.height
+        ),
+        recommended,
+        reasons: vec![reason.into()],
+        warnings,
+    }
+}
+
+impl StudioEngine {
+    pub fn diagnose_and_optimize_output(&self, goal: OptimizeGoal) -> OutputOptimization {
+        use flat_output::ffmpeg::{codec, usable_encoders};
+        let available = usable_encoders("ffmpeg");
+        let specs = PcSpecs {
+            os: std::env::consts::OS.into(),
+            cpu_cores: thread::available_parallelism().map_or(1, usize::from),
+            total_memory_mb: memory_mb().unwrap_or_default(),
+            ffmpeg_available: tool_available("ffmpeg"),
+            ffprobe_available: tool_available("ffprobe"),
+            available_encoders: available.iter().map(|&kind| codec(kind).into()).collect(),
+            hardware_encoder: available
+                .iter()
+                .find(|&&kind| kind != VideoEncoderKind::X264)
+                .map(|&kind| codec(kind).into()),
+            tier: PcPerformanceTier::Light,
+        };
+        recommend_output_config(&specs, &lock(&self.scene).project.output, goal)
+    }
+}
+
 fn evaluate_preflight(
     project: &Project,
     active_slide: Option<&Slide>,
@@ -258,17 +491,30 @@ fn evaluate_preflight(
         ..
     } = project.output;
     let detail = format!("{fps} fps / {video_bitrate_kbps} kbps");
+    let (w, h) = (project.output.width, project.output.height);
+    let uhd = w.max(h) >= 3840 && w.min(h) >= 2160;
+    let mut hints = Vec::new();
+    if !(1..=120).contains(&fps) || video_bitrate_kbps < 500 {
+        hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+    }
+    if uhd && video_bitrate_kbps < 15000 {
+        hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
+    } else if w.max(h) >= 2560 && w.min(h) >= 1440 && video_bitrate_kbps < 8000 {
+        hints.push("2K の画質を保つには 8000 kbps 以上を推奨します");
+    }
+    if uhd && (project.output.encoder == VideoEncoderKind::X264
+        || !available.iter().any(|&&kind| kind != VideoEncoderKind::X264))
+    {
+        hints.push("4K は CPU 負荷が高いため、HW エンコーダーの使用か解像度の変更を推奨します");
+    }
+    let hint = hints.join("。");
     add(
         "bitrate_fps",
         "ビットレート / FPS",
-        if (1..=120).contains(&fps) && video_bitrate_kbps >= 500 {
+        if hints.is_empty() {
             (Pass, detail.as_str(), None)
         } else {
-            (
-                Warn,
-                detail.as_str(),
-                Some("出力設定を 1〜120 fps、500 kbps 以上に調整してください"),
-            )
+            (Warn, detail.as_str(), Some(&hint))
         },
     );
 
@@ -642,7 +888,7 @@ impl StudioEngine {
     pub fn run_preflight_check(&self, stream_url: Option<&str>) -> PreflightReport {
         let ffmpeg = tool_available("ffmpeg");
         let ffprobe = tool_available("ffprobe");
-        let encoders = flat_output::detect_available_encoders("ffmpeg");
+        let encoders = flat_output::ffmpeg::usable_encoders("ffmpeg");
         let scene = lock(&self.scene);
         evaluate_preflight(
             &scene.project,
@@ -994,6 +1240,165 @@ mod preflight_tests {
             .find(|check| check.id == id)
             .unwrap()
             .severity
+    }
+
+    fn optimization_specs(cpu_cores: usize, total_memory_mb: u64, hw: bool) -> PcSpecs {
+        PcSpecs {
+            os: "linux".into(),
+            cpu_cores,
+            total_memory_mb,
+            ffmpeg_available: true,
+            ffprobe_available: true,
+            available_encoders: vec!["libx264".into()],
+            hardware_encoder: hw.then(|| "h264_nvenc".into()),
+            tier: PcPerformanceTier::Light,
+        }
+    }
+
+    #[test]
+    fn performance_tiers_use_usable_memory_thresholds() {
+        use PcPerformanceTier::*;
+
+        for (cores, mb, hw, expected) in [
+            (8, 15_900, true, Ultra),
+            (6, 7_700, true, High),
+            (4, 7_700, false, Standard),
+            (8, 15_000, true, Ultra),
+            (8, 14_999, true, High),
+            (12, 15_000, false, High),
+            (12, 14_999, false, Standard),
+            (6, 7_000, true, High),
+            (6, 6_999, true, Standard),
+            (4, 7_000, false, Standard),
+            (4, 6_999, false, Light),
+        ] {
+            let specs = optimization_specs(cores, mb, hw);
+            assert_eq!(
+                evaluate_pc_tier(&specs),
+                expected,
+                "{cores} cores, {mb} MB, HW encoder: {hw}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_memory_status_matches_win32_layout() {
+        assert_eq!(std::mem::size_of::<MemoryStatusEx>(), 64);
+        assert_eq!(std::mem::align_of::<MemoryStatusEx>(), 8);
+        assert_eq!(std::mem::offset_of!(MemoryStatusEx, ull_total_phys), 8);
+        assert_eq!(MemoryStatusEx::new().dw_length, 64);
+    }
+
+    #[test]
+    fn windows_memory_status_converts_successful_nonzero_byte_counts() {
+        let mut status = MemoryStatusEx::new();
+        assert_eq!(status.total_memory_mb(1), None);
+
+        status.ull_total_phys = 15_900 * 1024 * 1024 + 1023;
+        assert_eq!(status.total_memory_mb(0), None);
+        assert_eq!(status.total_memory_mb(1), Some(15_900));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_memory_probe_reports_physical_memory() {
+        assert!(memory_mb().is_some_and(|mb| mb > 0));
+    }
+
+    #[test]
+    fn optimization_profiles() {
+        use OptimizeGoal::*;
+        use PcPerformanceTier::*;
+        let current = OutputConfig {
+            record_format: RecordFormat::Mkv,
+            record_audio_tracks: 5,
+            replay_buffer_seconds: 90,
+            ..OutputConfig::default()
+        };
+        for (cores, gb, hw, tier, auto) in [
+            (8, 16, true, Ultra, (2560, 60, 16000, "high_quality")),
+            (6, 8, true, High, (1920, 60, 8000, "balanced_stream")),
+            (12, 16, false, High, (1920, 60, 8000, "balanced_stream")),
+            (4, 8, false, Standard, (1920, 30, 6000, "veryfast")),
+            (2, 4, true, Standard, (1920, 60, 6000, "veryfast")),
+            (3, 8, false, Light, (1280, 30, 3000, "low_latency")),
+        ] {
+            let specs = PcSpecs {
+                tier,
+                ..optimization_specs(cores, gb * 1024, hw)
+            };
+            assert_eq!(evaluate_pc_tier(&specs), tier);
+            for goal in [Auto, Game, Talk, Presentation, Quality2k, Quality4k] {
+                let result = recommend_output_config(&specs, &current, goal);
+                let out = &result.recommended;
+                assert_eq!(
+                    (
+                        out.record_format,
+                        out.record_audio_tracks,
+                        out.replay_buffer_seconds
+                    ),
+                    (RecordFormat::Mkv, 5, 90)
+                );
+                let profile = (
+                    out.width,
+                    out.fps,
+                    out.video_bitrate_kbps,
+                    out.encoder_preset.as_str(),
+                );
+                match goal {
+                    Auto => assert_eq!(profile, auto),
+                    Game => assert_eq!(out.fps, 60),
+                    Talk => assert_eq!(out.fps, 30),
+                    Presentation => assert!(matches!(profile.3, "balanced_stream" | "high_quality")),
+                    Quality2k if tier == High => assert_eq!(profile, (2560, 60, 14000, "fast")),
+                    Quality2k => assert_eq!(out.height, 1440),
+                    Quality4k if tier == Ultra => {
+                        assert_eq!(profile, (3840, 60, 35000, "high_quality"))
+                    }
+                    Quality4k => {
+                        assert_eq!(out.height, 2160);
+                        if tier == High {
+                            assert_eq!(profile, (3840, 30, 22000, "fast"));
+                        }
+                        assert!(!result.warnings.is_empty());
+                    }
+                }
+            }
+        }
+        assert_eq!(serde_json::to_value(Quality4k).unwrap(), "quality_4k");
+        assert_eq!(serde_json::to_value(Quality2k).unwrap(), "quality_2k");
+    }
+
+    #[test]
+    fn high_resolution_warnings() {
+        let mut p = project();
+        for (w, h, min) in [(2560, 1440, 8000), (2160, 3840, 15000)] {
+            p.output.width = w;
+            p.output.height = h;
+            p.output.video_bitrate_kbps = min - 1;
+            let low = report(&p, None);
+            assert_eq!(severity(&low, "bitrate_fps"), Warn);
+            assert!(low
+                .checks
+                .last()
+                .unwrap()
+                .hint
+                .as_ref()
+                .unwrap()
+                .contains(&min.to_string()));
+            p.output.video_bitrate_kbps = min;
+            assert_eq!(severity(&report(&p, None), "bitrate_fps"), Pass);
+        }
+        let cpu = evaluate_preflight(&p, p.slides.first(), None, true, true, &[X264]);
+        assert_eq!(severity(&cpu, "bitrate_fps"), Warn);
+        assert!(cpu
+            .checks
+            .last()
+            .unwrap()
+            .hint
+            .as_ref()
+            .unwrap()
+            .contains("CPU"));
     }
 
     #[test]

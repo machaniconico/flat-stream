@@ -178,6 +178,29 @@ export type VideoEncoderKind =
 export const RECORD_FORMATS = ["mp4", "mkv", "webm", "flv"] as const;
 export type RecordFormat = (typeof RECORD_FORMATS)[number];
 
+export type PcPerformanceTier = "ultra" | "high" | "standard" | "light";
+export type OptimizeGoal = "auto" | "game" | "talk" | "presentation" | "quality_2k" | "quality_4k";
+
+export interface PcSpecs {
+  os: string;
+  cpuCores: number;
+  totalMemoryMb: number;
+  ffmpegAvailable: boolean;
+  ffprobeAvailable: boolean;
+  availableEncoders: string[];
+  hardwareEncoder: string | null;
+  tier: PcPerformanceTier;
+}
+
+export interface OutputOptimization {
+  specs: PcSpecs;
+  goal: OptimizeGoal;
+  recommended: OutputConfig;
+  summary: string;
+  reasons: string[];
+  warnings: string[];
+}
+
 export interface OutputConfig {
   record_audio_tracks?: number;
   record_format: RecordFormat;

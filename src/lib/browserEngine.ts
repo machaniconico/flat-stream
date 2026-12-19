@@ -7,6 +7,7 @@ import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, pars
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
+  OptimizeGoal, OutputConfig, OutputOptimization,
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioSourceConfig,
@@ -150,6 +151,41 @@ export interface BrowserEngineOptions {
   now?: () => number;
   clip?: ClipSink;
   onKeystroke?: (text: string) => void;
+}
+
+// ブラウザからは実機の HW エンコーダーを検証できないため、CPU のみで推定。
+function browserOptimization(current: OutputConfig, goal: OptimizeGoal): OutputOptimization {
+  const nav = typeof navigator === "undefined" ? undefined : navigator as Navigator & { deviceMemory?: number };
+  const cpuCores = nav?.hardwareConcurrency || 1;
+  const deviceMemory = nav?.deviceMemory ?? 0;
+  const totalMemoryMb = deviceMemory * 1024;
+  const tier = cpuCores >= 12 && deviceMemory >= 8 ? "high"
+    : cpuCores >= 4 && deviceMemory >= 8 ? "standard" : "light";
+  const high = tier === "high";
+  const light = tier === "light";
+  type Profile = [width: number, fps: number, bitrate: number, preset: string, reason: string];
+  const profiles: Record<OptimizeGoal, Profile> = {
+    auto: light ? [1280, 30, 3000, "low_latency", "720p で CPU 負荷を抑えます。"]
+      : high ? [1920, 60, 8000, "balanced_stream", "画質と滑らかさを両立します。"]
+      : [1920, 30, 6000, "veryfast", "30 fps でフル HD の安定性を優先します。"],
+    game: [high ? 1920 : 1280, 60, high ? 8000 : 5000, high ? "faster" : "low_latency", "速い動きを滑らかに見せるため 60 fps を優先します。"],
+    talk: [light ? 1280 : 1920, 30, light ? 3000 : 5000, "veryfast", "カメラ映像を安定して配信できるよう 30 fps に抑えます。"],
+    presentation: [high ? 2560 : 1920, 30, high ? 12000 : 6000, high ? "high_quality" : "balanced_stream", "画面共有の文字を読みやすくするため、解像度を優先します。"],
+    quality_2k: [2560, high ? 60 : 30, high ? 14000 : 10000, high ? "fast" : "veryfast", "細部を保つために映像ビットレートを高めに設定します。"],
+    quality_4k: [3840, 30, 22000, high ? "fast" : "veryfast", "4K の処理負荷を抑えるため 30 fps に設定します。"],
+  };
+  const [width, fps, video_bitrate_kbps, encoder_preset, reason] = profiles[goal];
+  const height = width * 9 / 16;
+  const warnings = ["ブラウザでの推定値です。HW エンコーダーの確認にはデスクトップ版を使用してください。"];
+  if (width >= 2560) warnings.push("CPU 負荷が高くなるため、配信前にテスト録画をおすすめします。");
+  return {
+    goal, specs: { os: nav?.platform || "browser", cpuCores, totalMemoryMb, tier,
+      ffmpegAvailable: false, ffprobeAvailable: false, hardwareEncoder: null, availableEncoders: [] },
+    summary: `${width}×${height} · ${fps} fps · ${video_bitrate_kbps} kbps`,
+    recommended: { ...current, width, height, fps, video_bitrate_kbps, encoder_preset,
+      audio_bitrate_kbps: width >= 2560 ? 192 : 160, keyframe_interval_secs: 2 },
+    reasons: [reason], warnings,
+  };
 }
 
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
@@ -750,6 +786,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         project.dual_canvas = next;
         return clone(next);
       }),
+    diagnoseAndOptimizeOutput: (goal = "auto") => call(() => browserOptimization(project.output, goal)),
     updateOutputConfig: (config) =>
       call(() => {
         requireIdle();
@@ -863,11 +900,18 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         }
 
         const detail = `${fps} fps / ${video_bitrate_kbps} kbps`;
-        if (fps >= 1 && fps <= 120 && video_bitrate_kbps >= 500) {
-          add("bitrate_fps", "ビットレート / FPS", "pass", detail);
-        } else {
-          add("bitrate_fps", "ビットレート / FPS", "warn", detail, "出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+        const { width, height } = project.output;
+        const long = Math.max(width, height);
+        const short = Math.min(width, height);
+        const hints = [];
+        if (fps < 1 || fps > 120 || video_bitrate_kbps < 500) hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+        if (long >= 3840 && short >= 2160) {
+          if (video_bitrate_kbps < 15000) hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
+          hints.push("4K は CPU 負荷が高いため、実機で HW エンコーダーを確認してください");
+        } else if (long >= 2560 && short >= 1440 && video_bitrate_kbps < 8000) {
+          hints.push("2K の画質を保つには 8000 kbps 以上を推奨します");
         }
+        add("bitrate_fps", "ビットレート / FPS", hints.length ? "warn" : "pass", detail, hints.join("。") || null);
 
         const failCount = checks.filter((check) => check.severity === "fail").length;
         const warnCount = checks.filter((check) => check.severity === "warn").length;

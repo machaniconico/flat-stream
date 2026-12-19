@@ -1,3 +1,4 @@
+import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
 import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
@@ -28,18 +29,6 @@ const ENCODERS: readonly VideoEncoderKind[] = [
   "qsv",
   "vaapi",
   "video_toolbox",
-];
-
-const ENCODER_PRESETS = [
-  "ultrafast",
-  "superfast",
-  "veryfast",
-  "faster",
-  "fast",
-  "medium",
-  "slow",
-  "slower",
-  "veryslow",
 ];
 
 const U16_MAX = 0xffff;
@@ -280,7 +269,7 @@ export function parseOutput(raw: Json): OutputConfig {
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
     record_format: oneOf(raw.record_format, RECORD_FORMATS, "output.record_format", base.record_format),
-    encoder_preset: ENCODER_PRESETS.includes(preset) ? preset : base.encoder_preset,
+    encoder_preset: Object.hasOwn(encoderPresets, preset) ? preset : base.encoder_preset,
     keyframe_interval_secs: u("keyframe_interval_secs", 1, 10),
     replay_buffer_seconds: u("replay_buffer_seconds", 5, 300),
     encoder: oneOf(raw.encoder, ENCODERS, "output.encoder", base.encoder),

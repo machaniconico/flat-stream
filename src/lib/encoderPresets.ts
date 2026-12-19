@@ -1,0 +1,16 @@
+export const encoderPresets: Readonly<Record<string, string>> = {
+  realtime_ultra: "超低負荷・超低遅延",
+  ultrafast: "超低負荷・軽量",
+  superfast: "とても低負荷・省電力",
+  low_latency: "低負荷・低遅延（対戦ゲーム向け）",
+  veryfast: "低負荷・標準バランス（既定）",
+  faster: "やや低負荷・ゲーム配信向け",
+  balanced_stream: "配信バランス最適化・画質と安定性を両立",
+  fast: "標準負荷・やや高画質（1080p〜2K）",
+  medium: "中負荷・高画質",
+  high_quality: "高負荷・高画質（2K/4K・文字くっきり）",
+  slow: "高負荷・超高画質",
+  slower: "非常に高負荷・極高画質（録画向け）",
+  veryslow: "最高負荷・最高画質",
+  archive_master: "最高画質・保存特化（編集用マスター）",
+};

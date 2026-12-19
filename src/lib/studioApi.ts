@@ -22,6 +22,8 @@ import type {
   MagicMoveTransition,
   ObsImportResult,
   ObsWsStatus,
+  OptimizeGoal,
+  OutputOptimization,
   OutputConfig,
   OutputStats,
   OutputStatus,
@@ -91,6 +93,7 @@ export interface StudioApi {
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(enabled: boolean | null): Promise<boolean>;
   updateDualCanvas(config: DualCanvasConfig): Promise<DualCanvasConfig>;
+  diagnoseAndOptimizeOutput(goal?: OptimizeGoal): Promise<OutputOptimization>;
   updateOutputConfig(config: OutputConfig): Promise<OutputConfig>;
   startRecording(path: string | null): Promise<OutputStats>;
   pauseRecording(): Promise<void>;
@@ -176,6 +179,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     clearSubtitle: () => invoke("clear_subtitle"),
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),
     updateDualCanvas: (config) => invoke("update_dual_canvas", { config }),
+    diagnoseAndOptimizeOutput: (goal = "auto") => invoke("diagnose_and_optimize_output", { goal }),
     updateOutputConfig: (config) => invoke("update_output_config", { config }),
     startVirtualCamera: (device) => invoke("start_virtual_camera", { device }),
     stopVirtualCamera: () => invoke("stop_virtual_camera"),

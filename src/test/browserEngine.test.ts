@@ -17,6 +17,24 @@ const clock = () => {
 };
 
 describe("ブラウザ版エンジン", () => {
+  it.each([
+    { hardwareConcurrency: 12, deviceMemory: 8, tier: "high", fps: 60 },
+    { hardwareConcurrency: 11, deviceMemory: 8, tier: "standard", fps: 30 },
+    { hardwareConcurrency: 12, deviceMemory: 4, tier: "light", fps: 30 },
+  ])("$hardwareConcurrency コア・メモリ推定 $deviceMemory GB は $tier と判定する", async ({
+    hardwareConcurrency, deviceMemory, tier, fps,
+  }) => {
+    vi.stubGlobal("navigator", { hardwareConcurrency, deviceMemory });
+    try {
+      await expect(createBrowserApi().diagnoseAndOptimizeOutput()).resolves.toMatchObject({
+        specs: { cpuCores: hardwareConcurrency, totalMemoryMb: deviceMemory * 1024, tier },
+        recommended: { fps },
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("録画・配信中はプロジェクトと出力設定を変更できない", async () => {
     const api = createBrowserApi();
     await api.startRecording("a.mp4");

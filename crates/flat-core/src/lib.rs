@@ -74,6 +74,24 @@ mod tests {
     }
 
     #[test]
+    fn extended_presets_and_4k60_survive_sanitize() {
+        for preset in ENCODER_PRESETS {
+            for (width, height) in [(3840, 2160), (2160, 3840)] {
+                let mut output = OutputConfig {
+                    width, height, fps: 60,
+                    video_bitrate_kbps: 200_001,
+                    encoder_preset: preset.to_uppercase(),
+                    ..OutputConfig::default()
+                };
+                output.sanitize();
+                assert_eq!(output.encoder_preset, preset);
+                assert_eq!((output.width, output.height, output.fps), (width, height, 60));
+                assert_eq!(output.video_bitrate_kbps, 200_000);
+            }
+        }
+    }
+
+    #[test]
     fn output_encoder_preset_is_normalized_or_defaulted() {
         for (preset, expected) in [
             ("p4", "veryfast"),

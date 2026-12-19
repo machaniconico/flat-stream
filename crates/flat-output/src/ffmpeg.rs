@@ -84,8 +84,7 @@ fn resolve_auto_encoder(
     resolve_encoder(Auto, available)
 }
 
-#[cfg(unix)]
-fn codec(kind: VideoEncoderKind) -> &'static str {
+pub fn codec(kind: VideoEncoderKind) -> &'static str {
     ENCODERS
         .iter()
         .find(|entry| entry.0 == kind)
@@ -98,36 +97,45 @@ fn auto_encoder(bin: &str, width: u32, height: u32) -> VideoEncoderKind {
     let mut available = detect_available_encoders(bin);
     loop {
         let kind = resolve_auto_encoder(width, height, &available);
-        if kind == X264 {
-            return kind;
-        }
-        let mut probe = Command::new(bin);
-        if kind == Vaapi {
-            probe.args(["-vaapi_device", "/dev/dri/renderD128"]);
-        }
-        probe.args([
-            "-nostdin",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=256x256",
-            "-frames:v",
-            "1",
-        ]);
-        if kind == Vaapi {
-            probe.args(["-vf", "format=nv12,hwupload"]);
-        }
-        if probe
-            .args(["-c:v", codec(kind), "-f", "null", "-"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+        if usable(bin, kind) {
             return kind;
         }
         available.retain(|&k| k != kind);
     }
+}
+
+pub fn usable_encoders(bin: &str) -> Vec<VideoEncoderKind> {
+    let mut available = detect_available_encoders(bin);
+    available.retain(|&kind| usable(bin, kind));
+    available
+}
+
+fn usable(bin: &str, kind: VideoEncoderKind) -> bool {
+    if kind == X264 {
+        return true;
+    }
+    let mut probe = std::process::Command::new(bin);
+    if kind == Vaapi {
+        probe.args(["-vaapi_device", "/dev/dri/renderD128"]);
+    }
+    probe.args([
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=256x256",
+        "-frames:v",
+        "1",
+    ]);
+    if kind == Vaapi {
+        probe.args(["-vf", "format=nv12,hwupload"]);
+    }
+    probe
+        .args(["-c:v", codec(kind), "-f", "null", "-"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +335,17 @@ impl FfmpegConfig {
             "-ac".to_string(),
             self.channels.to_string(),
         ]);
+        let latency = matches!(self.preset.as_str(), "realtime_ultra" | "low_latency");
+        // Only pass native preset names, even for callers bypassing OutputConfig.
+        let native = match self.preset.as_str() {
+            "realtime_ultra" => "ultrafast",
+            "low_latency" => "superfast",
+            "balanced_stream" => "fast",
+            "high_quality" => "slow",
+            "archive_master" => "veryslow",
+            name if flat_core::ENCODER_PRESETS.contains(&name) => name,
+            _ => "veryfast",
+        };
         let flags: &[&str] = if webm {
             &[
                 "-deadline",
@@ -337,18 +356,25 @@ impl FfmpegConfig {
                 "yuv420p",
             ]
         } else {
+            if latency {
+                match self.encoder {
+                    Auto | X264 => args.extend(["-tune".into(), "zerolatency".into()]),
+                    Nvenc => args.extend(["-tune".into(), "ll".into()]),
+                    _ => args.extend(["-bf".into(), "0".into()]),
+                }
+            }
             match self.encoder {
-                Auto | X264 => &["-preset", &self.preset, "-pix_fmt", "yuv420p"],
+                Auto | X264 => &["-preset", native, "-pix_fmt", "yuv420p"],
                 Nvenc => &[
                     "-preset",
                     match self.preset.as_str() {
-                        "ultrafast" | "superfast" => "p1",
-                        "veryfast" | "faster" => "p2",
+                        "realtime_ultra" | "ultrafast" | "superfast" => "p1",
                         "fast" => "p3",
+                        "balanced_stream" | "medium" => "p4",
                         "slow" => "p5",
-                        "slower" | "veryslow" => "p6",
-                        "medium" => "p4",
-                        other => other,
+                        "high_quality" | "slower" | "veryslow" => "p6",
+                        "archive_master" => "p7",
+                        _ => "p2",
                     },
                     "-rc",
                     "cbr",
@@ -357,9 +383,9 @@ impl FfmpegConfig {
                 ],
                 Amf => &[
                     "-quality",
-                    match self.preset.as_str() {
+                    match native {
                         "slow" | "slower" | "veryslow" => "quality",
-                        "medium" => "balanced",
+                        "medium" | "fast" => "balanced",
                         _ => "speed",
                     },
                     "-rc",
@@ -369,15 +395,34 @@ impl FfmpegConfig {
                 ],
                 Qsv => &[
                     "-preset",
-                    match self.preset.as_str() {
+                    match native {
                         "ultrafast" | "superfast" => "veryfast",
                         other => other,
                     },
                     "-pix_fmt",
                     "nv12",
                 ],
-                Vaapi => &["-vf", "format=nv12,hwupload", "-rc_mode", "CBR"],
-                VideoToolbox => &["-realtime", "1", "-pix_fmt", "nv12"],
+                Vaapi => &[
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-rc_mode",
+                    "CBR",
+                    "-quality",
+                    match native {
+                        "ultrafast" | "superfast" => "7",
+                        "veryfast" | "faster" => "6",
+                        "fast" | "medium" => "4",
+                        "slow" => "3",
+                        "slower" => "2",
+                        _ => "1",
+                    },
+                ],
+                VideoToolbox => &[
+                    "-realtime",
+                    if native == "veryslow" { "0" } else { "1" },
+                    "-pix_fmt",
+                    "nv12",
+                ],
             }
         };
         args.extend(flags.iter().map(|s| s.to_string()));
@@ -1125,4 +1170,71 @@ fn invalid_track_blocks_are_rejected_before_queuing_video() {
         .write_realtime_tracks(&frame, &[&[0.0; 9600], &[0.25; 9600]])
         .unwrap();
     output.finish().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn extended_encoder_flags() {
+    let x264 = "ultrafast ultrafast superfast superfast veryfast faster fast fast medium slow slow slower veryslow veryslow";
+    let nvenc = "p1 p1 p1 p2 p2 p2 p4 p3 p4 p6 p5 p6 p6 p7";
+    for ((preset, native), p) in flat_core::ENCODER_PRESETS
+        .into_iter()
+        .zip(x264.split_whitespace())
+        .zip(nvenc.split_whitespace())
+    {
+        for (encoder, _) in ENCODERS {
+            let mut config = FfmpegConfig::new(3840, 2160, 60);
+            config.encoder = encoder;
+            config.preset = preset.into();
+            let args = config.encoding_args(&[(1, "pipe:3".into())]);
+            let expected = match encoder {
+                X264 => ["-preset", native],
+                Nvenc => ["-preset", p],
+                Qsv => [
+                    "-preset",
+                    if matches!(native, "ultrafast" | "superfast") {
+                        "veryfast"
+                    } else {
+                        native
+                    },
+                ],
+                Amf => [
+                    "-quality",
+                    match native {
+                        "slow" | "slower" | "veryslow" => "quality",
+                        "fast" | "medium" => "balanced",
+                        _ => "speed",
+                    },
+                ],
+                Vaapi => {
+                    assert!(args.windows(2).any(|pair| pair == ["-rc_mode", "CBR"]));
+                    [
+                        "-quality",
+                        match native {
+                            "ultrafast" | "superfast" => "7",
+                            "veryfast" | "faster" => "6",
+                            "fast" | "medium" => "4",
+                            "slow" => "3",
+                            "slower" => "2",
+                            _ => "1",
+                        },
+                    ]
+                }
+                VideoToolbox => ["-realtime", if native == "veryslow" { "0" } else { "1" }],
+                Auto => unreachable!(),
+            };
+            assert!(
+                args.windows(2).any(|pair| pair == expected),
+                "{preset} {encoder:?}"
+            );
+            if matches!(preset, "realtime_ultra" | "low_latency") {
+                let tune = match encoder {
+                    X264 => ["-tune", "zerolatency"],
+                    Nvenc => ["-tune", "ll"],
+                    _ => ["-bf", "0"],
+                };
+                assert!(args.windows(2).any(|pair| pair == tune));
+            }
+        }
+    }
 }
