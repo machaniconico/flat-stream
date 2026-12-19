@@ -502,9 +502,65 @@ fn default_sharpen() -> f32 {
     0.5
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorGradePreset {
+    #[default]
+    Sepia,
+    Mono,
+    Vintage,
+    Cinema,
+    Warm,
+    Cool,
+}
+
+fn default_rgb_key() -> [u8; 3] {
+    [0, 177, 64]
+}
+
+fn default_half() -> f32 {
+    0.5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerFilterKind {
+    LumaKey {
+        #[serde(default)]
+        luma_min: f32,
+        #[serde(default = "default_one")]
+        luma_max: f32,
+        #[serde(default)]
+        luma_min_smooth: f32,
+        #[serde(default)]
+        luma_max_smooth: f32,
+    },
+    ColorKey {
+        #[serde(default = "default_rgb_key")]
+        key_color: [u8; 3],
+        #[serde(default = "default_smoothness")]
+        similarity: f32,
+        #[serde(default = "default_smoothness")]
+        smoothness: f32,
+    },
+    ColorGrade {
+        #[serde(default)]
+        preset: ColorGradePreset,
+        #[serde(default = "default_one")]
+        intensity: f32,
+    },
+    Scroll {
+        #[serde(default)]
+        offset_x: f32,
+        #[serde(default)]
+        offset_y: f32,
+    },
+    Vignette {
+        #[serde(default = "default_half")]
+        strength: f32,
+        #[serde(default = "default_half")]
+        softness: f32,
+    },
     ChromaKey {
         #[serde(default = "default_key_color")]
         key_color: String,
@@ -540,6 +596,27 @@ pub enum LayerFilterKind {
 impl LayerFilterKind {
     fn sanitize(&mut self) {
         match self {
+            Self::LumaKey { luma_min, luma_max, luma_min_smooth, luma_max_smooth } => {
+                *luma_min = finite_or(*luma_min, 0.0).clamp(0.0, 1.0);
+                *luma_max = finite_or(*luma_max, 1.0).clamp(*luma_min, 1.0);
+                *luma_min_smooth = finite_or(*luma_min_smooth, 0.0).clamp(0.0, 1.0);
+                *luma_max_smooth = finite_or(*luma_max_smooth, 0.0).clamp(0.0, 1.0);
+            }
+            Self::ColorKey { similarity, smoothness, .. } => {
+                *similarity = finite_or(*similarity, 0.1).clamp(0.0, 1.0);
+                *smoothness = finite_or(*smoothness, 0.1).clamp(0.0, 1.0);
+            }
+            Self::ColorGrade { intensity, .. } => {
+                *intensity = finite_or(*intensity, 1.0).clamp(0.0, 1.0);
+            }
+            Self::Scroll { offset_x, offset_y } => {
+                *offset_x = finite_or(*offset_x, 0.0).clamp(-1.0, 1.0);
+                *offset_y = finite_or(*offset_y, 0.0).clamp(-1.0, 1.0);
+            }
+            Self::Vignette { strength, softness } => {
+                *strength = finite_or(*strength, 0.5).clamp(0.0, 1.0);
+                *softness = finite_or(*softness, 0.5).clamp(0.0, 1.0);
+            }
             Self::ChromaKey {
                 key_color,
                 similarity,
@@ -893,6 +970,36 @@ pub struct AudioSourceConfig {
     pub eq_mid_db: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub eq_high_db: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub noise_suppression: f32,
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub expander_ratio: f32,
+    #[serde(default = "default_expander_threshold", skip_serializing_if = "is_default_expander_threshold")]
+    pub expander_threshold_db: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub low_pass_hz: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub high_pass_hz: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert_polarity: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub pre_gain_db: f32,
+}
+
+fn default_expander_threshold() -> f32 {
+    -80.0
+}
+
+fn is_default_expander_threshold(value: &f32) -> bool {
+    *value == default_expander_threshold()
+}
+
+fn is_one(value: &f32) -> bool {
+    *value == 1.0
+}
+
+pub fn sanitize_cutoff(hz: f32, min: f32, max: f32) -> f32 {
+    if hz.is_finite() && hz > 0.0 { hz.clamp(min, max) } else { 0.0 }
 }
 
 fn is_zero_i32(value: &i32) -> bool {
@@ -936,6 +1043,13 @@ impl Default for AudioSourceConfig {
             eq_low_db: 0.0,
             eq_mid_db: 0.0,
             eq_high_db: 0.0,
+            noise_suppression: 0.0,
+            expander_ratio: 1.0,
+            expander_threshold_db: -80.0,
+            low_pass_hz: 0.0,
+            high_pass_hz: 0.0,
+            invert_polarity: false,
+            pre_gain_db: 0.0,
         }
     }
 }
@@ -962,6 +1076,12 @@ impl AudioSourceConfig {
         for band in [&mut self.eq_low_db, &mut self.eq_mid_db, &mut self.eq_high_db] {
             *band = finite_or(*band, 0.0).clamp(-12.0, 12.0);
         }
+        self.pre_gain_db = finite_or(self.pre_gain_db, 0.0).clamp(-30.0, 30.0);
+        self.high_pass_hz = sanitize_cutoff(self.high_pass_hz, 20.0, 500.0);
+        self.low_pass_hz = sanitize_cutoff(self.low_pass_hz, 1000.0, 20000.0);
+        self.expander_threshold_db = finite_or(self.expander_threshold_db, -80.0).clamp(-80.0, 0.0);
+        self.expander_ratio = finite_or(self.expander_ratio, 1.0).clamp(1.0, 10.0);
+        self.noise_suppression = finite_or(self.noise_suppression, 0.0).clamp(0.0, 1.0);
         self.noise_gate_db = finite_or(self.noise_gate_db, -50.0).clamp(-120.0, -1.0);
     }
 }

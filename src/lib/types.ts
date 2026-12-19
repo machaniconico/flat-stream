@@ -38,7 +38,15 @@ export type LayerKind =
 
 export type LayerKindName = LayerKind["kind"];
 
+export const colorGradePresets = ["sepia", "mono", "vintage", "cinema", "warm", "cool"] as const;
+export type ColorGradePreset = typeof colorGradePresets[number];
+
 export type LayerFilterKind =
+  | { type: "luma_key"; luma_min: number; luma_max: number; luma_min_smooth: number; luma_max_smooth: number }
+  | { type: "color_key"; key_color: [number, number, number]; similarity: number; smoothness: number }
+  | { type: "color_grade"; preset: ColorGradePreset; intensity: number }
+  | { type: "scroll"; offset_x: number; offset_y: number }
+  | { type: "vignette"; strength: number; softness: number }
   | { type: "chroma_key"; key_color: string; similarity: number; smoothness: number; spill: number }
   | { type: "color_correction"; brightness: number; contrast: number; saturation: number; gamma: number }
   | { type: "sharpen"; amount: number }
@@ -114,6 +122,13 @@ export interface AudioSourceConfig {
   sync_offset_ms?: number;
   balance?: number;
   mono_downmix?: boolean;
+  pre_gain_db?: number;
+  invert_polarity?: boolean;
+  high_pass_hz?: number;
+  low_pass_hz?: number;
+  expander_threshold_db?: number;
+  expander_ratio?: number;
+  noise_suppression?: number;
   eq_low_db?: number;
   eq_mid_db?: number;
   eq_high_db?: number;

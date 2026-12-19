@@ -207,30 +207,36 @@ impl SoftwareRenderer {
 
         // Never key out a privacy mask, even if a project supplies filters for it.
         let filters: &[_] = if layer.is_privacy_mask() { &[] } else { &layer.filters };
-        // Read the opposite window when a flipped layer is partially offscreen.
-        let (flip_x, flip_y) = crate::filters::flips(filters);
-        let mut sample = region;
-        if flip_x {
-            sample.x0 = region.full_w - region.x0 - content_w;
-        }
-        if flip_y {
-            sample.y0 = region.full_h - region.y0 - content_h;
-        }
-        let mut temp = if let Some(captured) = captured {
-            captured.cover_resize_region(
-                region.full_w,
-                region.full_h,
-                sample.x0,
-                sample.y0,
-                content_w,
-                content_h,
-            )
-        } else {
-            let mut temp = Frame::new(content_w, content_h);
-            draw_layer_content(&mut temp, layer, mapping.scale, sample);
-            temp
+        let sample = region.source_window(filters, content_w, content_h);
+        let paint = |tile: LayerRegion, w, h| {
+            if let Some(captured) = captured {
+                captured.cover_resize_region(tile.full_w, tile.full_h, tile.x0, tile.y0, w, h)
+            } else {
+                let mut temp = Frame::new(w, h);
+                draw_layer_content(&mut temp, layer, mapping.scale, tile);
+                temp
+            }
         };
-        crate::filters::apply(&mut temp, filters);
+        // A wrapped source window spans at most four rectangles.
+        let left = content_w.min(sample.full_w - sample.x0);
+        let top = content_h.min(sample.full_h - sample.y0);
+        let mut temp = if left == content_w && top == content_h {
+            paint(sample, content_w, content_h)
+        } else {
+            let mut image = Frame::new(content_w, content_h);
+            for (x0, dx, w) in [(sample.x0, 0, left), (0, left, content_w - left)] {
+                for (y0, dy, h) in [(sample.y0, 0, top), (0, top, content_h - top)] {
+                    if w == 0 || h == 0 { continue; }
+                    let tile = paint(LayerRegion { x0, y0, ..sample }, w, h);
+                    for (row, pixels) in tile.data.chunks_exact(w as usize * 4).enumerate() {
+                        let start = ((dy as usize + row) * content_w as usize + dx as usize) * 4;
+                        image.data[start..start + pixels.len()].copy_from_slice(pixels);
+                    }
+                }
+            }
+            image
+        };
+        crate::filters::apply_region(&mut temp, filters, sample);
         // crop はクリップ前の元の矩形 (x0, y0)-(x1, y1) に f64 で適用してから、レイヤー局所座標
         // (origin 基準)へ移して可視範囲にクランプする。クリップ後の幅に掛けると、巨大レイヤーで
         // crop の位置が元の矩形とずれる
@@ -428,11 +434,11 @@ const LAYER_GUARD: f64 = (1u64 << 29) as f64;
 /// レイヤー全体 `full_w x full_h` のうち、描画バッファ(フレーム)が受け持つ部分矩形。
 /// バッファの画素 (0, 0) はレイヤー座標 (x0, y0) に対応する。
 #[derive(Debug, Clone, Copy)]
-struct LayerRegion {
-    full_w: u32,
-    full_h: u32,
-    x0: u32,
-    y0: u32,
+pub(crate) struct LayerRegion {
+    pub full_w: u32,
+    pub full_h: u32,
+    pub x0: u32,
+    pub y0: u32,
 }
 
 impl LayerRegion {

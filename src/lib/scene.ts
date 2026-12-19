@@ -92,11 +92,32 @@ export const filterDefaults = {
   color_correction: { type: "color_correction", brightness: 0, contrast: 0, saturation: 0, gamma: 1 },
   sharpen: { type: "sharpen", amount: 0.5 },
   flip: { type: "flip", horizontal: false, vertical: false },
+  luma_key: { type: "luma_key", luma_min: 0, luma_max: 1, luma_min_smooth: 0, luma_max_smooth: 0 },
+  color_key: { type: "color_key", key_color: [0, 177, 64], similarity: 0.1, smoothness: 0.1 },
+  color_grade: { type: "color_grade", preset: "sepia", intensity: 1 },
+  scroll: { type: "scroll", offset_x: 0, offset_y: 0 },
+  vignette: { type: "vignette", strength: 0.5, softness: 0.5 },
 } satisfies Record<LayerFilterKind["type"], LayerFilterKind>;
 
 function sanitizeFilter(k: LayerFilterKind): LayerFilterKind {
   const limit = (v: number, fallback: number, min = 0, max = 1) => clamp(finiteOr(v, fallback), min, max);
   switch (k.type) {
+    case "luma_key": {
+      const min = limit(k.luma_min, 0);
+      return { type: k.type, luma_min: min, luma_max: limit(k.luma_max, 1, min),
+        luma_min_smooth: limit(k.luma_min_smooth, 0), luma_max_smooth: limit(k.luma_max_smooth, 0) };
+    }
+    case "color_key": {
+      const byte = (i: number) => Math.round(limit(k.key_color[i]!, filterDefaults.color_key.key_color[i]!, 0, 255));
+      return { type: k.type, key_color: [byte(0), byte(1), byte(2)],
+        similarity: limit(k.similarity, 0.1), smoothness: limit(k.smoothness, 0.1) };
+    }
+    case "color_grade":
+      return { ...k, intensity: limit(k.intensity, 1) };
+    case "scroll":
+      return { type: k.type, offset_x: limit(k.offset_x, 0, -1), offset_y: limit(k.offset_y, 0, -1) };
+    case "vignette":
+      return { type: k.type, strength: limit(k.strength, 0.5), softness: limit(k.softness, 0.5) };
     case "chroma_key": {
       const d = filterDefaults.chroma_key;
       return {
@@ -159,6 +180,16 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
     if (next) rest[key] = next;
     else delete rest[key];
   }
+  for (const [key, fallback, min, max] of [
+    ["pre_gain_db", 0, -30, 30], ["high_pass_hz", 0, 20, 500], ["low_pass_hz", 0, 1000, 20000],
+    ["expander_threshold_db", -80, -80, 0], ["expander_ratio", 1, 1, 10], ["noise_suppression", 0, 0, 1],
+  ] as const) {
+    const value = finiteOr(source[key] ?? fallback, fallback);
+    const next = key.endsWith("_hz") && value <= 0 ? 0 : clamp(value, min, max);
+    if (next === fallback) delete rest[key];
+    else rest[key] = next;
+  }
+  if (source.invert_polarity !== true) delete rest.invert_polarity;
   if (source.mono_downmix !== true) delete rest.mono_downmix;
   // model.rs の sanitize と同じく、空になった指定は項目ごと落とす
   const spec = device_spec?.replace(/\p{Cc}/gu, "").trim();

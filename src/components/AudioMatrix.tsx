@@ -180,6 +180,9 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
   const patch = (changes: Partial<AudioSourceConfig>) => useStudio.getState().patchAudio(source.id, changes);
   const pan = source.balance ?? 0;
   const offset = source.sync_offset_ms ?? 0;
+  const threshold = source.expander_threshold_db ?? -80;
+  const ratio = source.expander_ratio ?? 1;
+  const suppression = source.noise_suppression ?? 0;
   return (
     <Disclosure title="詳細 DSP / 同期" status={<span className="num text-muted">{offset} ms</span>}>
       <div className="space-y-2">
@@ -195,6 +198,31 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
             onChange={(e) => patch({ mono_downmix: e.target.checked })} />
           モノラルにダウンミックス
         </label>
+        <h4 className="heading border-t border-line pt-2">入力フィルター</h4>
+        <Slider label="ゲイン" min={-30} max={30} step={0.5} value={source.pre_gain_db ?? 0}
+          display={`${(source.pre_gain_db ?? 0).toFixed(1)} dB`} onChange={(pre_gain_db) => patch({ pre_gain_db })} />
+        <label className="flex min-h-7 items-center gap-2">
+          <input type="checkbox" checked={source.invert_polarity ?? false}
+            onChange={(e) => patch({ invert_polarity: e.target.checked })} />
+          極性反転
+        </label>
+        {([["high_pass_hz", "ハイパス", 20, 500, 5], ["low_pass_hz", "ローパス", 1000, 20000, 100]] as const)
+          .map(([key, label, min, max, step]) => {
+            const hz = source[key] ?? 0;
+            return <Slider key={key} label={label} min={min - step} max={max} step={step} value={hz || min - step}
+              display={hz ? `${hz} Hz` : "OFF"}
+              onChange={(value) => patch({ [key]: value < min ? 0 : value })} />;
+          })}
+        <Slider label="ノイズ抑制" min={0} max={1} step={0.01} value={suppression}
+          display={suppression ? `${Math.round(suppression * 100)}%` : "OFF"}
+          onChange={(noise_suppression) => patch({ noise_suppression })} />
+        <h4 className="heading border-t border-line pt-2">エキスパンダー</h4>
+        <Slider label="エキスパンダーの閾値" min={-80} max={0} value={threshold}
+          display={threshold === -80 ? "OFF" : `${threshold} dB`}
+          onChange={(expander_threshold_db) => patch({ expander_threshold_db })} />
+        <Slider label="エキスパンダーの比率" min={1} max={10} step={0.1} value={ratio}
+          display={ratio === 1 ? "OFF" : `${ratio.toFixed(1)}:1`}
+          onChange={(expander_ratio) => patch({ expander_ratio })} />
         <div className="flex items-center justify-between border-t border-line pt-2">
           <h4 className="heading">3 バンド EQ</h4>
           <button type="button" className="btn btn-quiet" onClick={() =>

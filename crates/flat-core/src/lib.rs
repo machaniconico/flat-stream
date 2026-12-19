@@ -23,6 +23,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_presets_reproduce_identical_json_bytes() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/test/fixtures/rust-core.json"
+        )).unwrap();
+        for kind in PresetKind::all() {
+            let old: Project = serde_json::from_value(fixture["presets"][kind.as_str()].clone()).unwrap();
+            let json = Project::from_preset(kind).to_json().unwrap();
+            assert_eq!(old.to_json().unwrap().as_bytes(), json.as_bytes());
+        }
+    }
+
+    #[test]
+    fn obs_filters_sanitize_and_round_trip() {
+        use LayerFilterKind::*;
+        let mut layer: Layer = serde_json::from_str(r#"{
+            "id":"a","name":"A","kind":{"kind":"camera","device_id":"cam"},
+            "filters":[
+                {"id":"a","kind":{"type":"luma_key","luma_min":0.4,"luma_max":-1,"luma_min_smooth":2}},
+                {"id":"b","kind":{"type":"color_key","key_color":[1,2,3],"similarity":-1,"smoothness":2}},
+                {"id":"c","kind":{"type":"color_grade","preset":"cool","intensity":2}},
+                {"id":"d","kind":{"type":"scroll","offset_x":-2,"offset_y":2}},
+                {"id":"e","kind":{"type":"vignette","strength":-1,"softness":2}}
+            ]
+        }"#).unwrap();
+        if let LumaKey { luma_max_smooth, .. } = &mut layer.filters[0].kind {
+            *luma_max_smooth = f32::NAN;
+        }
+        layer.sanitize();
+        assert_eq!(layer.filters[0].kind, LumaKey { luma_min: 0.4, luma_max: 0.4, luma_min_smooth: 1., luma_max_smooth: 0. });
+        assert_eq!(layer.filters[1].kind, ColorKey { key_color: [1,2,3], similarity: 0., smoothness: 1. });
+        assert_eq!(layer.filters[2].kind, ColorGrade { preset: ColorGradePreset::Cool, intensity: 1. });
+        assert_eq!(layer.filters[3].kind, Scroll { offset_x: -1., offset_y: 1. });
+        assert_eq!(layer.filters[4].kind, Vignette { strength: 0., softness: 1. });
+        assert_eq!(serde_json::from_str::<Layer>(&serde_json::to_string(&layer).unwrap()).unwrap(), layer);
+    }
+
+    #[test]
+    fn obs_audio_defaults_ranges_and_round_trip() {
+        let mut source = AudioSourceConfig::new("a", "A");
+        let legacy = serde_json::to_string(&source).unwrap();
+        for field in ["pre_gain_db", "invert_polarity", "high_pass_hz", "low_pass_hz",
+                      "expander_threshold_db", "expander_ratio", "noise_suppression"] {
+            assert!(!legacy.contains(field));
+        }
+        assert_eq!(serde_json::from_str::<AudioSourceConfig>(&legacy).unwrap(), source);
+        source.pre_gain_db = f32::NAN;
+        source.high_pass_hz = f32::INFINITY;
+        source.low_pass_hz = -1.;
+        source.expander_threshold_db = f32::NAN;
+        source.expander_ratio = f32::INFINITY;
+        source.noise_suppression = -1.;
+        source.sanitize();
+        assert_eq!(serde_json::to_string(&source).unwrap(), legacy);
+        source.pre_gain_db = 99.;
+        source.invert_polarity = true;
+        source.high_pass_hz = 1.;
+        source.low_pass_hz = 24000.;
+        source.expander_threshold_db = 10.;
+        source.expander_ratio = 12.;
+        source.noise_suppression = 2.;
+        source.sanitize();
+        assert_eq!([source.pre_gain_db, source.high_pass_hz, source.low_pass_hz], [30., 20., 20000.]);
+        assert_eq!([source.expander_threshold_db, source.expander_ratio, source.noise_suppression], [0., 10., 1.]);
+        assert_eq!(serde_json::from_str::<AudioSourceConfig>(&serde_json::to_string(&source).unwrap()).unwrap(), source);
+    }
+
+    #[test]
     fn frontend_fixture_matches_serialized_presets() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../src/test/fixtures/rust-core.json"

@@ -10,7 +10,7 @@ import {
   type SubtitleDisplay,
 } from "./scene";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
-import { filterPixels } from "./filters";
+import { filterPixels, sourceWindow } from "./filters";
 import type { Keystroke, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
@@ -384,17 +384,26 @@ function drawLayer(
           roundedPath(ctx, visible, t.corner_radius * scale);
           ctx.clip();
         }
-        for (const { kind } of filters ?? []) {
-          if (kind.type !== "flip") continue;
-          const { horizontal: h, vertical: v } = kind;
-          off.translate?.(h ? local.x * 2 + local.width : 0, v ? local.y * 2 + local.height : 0);
-          off.scale?.(h ? -1 : 1, v ? -1 : 1);
+        const region = sourceWindow(local, area.width, area.height, filters ?? []);
+        const { x, y, fullW, fullH, dx, dy, signX, signY } = region;
+        const bounds = { ...canvas, x: canvas.x - ix, y: canvas.y - iy };
+        // At most four tiles, regardless of the original layer size.
+        for (const tx of x + area.width > fullW ? [dx, dx + fullW] : [dx]) {
+          for (const ty of y + area.height > fullH ? [dy, dy + fullH] : [dy]) {
+            off.save();
+            if (tx || ty) off.translate(tx, ty);
+            if (signX < 0 || signY < 0) {
+              off.translate?.(signX < 0 ? local.x * 2 + local.width : 0, signY < 0 ? local.y * 2 + local.height : 0);
+              off.scale?.(signX, signY);
+            }
+            paint(off, local, bounds);
+            off.restore();
+          }
         }
-        paint(off, local, { ...canvas, x: canvas.x - ix, y: canvas.y - iy });
         if (filters?.some((f) => f.kind.type !== "flip") && off.getImageData && off.putImageData) {
           const image = off.getImageData(0, 0, area.width, area.height);
           if (image?.data?.length === area.width * area.height * 4) {
-            filterPixels(image.data, area.width, filters);
+            filterPixels(image.data, area.width, filters, region);
             off.putImageData(image, 0, 0);
           }
         }

@@ -1,0 +1,138 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, it } from "vitest";
+import { AudioMatrix } from "../components/AudioMatrix";
+import { Inspector } from "../components/Inspector";
+import { createBrowserApi } from "../lib/browserEngine";
+import { filterPixels, sourceWindow } from "../lib/filters";
+import { parseProject } from "../lib/projectJson";
+import { filterDefaults } from "../lib/scene";
+import type { LayerFilterKind } from "../lib/types";
+import { currentSlide, flushWrites, resetStudio, useStudio } from "../store/studio";
+
+function pixels(values: number[], width: number, ...kinds: LayerFilterKind[]) {
+  const data = new Uint8ClampedArray(values);
+  filterPixels(data, width, kinds.map((kind, i) => ({ id: String(i), enabled: true, kind })));
+  return Array.from(data);
+}
+
+it("ルマキーは両端の輝度で元のアルファを滑らかに下げる", () => {
+  const row = [0, 64, 128, 191, 255].flatMap((x) => [x, x, x, 180]);
+  const result = pixels(row, 5, { type: "luma_key", luma_min: 0.2, luma_max: 0.8,
+    luma_min_smooth: 0.1, luma_max_smooth: 0.1 });
+  expect(result.filter((_, i) => i % 4 === 3)).toEqual([0, 93, 180, 93, 0]);
+  expect(pixels(row, 5, filterDefaults.luma_key)).toEqual(row);
+});
+
+it("カラーキーはRGB距離に応じて半透明にする", () => {
+  const row = [0, 51, 255].flatMap((x) => [x, x, x, 100]);
+  const result = pixels(row, 3, { type: "color_key", key_color: [0, 0, 0], similarity: 0.1, smoothness: 0.2 });
+  expect([result[3], result[7], result[11]]).toEqual([0, 50, 100]);
+});
+
+it("グレーディングは指定した割合で混ぜ、アルファを保つ", () => {
+  expect(pixels([255, 0, 0, 77], 1, { type: "color_grade", preset: "mono", intensity: 0.5 }))
+    .toEqual([155, 27, 27, 77]);
+});
+
+it("スクロールは両軸を折り返し、後続のCanvas反転を考慮する", () => {
+  const row = Array.from({ length: 24 }, (_, i) => i);
+  const scroll = { ...filterDefaults.scroll, offset_x: -0.33, offset_y: 0.5 };
+  expect(pixels(row, 3, scroll).slice(0, 12)).toEqual([16,17,18,19,20,21,22,23,12,13,14,15]);
+  expect(pixels(row, 3, scroll, { ...filterDefaults.flip, horizontal: true }).slice(0, 4)).toEqual([20,21,22,23]);
+});
+
+it("ビネットは中心とアルファを保つ", () => {
+  const result = pixels(Array(25).fill([100, 100, 100, 80]).flat(), 5,
+    { type: "vignette", strength: 1, softness: 0.4 });
+  expect(result.slice(0, 4)).toEqual([0, 0, 0, 80]);
+  expect(result.slice(8, 12)).toEqual([50, 50, 50, 80]);
+  expect(result.slice(48, 52)).toEqual([100, 100, 100, 80]);
+});
+
+const state = useStudio.getState;
+const change = (control: HTMLElement, value: string) => fireEvent.change(control, { target: { value } });
+
+it("Inspector で5種類を追加・編集してJSONに保存できる", async () => {
+  await resetStudio(createBrowserApi());
+  await state().addLayer("text");
+  const id = state().selectedLayerId;
+  render(<Inspector />);
+  const panel = within(screen.getByRole("region", { name: "フィルタ" }));
+  for (const name of ["ルマキー", "カラーキー", "カラーグレーディング", "スクロール", "ビネット"]) {
+    fireEvent.click(panel.getByRole("button", { name }));
+  }
+  change(panel.getByLabelText("輝度の下限"), "0.3");
+  change(panel.getByLabelText("キー色"), "#112233");
+  change(panel.getByRole("combobox", { name: "色調プリセット" }), "cinema");
+  change(panel.getByLabelText("水平オフセット"), "-0.2");
+  change(panel.getByLabelText("柔らかさ"), "0.7");
+  await flushWrites();
+  const project = parseProject(JSON.stringify(await state().api.getProject()));
+  const layer = project.slides.find((s) => s.id === currentSlide(state())!.id)!.layers.find((l) => l.id === id)!;
+  expect(layer.filters?.map((f) => f.kind)).toMatchObject([
+    { type: "luma_key", luma_min: 0.3 }, { type: "color_key", key_color: [17, 34, 51] },
+    { type: "color_grade", preset: "cinema" }, { type: "scroll", offset_x: -0.2 },
+    { type: "vignette", softness: 0.7 },
+  ]);
+});
+
+it("AudioMatrix の詳細で入力フィルターを設定しキーボードで極性を切り替える", async () => {
+  await resetStudio(createBrowserApi());
+  const user = userEvent.setup();
+  render(<AudioMatrix />);
+  const panel = within(screen.getByRole("listitem", { name: state().project.audio_sources[0]!.name }));
+  fireEvent.click(panel.getByRole("button", { name: "詳細 DSP / 同期" }));
+  panel.getByLabelText("極性反転").focus();
+  await user.keyboard(" ");
+  for (const [label, value] of Object.entries({
+    "ゲイン": "6", "ハイパス": "80", "ローパス": "8000",
+    "エキスパンダーの閾値": "-30", "エキスパンダーの比率": "3", "ノイズ抑制": "0.6",
+  })) change(panel.getByLabelText(label), value);
+  await flushWrites();
+  expect(parseProject(JSON.stringify(await state().api.getProject())).audio_sources[0]).toMatchObject({
+    pre_gain_db: 6, invert_polarity: true, high_pass_hz: 80, low_pass_hz: 8000,
+    expander_threshold_db: -30, expander_ratio: 3, noise_suppression: 0.6,
+  });
+});
+
+it("既定値を省き音声パラメータを安全範囲に収める", () => {
+  const source = (values: object) => parseProject(JSON.stringify({ audio_sources: [{ id: "a", name: "A", ...values }] })).audio_sources[0];
+  expect(source({ pre_gain_db: 0, invert_polarity: false, high_pass_hz: 0, low_pass_hz: 0,
+    expander_threshold_db: -80, expander_ratio: 1, noise_suppression: 0 })).toEqual(source({}));
+  expect(source({ high_pass_hz: 1, low_pass_hz: 30000, pre_gain_db: -50, expander_ratio: 20, noise_suppression: 3 }))
+    .toMatchObject({ high_pass_hz: 20, low_pass_hz: 20000, pre_gain_db: -30, expander_ratio: 10, noise_suppression: 1 });
+});
+
+it("画面外の部分を含むレイヤーのスクロールとビネットは全体座標を使う", () => {
+  const filters = [
+    { id: "v", enabled: true, kind: { ...filterDefaults.vignette, softness: 0.9 } },
+    { id: "s", enabled: true, kind: { ...filterDefaults.scroll, offset_x: 0.4 } },
+  ];
+  const region = sourceWindow({ x: -1, y: 0, width: 5, height: 1 }, 3, 1, filters);
+  expect(region.x).toBe(4);
+  const row = [10, 20, 30, 40, 50].flatMap((v) => [v, v, v, 255]);
+  const full = new Uint8ClampedArray(row);
+  const part = new Uint8ClampedArray([...row.slice(16), ...row.slice(0, 8)]);
+  filterPixels(full, 5, filters);
+  filterPixels(part, 3, filters, region);
+  expect(part).toEqual(full.slice(4, 16));
+});
+
+it("目隠しを選択した場合はキー合成を追加できない", async () => {
+  await resetStudio(createBrowserApi());
+  await state().addLayer("privacy");
+  render(<Inspector />);
+  expect(screen.queryByRole("region", { name: "フィルタ" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "カラーキー" })).not.toBeInTheDocument();
+});
+
+it("不正なRGB配列と未知の色調を読み込まない", async () => {
+  await resetStudio(createBrowserApi());
+  const project = structuredClone(state().project);
+  const layer = project.slides[0]!.layers[0]!;
+  layer.filters = [{ id: "k", enabled: true, kind: { ...filterDefaults.color_key, key_color: [256, 0, 0] } }];
+  expect(() => parseProject(JSON.stringify(project))).toThrow(/key_color/);
+  layer.filters = [{ id: "g", enabled: true, kind: filterDefaults.color_grade }];
+  expect(() => parseProject(JSON.stringify(project).replace('"sepia"', '"unknown"'))).toThrow(/preset/);
+});

@@ -1,24 +1,177 @@
-use crate::Frame;
-use flat_core::{parse_color, LayerFilter, LayerFilterKind};
+use crate::{renderer::LayerRegion, Frame};
+use flat_core::{parse_color, ColorGradePreset, LayerFilter, LayerFilterKind};
 
-pub fn flips(filters: &[LayerFilter]) -> (bool, bool) {
-    let (mut x, mut y) = (false, false);
-    for filter in filters.iter().filter(|f| f.enabled) {
-        if let LayerFilterKind::Flip {
-            horizontal,
-            vertical,
-        } = filter.kind
-        {
-            x ^= horizontal;
-            y ^= vertical;
-        }
-    }
-    (x, y)
+fn shift(offset: f32, size: u32) -> u32 {
+    ((offset * size as f32).round() as i64).rem_euclid(size as i64) as u32
 }
 
-pub fn apply(frame: &mut Frame, filters: &[LayerFilter]) {
+impl LayerRegion {
+    // On clipped axes move the sample window, never allocate the offscreen layer.
+    // Walking backward gives the source window; walking forward gives the
+    // coordinates of each intermediate image (e.g. vignette before a scroll).
+    fn transform(&mut self, kind: &LayerFilterKind, w: u32, h: u32, reverse: bool) {
+        let translate = |start: u32, size: u32, offset: f32| {
+            let dx = shift(offset, size);
+            (start + if reverse { size - dx } else { dx }) % size
+        };
+        match *kind {
+            LayerFilterKind::Flip {
+                horizontal,
+                vertical,
+            } => {
+                if horizontal {
+                    self.x0 = (2 * self.full_w - w - self.x0) % self.full_w;
+                }
+                if vertical {
+                    self.y0 = (2 * self.full_h - h - self.y0) % self.full_h;
+                }
+            }
+            LayerFilterKind::Scroll { offset_x, offset_y } => {
+                if w < self.full_w {
+                    self.x0 = translate(self.x0, self.full_w, offset_x);
+                }
+                if h < self.full_h {
+                    self.y0 = translate(self.y0, self.full_h, offset_y);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn source_window(mut self, filters: &[LayerFilter], w: u32, h: u32) -> Self {
+        for f in filters.iter().rev().filter(|f| f.enabled) {
+            self.transform(&f.kind, w, h, true);
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+fn apply(frame: &mut Frame, filters: &[LayerFilter]) {
+    apply_region(
+        frame,
+        filters,
+        LayerRegion {
+            full_w: frame.width,
+            full_h: frame.height,
+            x0: 0,
+            y0: 0,
+        },
+    );
+}
+
+pub fn apply_region(frame: &mut Frame, filters: &[LayerFilter], mut region: LayerRegion) {
+    if frame.data.is_empty() {
+        return;
+    }
     for filter in filters.iter().filter(|f| f.enabled) {
+        region.transform(&filter.kind, frame.width, frame.height, false);
         match &filter.kind {
+            LayerFilterKind::LumaKey {
+                luma_min,
+                luma_max,
+                luma_min_smooth,
+                luma_max_smooth,
+            } => {
+                for p in frame.data.chunks_exact_mut(4) {
+                    let y = (luma(p[0] as f32, p[1] as f32, p[2] as f32) / 255.).min(1.);
+                    let mask =
+                        ramp(y - luma_min, *luma_min_smooth) * ramp(luma_max - y, *luma_max_smooth);
+                    p[3] = (p[3] as f32 * mask).round() as u8;
+                }
+            }
+            LayerFilterKind::ColorKey {
+                key_color,
+                similarity,
+                smoothness,
+            } => {
+                for p in frame.data.chunks_exact_mut(4) {
+                    let dr = p[0] as f32 - key_color[0] as f32;
+                    let dg = p[1] as f32 - key_color[1] as f32;
+                    let db = p[2] as f32 - key_color[2] as f32;
+                    let d =
+                        ((dr * dr + dg * dg + db * db) / (3. * 255. * 255.)).sqrt() - similarity;
+                    p[3] = if d <= 0. {
+                        0
+                    } else {
+                        (p[3] as f32 * ramp(d, *smoothness)).round() as u8
+                    };
+                }
+            }
+            LayerFilterKind::ColorGrade { preset, intensity } => {
+                let matrix: [[f32; 4]; 3] = match preset {
+                    ColorGradePreset::Sepia => [
+                        [0.393, 0.769, 0.189, 0.0],
+                        [0.349, 0.686, 0.168, 0.0],
+                        [0.272, 0.534, 0.131, 0.0],
+                    ],
+                    ColorGradePreset::Mono => [
+                        [0.2126, 0.7152, 0.0722, 0.0],
+                        [0.2126, 0.7152, 0.0722, 0.0],
+                        [0.2126, 0.7152, 0.0722, 0.0],
+                    ],
+                    ColorGradePreset::Vintage => [
+                        [0.88, 0.08, 0.0, 18.0],
+                        [0.04, 0.84, 0.04, 10.0],
+                        [0.05, 0.05, 0.7, 20.0],
+                    ],
+                    ColorGradePreset::Cinema => [
+                        [1.12, 0.0, 0.0, -14.0],
+                        [0.0, 1.06, 0.0, -5.0],
+                        [0.0, 0.0, 1.04, 9.0],
+                    ],
+                    ColorGradePreset::Warm => [
+                        [1.1, 0.0, 0.0, 6.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.88, 0.0],
+                    ],
+                    ColorGradePreset::Cool => [
+                        [0.88, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.1, 6.0],
+                    ],
+                };
+                for p in frame.data.chunks_exact_mut(4) {
+                    let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                    for (c, [x, y, z, bias]) in p.iter_mut().zip(matrix) {
+                        let graded = (x * r + y * g + z * b + bias).clamp(0., 255.);
+                        *c = (*c as f32 + (graded - *c as f32) * intensity).round() as u8;
+                    }
+                }
+            }
+            LayerFilterKind::Scroll { offset_x, offset_y } => {
+                let stride = frame.width as usize * 4;
+                if frame.height == region.full_h {
+                    frame
+                        .data
+                        .rotate_right(shift(*offset_y, frame.height) as usize * stride);
+                }
+                if frame.width != region.full_w {
+                    continue;
+                }
+                let dx = shift(*offset_x, frame.width) as usize * 4;
+                if dx != 0 {
+                    for row in frame.data.chunks_exact_mut(stride) {
+                        row.rotate_right(dx);
+                    }
+                }
+            }
+            LayerFilterKind::Vignette { strength, softness } => {
+                let w = frame.width as usize;
+                for (i, p) in frame.data.chunks_exact_mut(4).enumerate() {
+                    let x = (2. * ((region.x0 + (i % w) as u32) % region.full_w) as f32 + 1.)
+                        / region.full_w as f32
+                        - 1.;
+                    let y = (2. * ((region.y0 + (i / w) as u32) % region.full_h) as f32 + 1.)
+                        / region.full_h as f32
+                        - 1.;
+                    let gain =
+                        1. - strength * ramp((x * x + y * y).sqrt() - (1. - softness), *softness);
+                    for c in &mut p[..3] {
+                        *c = (*c as f32 * gain).round() as u8;
+                    }
+                }
+            }
             LayerFilterKind::ChromaKey {
                 key_color,
                 similarity,
@@ -86,6 +239,17 @@ pub fn apply(frame: &mut Frame, filters: &[LayerFilter]) {
     }
 }
 
+fn ramp(distance: f32, width: f32) -> f32 {
+    if distance < 0. {
+        return 0.;
+    }
+    if distance >= width {
+        return 1.;
+    }
+    let t = distance / width;
+    t * t * (3. - 2. * t)
+}
+
 fn luma(r: f32, g: f32, b: f32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
@@ -136,6 +300,178 @@ mod tests {
     use crate::{Renderer, SoftwareRenderer};
     use flat_core::{Layer, LayerKind, Slide, Transform, PRIVACY_GROUP};
     use LayerFilterKind::*;
+    #[test]
+    fn privacy_card_ignores_luma_and_rgb_keys() {
+        let mut mask = Layer::new(
+            "mask",
+            "Mask",
+            LayerKind::ColorCard {
+                color: "#000000".into(),
+            },
+        )
+        .with_transform(Transform::new(0., 0., 4., 4.));
+        mask.group_id = Some(PRIVACY_GROUP.into());
+        mask.filters = vec![
+            filter(LumaKey {
+                luma_min: 0.5,
+                luma_max: 1.,
+                luma_min_smooth: 0.,
+                luma_max_smooth: 0.,
+            }),
+            filter(ColorKey {
+                key_color: [0; 3],
+                similarity: 0.,
+                smoothness: 0.,
+            }),
+        ];
+        let mut slide = Slide::new("s", "S").with_layers(vec![mask]);
+        slide.background = "#ff0000".into();
+        let frame = SoftwareRenderer::new().render_slide(&slide, 4, 4).unwrap();
+        assert_eq!(frame.pixel(1, 1), Some([0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn clipped_scroll_and_vignette_match_full_render() {
+        let mut layer = Layer::new(
+            "cam",
+            "Camera",
+            LayerKind::Camera {
+                device_id: "dev".into(),
+            },
+        )
+        .with_transform(Transform::new(0., 0., 6., 4.));
+        layer.filters = vec![
+            filter(Vignette {
+                strength: 0.7,
+                softness: 0.8,
+            }),
+            filter(Scroll {
+                offset_x: -0.5,
+                offset_y: 0.5,
+            }),
+            filter(Flip {
+                horizontal: true,
+                vertical: false,
+            }),
+            filter(Vignette {
+                strength: 0.4,
+                softness: 0.5,
+            }),
+        ];
+        let mut slide = Slide::new("s", "S").with_layers(vec![layer]);
+        let capture =
+            Frame::from_rgba(6, 4, (0..24).flat_map(|x| [x * 10, 64, 32, 255]).collect()).unwrap();
+        let captures = [("dev".into(), capture)].into();
+        let render = |slide: &Slide, size| {
+            SoftwareRenderer::new()
+                .render_canvas(slide, size, size, false, &captures)
+                .unwrap()
+        };
+        let full = render(&slide, (6, 4));
+        slide.layers[0].transform.x = -1.;
+        slide.layers[0].transform.y = -1.;
+        let clipped = render(&slide, (4, 3));
+        for x in 0..4 {
+            for y in 0..3 {
+                assert_eq!(clipped.pixel(x, y), full.pixel(x + 1, y + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn luma_key_softens_both_edges_and_preserves_source_alpha() {
+        let mut frame = Frame::from_rgba(
+            5,
+            1,
+            [0, 64, 128, 191, 255]
+                .into_iter()
+                .flat_map(|x| [x, x, x, 180])
+                .collect(),
+        )
+        .unwrap();
+        apply(
+            &mut frame,
+            &[filter(LumaKey {
+                luma_min: 0.2,
+                luma_max: 0.8,
+                luma_min_smooth: 0.1,
+                luma_max_smooth: 0.1,
+            })],
+        );
+        assert_eq!(
+            frame
+                .data
+                .iter()
+                .skip(3)
+                .step_by(4)
+                .copied()
+                .collect::<Vec<_>>(),
+            [0, 93, 180, 93, 0]
+        );
+    }
+
+    #[test]
+    fn color_key_uses_rgb_distance() {
+        let mut frame = Frame::from_rgba(
+            3,
+            1,
+            vec![0, 0, 0, 100, 51, 51, 51, 100, 255, 255, 255, 100],
+        )
+        .unwrap();
+        apply(
+            &mut frame,
+            &[filter(ColorKey {
+                key_color: [0; 3],
+                similarity: 0.1,
+                smoothness: 0.2,
+            })],
+        );
+        assert_eq!([frame.data[3], frame.data[7], frame.data[11]], [0, 50, 100]);
+    }
+
+    #[test]
+    fn grade_blends_with_original() {
+        let mut frame = Frame::filled(1, 1, [255, 0, 0, 77]);
+        apply(
+            &mut frame,
+            &[filter(ColorGrade {
+                preset: ColorGradePreset::Mono,
+                intensity: 0.5,
+            })],
+        );
+        assert_eq!(frame.data, [155, 27, 27, 77]);
+    }
+
+    #[test]
+    fn scroll_wraps_both_axes_including_alpha() {
+        let mut frame = Frame::from_rgba(3, 2, (0..24).collect()).unwrap();
+        apply(
+            &mut frame,
+            &[filter(Scroll {
+                offset_x: -0.33,
+                offset_y: 0.5,
+            })],
+        );
+        assert_eq!(
+            &frame.data[..12],
+            &[16, 17, 18, 19, 20, 21, 22, 23, 12, 13, 14, 15]
+        );
+    }
+
+    #[test]
+    fn vignette_darkens_edges_only() {
+        let mut frame = Frame::filled(5, 5, [100, 100, 100, 80]);
+        apply(
+            &mut frame,
+            &[filter(Vignette {
+                strength: 1.,
+                softness: 0.4,
+            })],
+        );
+        assert_eq!(frame.pixel(0, 0), Some([0, 0, 0, 80]));
+        assert_eq!(frame.pixel(2, 0), Some([50, 50, 50, 80]));
+        assert_eq!(frame.pixel(2, 2), Some([100, 100, 100, 80]));
+    }
 
     fn filter(kind: LayerFilterKind) -> LayerFilter {
         LayerFilter {

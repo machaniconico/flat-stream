@@ -1,4 +1,4 @@
-use flat_core::DspPreset;
+use flat_core::{finite_or, sanitize_cutoff, DspPreset};
 use serde::Serialize;
 
 pub const SILENCE_DB: f32 = -120.0;
@@ -178,6 +178,8 @@ impl DelayLine {
 
 #[derive(Debug, Clone, Copy)]
 enum Band {
+    HighPass(f32),
+    LowPass(f32),
     LowShelf,
     Peaking,
     HighShelf,
@@ -194,6 +196,7 @@ impl Biquad {
     // Audio EQ Cookbook, shelf slope S=1 and peaking Q=1.
     fn new(band: Band, db: f32, rate: u32) -> Self {
         let hz: f64 = match band {
+            Band::HighPass(hz) | Band::LowPass(hz) => f64::from(hz),
             Band::LowShelf => 120.0,
             Band::Peaking => 1000.0,
             Band::HighShelf => 6000.0,
@@ -206,6 +209,17 @@ impl Biquad {
         let beta = (2.0 * gain).sqrt() * sin;
         let alpha = sin / 2.0;
         let [b0, b1, b2, a0, a1, a2] = match band {
+            Band::HighPass(_) | Band::LowPass(_) => {
+                // Second order Butterworth, Q = 1/sqrt(2).
+                let sign = if matches!(band, Band::HighPass(_)) {
+                    -1.0
+                } else {
+                    1.0
+                };
+                let b = (1.0 - sign * cos) / 2.0;
+                let a = sin * std::f64::consts::FRAC_1_SQRT_2;
+                [b, sign * 2.0 * b, b, 1.0 + a, -2.0 * cos, 1.0 - a]
+            }
             Band::LowShelf => [
                 gain * (p - m * cos + beta),
                 2.0 * gain * (m - p * cos),
@@ -247,10 +261,68 @@ impl Biquad {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct Dynamics {
+    threshold: f32,
+    slope: f32,
+    suppression: f32,
+    envelope: f32,
+    floor: f32,
+}
+
+impl Dynamics {
+    fn configure(&mut self, config: &flat_core::AudioSourceConfig) {
+        let db = finite_or(config.expander_threshold_db, -80.0).clamp(-80.0, 0.0);
+        self.slope = finite_or(config.expander_ratio, 1.0).clamp(1.0, 10.0) - 1.0;
+        self.threshold = if db > -80.0 && self.slope > 0.0 {
+            db_to_linear(db)
+        } else {
+            0.0
+        };
+        self.suppression = finite_or(config.noise_suppression, 0.0).clamp(0.0, 1.0);
+        if self.suppression == 0.0 {
+            self.floor = 0.0;
+            if self.threshold == 0.0 {
+                self.envelope = 0.0;
+            }
+        }
+    }
+
+    // Link all channels so a quiet side never shifts the stereo image.
+    fn gain(&mut self, frame: &[f32], release: f32, rise: f32) -> f32 {
+        if self.threshold == 0.0 && self.suppression == 0.0 {
+            return 1.0;
+        }
+        let peak = frame
+            .iter()
+            .map(|&x| sanitize_sample(x).abs())
+            .fold(0.0, f32::max);
+        self.envelope = peak.max(self.envelope * release);
+        let mut gain = if self.envelope < self.threshold {
+            (self.envelope / self.threshold).powf(self.slope)
+        } else {
+            1.0
+        };
+        if self.suppression > 0.0 {
+            // Track falling levels quickly and rising levels slowly. Cap the
+            // estimate at -34 dBFS so sustained speech cannot become the floor.
+            let target = self.envelope.min(0.02);
+            let coeff = if target < self.floor { release } else { rise };
+            self.floor += (target - self.floor) * (1.0 - coeff);
+            let noise = (2.0 * self.floor / self.envelope.max(1e-6) - 0.5).clamp(0.0, 1.0);
+            gain *= 1.0 - 0.95 * self.suppression * noise;
+        }
+        gain
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DspChain {
     delay: DelayLine,
     gains: [f32; 3],
+    cutoffs: [f32; 2],
+    channels: usize,
+    dynamics: Dynamics,
     filters: Vec<Biquad>,
     sample_rate: u32,
     gate_env: f32,
@@ -269,6 +341,9 @@ impl DspChain {
             sample_rate: sample_rate.max(1),
             delay: DelayLine::default(),
             gains: [0.0; 3],
+            cutoffs: [0.0; 2],
+            channels: 1,
+            dynamics: Dynamics::default(),
             filters: Vec::new(),
             gate_env: 0.0,
             comp_env: 0.0,
@@ -280,11 +355,7 @@ impl DspChain {
     }
 
     pub fn reset(&mut self) {
-        self.delay = DelayLine::default();
-        self.filters.clear();
-        self.gains = [0.0; 3];
-        self.gate_env = 0.0;
-        self.comp_env = 0.0;
+        *self = Self::new(self.sample_rate);
     }
 
     pub(crate) fn prepare(
@@ -304,18 +375,44 @@ impl DspChain {
                 0.0
             }
         });
-        if gains != self.gains {
+        let cutoffs = [
+            sanitize_cutoff(config.high_pass_hz, 20.0, 500.0),
+            sanitize_cutoff(config.low_pass_hz, 1000.0, 20000.0),
+        ];
+        self.dynamics.configure(config);
+        if gains != self.gains || self.cutoffs != cutoffs || channels != self.channels {
+            self.channels = channels;
+            self.cutoffs = cutoffs;
             self.gains = gains;
             self.filters.clear();
-            for (band, db) in [Band::LowShelf, Band::Peaking, Band::HighShelf].into_iter().zip(gains) {
+            if cutoffs[0] > 0.0 {
+                self.filters.push(Biquad::new(
+                    Band::HighPass(cutoffs[0]),
+                    0.0,
+                    self.sample_rate,
+                ));
+            }
+            if cutoffs[1] > 0.0 {
+                self.filters.push(Biquad::new(
+                    Band::LowPass(cutoffs[1]),
+                    0.0,
+                    self.sample_rate,
+                ));
+            }
+            for (band, db) in [Band::LowShelf, Band::Peaking, Band::HighShelf]
+                .into_iter()
+                .zip(gains)
+            {
                 if db != 0.0 {
                     self.filters.push(Biquad::new(band, db, self.sample_rate));
                 }
             }
         }
-        if !self.filters.is_empty() {
+        let pre = db_to_linear(finite_or(config.pre_gain_db, 0.0).clamp(-30.0, 30.0))
+            * if config.invert_polarity { -1.0 } else { 1.0 };
+        if pre != 1.0 || !self.filters.is_empty() {
             for (index, sample) in samples.iter_mut().enumerate() {
-                let mut x = f64::from(sanitize_sample(*sample));
+                let mut x = f64::from(sanitize_sample(*sample) * pre);
                 for filter in &mut self.filters {
                     x = filter.tick(x, index % channels);
                 }
@@ -342,47 +439,48 @@ impl DspChain {
         let comp_release = release_coeff(0.08, self.sample_rate);
 
         let mut out = Vec::with_capacity(samples.len());
-        for sample in samples {
-            let x = if sample.is_finite() {
-                sample.clamp(-8.0, 8.0)
-            } else {
-                0.0
-            };
-            let abs = x.abs();
-            if abs > self.gate_env {
-                self.gate_env += (abs - self.gate_env) * 0.5;
-            } else {
-                self.gate_env *= gate_release;
-            }
-            let gate_gain = if params.gate_enabled && self.gate_env < gate_threshold {
-                0.0
-            } else {
-                1.0
-            };
-            let gated = x * gate_gain;
-
-            let gated_abs = gated.abs();
-            if gated_abs > self.comp_env {
-                self.comp_env += (gated_abs - self.comp_env) * 0.25;
-            } else {
-                self.comp_env *= comp_release;
-            }
-
-            let mut y = gated;
-            if params.comp_enabled {
-                let env_db = linear_to_db(self.comp_env);
-                if env_db > params.comp_threshold_db {
-                    let reduction =
-                        (env_db - params.comp_threshold_db) * (1.0 - 1.0 / params.comp_ratio);
-                    y *= db_to_linear(-reduction + params.makeup_db);
+        let release = release_coeff(0.05, self.sample_rate);
+        let rise = release_coeff(0.25, self.sample_rate);
+        for frame in samples.chunks(self.channels) {
+            let gain = self.dynamics.gain(frame, release, rise);
+            for &sample in frame {
+                let x = sanitize_sample(sample) * gain;
+                let abs = x.abs();
+                if abs > self.gate_env {
+                    self.gate_env += (abs - self.gate_env) * 0.5;
                 } else {
-                    y *= db_to_linear(params.makeup_db);
+                    self.gate_env *= gate_release;
                 }
+                let gate_gain = if params.gate_enabled && self.gate_env < gate_threshold {
+                    0.0
+                } else {
+                    1.0
+                };
+                let gated = x * gate_gain;
+
+                let gated_abs = gated.abs();
+                if gated_abs > self.comp_env {
+                    self.comp_env += (gated_abs - self.comp_env) * 0.25;
+                } else {
+                    self.comp_env *= comp_release;
+                }
+
+                let mut y = gated;
+                if params.comp_enabled {
+                    let env_db = linear_to_db(self.comp_env);
+                    if env_db > params.comp_threshold_db {
+                        let reduction =
+                            (env_db - params.comp_threshold_db) * (1.0 - 1.0 / params.comp_ratio);
+                        y *= db_to_linear(-reduction + params.makeup_db);
+                    } else {
+                        y *= db_to_linear(params.makeup_db);
+                    }
+                }
+                if limiter_enabled {
+                    y = soft_limit_sample(y);
+                }
+                out.push(sanitize_sample(y).clamp(-8.0, 8.0));
             }
-            if limiter_enabled {
-                y = soft_limit_sample(y);
-            }
-            out.push(sanitize_sample(y).clamp(-8.0, 8.0));
         }
         out
     }
@@ -391,4 +489,102 @@ impl DspChain {
 fn release_coeff(time_secs: f32, sample_rate: u32) -> f32 {
     let sr = sample_rate.max(1) as f32;
     (-1.0 / (time_secs.max(0.0001) * sr)).exp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flat_core::AudioSourceConfig;
+
+    fn run(config: AudioSourceConfig, mut samples: Vec<f32>) -> Vec<f32> {
+        let mut chain = DspChain::default();
+        chain.prepare(&mut samples, &config, 1);
+        chain.process(&samples, DspPreset::Off, -50., false)
+    }
+
+    #[test]
+    fn pre_gain_and_invert_polarity() {
+        let mut cfg = AudioSourceConfig::default();
+        let input = vec![0.125, -0.25];
+        assert_eq!(run(cfg.clone(), input.clone()), input);
+        cfg.invert_polarity = true;
+        assert_eq!(run(cfg.clone(), input.clone()), [-0.125, 0.25]);
+        cfg.pre_gain_db = 6.;
+        assert!((run(cfg, input)[1] - 0.498816).abs() < 1e-5);
+    }
+
+    fn tone(hz: f32) -> Vec<f32> {
+        (0..4800)
+            .map(|i| (std::f32::consts::TAU * hz * i as f32 / 48000.).cos())
+            .collect()
+    }
+
+    #[test]
+    fn high_pass_rejects_dc_and_bass() {
+        let cfg = AudioSourceConfig {
+            high_pass_hz: 200.,
+            ..Default::default()
+        };
+        for hz in [0., 20.] {
+            assert!(rms_db(&run(cfg.clone(), tone(hz))[2400..]) < -40.);
+        }
+        assert!(rms_db(&run(cfg, tone(1000.))) > -4.);
+    }
+
+    #[test]
+    fn low_pass_rejects_high_frequencies() {
+        let cfg = AudioSourceConfig {
+            low_pass_hz: 1500.,
+            ..Default::default()
+        };
+        assert!(rms_db(&run(cfg.clone(), tone(12000.))) < -35.);
+        assert!(rms_db(&run(cfg, tone(500.))) > -4.);
+    }
+
+    #[test]
+    fn expander_attenuates_only_below_threshold() {
+        let cfg = AudioSourceConfig {
+            expander_threshold_db: -20.,
+            expander_ratio: 2.,
+            ..Default::default()
+        };
+        let out = run(cfg, vec![0.01, 0.5]);
+        assert!((out[0] - 0.001).abs() < 1e-6);
+        assert_eq!(out[1], 0.5);
+    }
+
+    #[test]
+    fn noise_suppression_learns_background_and_releases_for_voice() {
+        let cfg = AudioSourceConfig {
+            noise_suppression: 1.,
+            ..Default::default()
+        };
+        let mut input = vec![0.005; 48000];
+        input.push(0.3);
+        let out = run(cfg, input);
+        assert!(out[47999] < out[0] * 0.1);
+        assert_eq!(out[48000], 0.3);
+    }
+
+    #[test]
+    fn invalid_samples_and_extreme_cutoffs_remain_finite() {
+        let cfg = AudioSourceConfig {
+            high_pass_hz: 500.,
+            low_pass_hz: 20000.,
+            pre_gain_db: f32::INFINITY,
+            expander_ratio: f32::NAN,
+            noise_suppression: 1.,
+            ..Default::default()
+        };
+        for rate in [0, 8000, 44100, 192000] {
+            let mut chain = DspChain::new(rate);
+            let mut input = [f32::NAN, f32::INFINITY, -f32::MAX, 0.1].repeat(2048);
+            chain.prepare(&mut input, &cfg, 2);
+            assert!(input.iter().all(|x| x.is_finite()));
+            assert!(chain
+                .process(&input, DspPreset::Talk, f32::NAN, true)
+                .iter()
+                .all(|x| x.abs() <= 1.));
+        }
+    }
 }

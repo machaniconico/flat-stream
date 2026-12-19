@@ -2,7 +2,7 @@ import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
 import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
-import { RECORD_FORMATS } from "./types";
+import { RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -128,10 +128,20 @@ export function assertUniqueFilterIds(filters?: LayerFilter[], layerId?: string)
 function parseFilter(raw: Json, where: string): LayerFilter {
   const kind = object(raw.kind, `${where}.kind`);
   const type = oneOf(kind.type, Object.keys(filterDefaults) as LayerFilterKind["type"][], `${where}.kind.type`);
-  const parsed = { ...filterDefaults[type] };
+  const parsed: LayerFilterKind = { ...filterDefaults[type] };
   for (const [key, fallback] of Object.entries(parsed)) {
     if (key === "type") continue;
     const path = `${where}.kind.${key}`;
+    if (parsed.type === "color_key" && key === "key_color") {
+      const rgb = kind[key] === undefined ? parsed.key_color : kind[key];
+      if (!Array.isArray(rgb) || rgb.length !== 3) return fail(`${path} must be an RGB triple`);
+      parsed.key_color = [integer(rgb[0], path, 0, 255), integer(rgb[1], path, 0, 255), integer(rgb[2], path, 0, 255)];
+      continue;
+    }
+    if (parsed.type === "color_grade" && key === "preset") {
+      parsed.preset = oneOf(kind[key], colorGradePresets, path, parsed.preset);
+      continue;
+    }
     const value = typeof fallback === "number" ? num(kind[key], path, fallback)
       : typeof fallback === "boolean" ? bool(kind[key], path, fallback)
       : str(kind[key], path, fallback);
@@ -452,6 +462,13 @@ export function parseProject(json: string): Project {
         sync_offset_ms: integer(s.sync_offset_ms, `${where}.sync_offset_ms`, 0, I32_MAX, -I32_MAX - 1),
         balance: num(s.balance, `${where}.balance`, 0),
         mono_downmix: bool(s.mono_downmix, `${where}.mono_downmix`, false),
+        pre_gain_db: num(s.pre_gain_db, `${where}.pre_gain_db`, 0),
+        invert_polarity: bool(s.invert_polarity, `${where}.invert_polarity`, false),
+        high_pass_hz: num(s.high_pass_hz, `${where}.high_pass_hz`, 0),
+        low_pass_hz: num(s.low_pass_hz, `${where}.low_pass_hz`, 0),
+        expander_threshold_db: num(s.expander_threshold_db, `${where}.expander_threshold_db`, -80),
+        expander_ratio: num(s.expander_ratio, `${where}.expander_ratio`, 1),
+        noise_suppression: num(s.noise_suppression, `${where}.noise_suppression`, 0),
         eq_low_db: num(s.eq_low_db, `${where}.eq_low_db`, 0),
         eq_mid_db: num(s.eq_mid_db, `${where}.eq_mid_db`, 0),
         eq_high_db: num(s.eq_high_db, `${where}.eq_high_db`, 0),

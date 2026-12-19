@@ -372,7 +372,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     const base = source.kind === "microphone" ? -22 : source.kind === "application" ? -18 : -24;
     const wobble =
       Math.sin(t * (5.1 + index * 1.7)) * 5 + Math.sin(t * (1.3 + index * 0.6) + index) * 6;
-    const raw = base + wobble;
+    const input = base + wobble + (source.pre_gain_db ?? 0);
+    const threshold = source.expander_threshold_db ?? -80;
+    const raw = threshold > -80 && input < threshold
+      ? threshold + (input - threshold) * (source.expander_ratio ?? 1) : input;
     if (raw < source.noise_gate_db) return { rms_db: SILENCE_DB, peak_db: SILENCE_DB };
     const rms = clamp(raw + source.gain_db, SILENCE_DB, source.limiter_enabled ? -3 : 6);
     const peak = clamp(rms + 6, SILENCE_DB, source.limiter_enabled ? -1 : 6);

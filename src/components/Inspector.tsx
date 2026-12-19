@@ -2,6 +2,7 @@ import { GuestEditor } from "./Guest";
 import { useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, Frame, MousePointerClick, ShieldCheck } from "lucide-react";
 import { filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
+import { colorGradePresets, type ColorGradePreset } from "../lib/types";
 import type { Layer, LayerFilter, LayerFilterKind, LayerKind, Transform } from "../lib/types";
 import { currentSlide, makeId, useStudio } from "../store/studio";
 import { NumberField, Slider } from "./ui";
@@ -252,7 +253,16 @@ function KindEditor({ layer }: { layer: Layer }) {
   }
 }
 
+const gradeNames: Record<ColorGradePreset, string> = {
+  sepia: "セピア", mono: "モノクロ", vintage: "ヴィンテージ", cinema: "シネマ", warm: "暖色", cool: "寒色",
+};
+
 const filterNames = {
+  luma_key: "ルマキー",
+  color_key: "カラーキー",
+  color_grade: "カラーグレーディング",
+  scroll: "スクロール",
+  vignette: "ビネット",
   chroma_key: "クロマキー",
   color_correction: "色調補正",
   sharpen: "シャープ",
@@ -265,6 +275,45 @@ function FilterControls({ kind, change }: { kind: LayerFilterKind; change: (kind
       display={value.toFixed(2)} onChange={onChange} />
   );
   switch (kind.type) {
+    case "luma_key":
+      return <>
+        {slider("輝度の下限", kind.luma_min, (luma_min) => change({ ...kind, luma_min }), 0, kind.luma_max)}
+        {slider("輝度の上限", kind.luma_max, (luma_max) => change({ ...kind, luma_max }), kind.luma_min)}
+        {slider("下限の滑らかさ", kind.luma_min_smooth, (luma_min_smooth) => change({ ...kind, luma_min_smooth }))}
+        {slider("上限の滑らかさ", kind.luma_max_smooth, (luma_max_smooth) => change({ ...kind, luma_max_smooth }))}
+      </>;
+    case "color_key": {
+      const hex = "#" + kind.key_color.map((v) => v.toString(16).padStart(2, "0")).join("");
+      return <>
+        <ColorInput label="キー色" value={hex} onChange={(value) => {
+          const rgb = parseInt(value.slice(1), 16);
+          change({ ...kind, key_color: [rgb >> 16, (rgb >> 8) & 255, rgb & 255] });
+        }} />
+        {slider("類似度", kind.similarity, (similarity) => change({ ...kind, similarity }))}
+        {slider("滑らかさ", kind.smoothness, (smoothness) => change({ ...kind, smoothness }))}
+      </>;
+    }
+    case "color_grade":
+      return <>
+        <label className="block">
+          <span className="label">色調プリセット</span>
+          <select className="field" value={kind.preset}
+            onChange={(e) => change({ ...kind, preset: e.target.value as ColorGradePreset })}>
+            {colorGradePresets.map((p) => <option key={p} value={p}>{gradeNames[p]}</option>)}
+          </select>
+        </label>
+        {slider("適用量", kind.intensity, (intensity) => change({ ...kind, intensity }))}
+      </>;
+    case "scroll":
+      return <>
+        {slider("水平オフセット", kind.offset_x, (offset_x) => change({ ...kind, offset_x }), -1)}
+        {slider("垂直オフセット", kind.offset_y, (offset_y) => change({ ...kind, offset_y }), -1)}
+      </>;
+    case "vignette":
+      return <>
+        {slider("周辺減光", kind.strength, (strength) => change({ ...kind, strength }))}
+        {slider("柔らかさ", kind.softness, (softness) => change({ ...kind, softness }))}
+      </>;
     case "chroma_key":
       return <>
         <ColorInput label="キー色" value={kind.key_color} onChange={(key_color) => change({ ...kind, key_color })} />
@@ -311,7 +360,7 @@ function FilterEditor({ layer }: { layer: Layer }) {
       <h3 className="heading">フィルタ</h3>
       <div className="grid grid-cols-2 gap-2">
         {Object.values(filterDefaults).map((kind) => (
-          <button key={kind.type} type="button" className="btn"
+          <button key={kind.type} type="button" className={kind.type === "color_grade" ? "btn col-span-2" : "btn"}
             onClick={() => save([...filters, { id: makeId("filter"), enabled: true, kind: { ...kind } }])}>
             <Plus size={14} aria-hidden />{filterNames[kind.type]}
           </button>
