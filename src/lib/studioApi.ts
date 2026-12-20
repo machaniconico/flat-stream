@@ -21,6 +21,7 @@ import type {
   Layer,
   MagicMoveTransition,
   ObsImportResult,
+  UpdateCheckResult, UpdateInstallPlan,
   ObsWsStatus,
   OptimizeGoal,
   OutputOptimization,
@@ -48,6 +49,9 @@ export interface StudioApi {
   stopOsMonitor(): Promise<OsMonitorStatus>;
   getOsMonitorStatus(): Promise<OsMonitorStatus>;
   simulateOsEvent(event: OsEventInput): Promise<OsMonitorStatus>;
+  checkForUpdates?(): Promise<UpdateCheckResult>;
+  prepareUpdateInstall?(version: string): Promise<UpdateInstallPlan>;
+  openUpdatePage?(): Promise<void>;
   startObsWebsocket?(port: number, password: string | null): Promise<ObsWsStatus>;
   stopObsWebsocket?(): Promise<ObsWsStatus>;
   getObsWebsocketStatus?(): Promise<ObsWsStatus>;
@@ -142,6 +146,9 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     stopOsMonitor: () => invoke("stop_os_monitor"),
     getOsMonitorStatus: () => invoke("get_os_monitor_status"),
     simulateOsEvent: (event) => invoke("simulate_os_event", { event }),
+    checkForUpdates: () => invoke("check_for_updates"),
+    prepareUpdateInstall: (version) => invoke("prepare_update_install", { version }),
+    openUpdatePage: () => invoke("open_update_page"),
     startObsWebsocket: (port, password) => invoke("start_obs_websocket", { port, password }),
     stopObsWebsocket: () => invoke("stop_obs_websocket"),
     getObsWebsocketStatus: () => invoke("get_obs_websocket_status"),

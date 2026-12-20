@@ -5,6 +5,7 @@ use crate::{
     os_hooks::{OsMonitorStatus, OsSnapshot},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
     output::{OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport, SystemCapabilities},
+    updater::{UpdateCheckResult, UpdateInstallPlan},
     whisper::{WhisperConfig, WhisperStatus},
 };
 use flat_audio::AudioCaptureTarget;
@@ -26,6 +27,24 @@ async fn blocking<T: Send + 'static>(
 ) -> StudioResult<T> {
     let engine = Arc::clone(studio.inner());
     spawn_blocking(move || call(&engine)).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn check_for_updates(studio: Studio<'_>) -> StudioResult<UpdateCheckResult> {
+    blocking(studio, StudioEngine::check_for_updates).await
+}
+
+#[tauri::command]
+pub async fn prepare_update_install(
+    studio: Studio<'_>,
+    version: String,
+) -> StudioResult<UpdateInstallPlan> {
+    blocking(studio, move |engine| engine.prepare_update_install(&version)).await
+}
+
+#[tauri::command]
+pub async fn open_update_page(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::open_update_page).await
 }
 
 #[tauri::command]

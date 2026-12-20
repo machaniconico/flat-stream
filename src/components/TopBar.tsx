@@ -1,5 +1,5 @@
-import { Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
+import { useEffect, useId, useState } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
 import { clipPath } from "../lib/clipBuffer";
@@ -9,6 +9,7 @@ import { isOnAir, useStudio, type ViewMode } from "../store/studio";
 import { ExportModal, ImportModal, StreamModal } from "./Modals";
 import { PreflightModal } from "./PreflightModal";
 import { SettingsModal } from "./SettingsModal";
+import { UpdateModal } from "./UpdateModal";
 import { Segmented } from "./ui";
 
 const PRESETS: { value: PresetKind; label: string; name: string }[] = [
@@ -34,7 +35,11 @@ export function TopBar() {
   const capabilities = useStudio((s) => s.capabilities);
   const { applyPreset, setViewMode, toggleSubtitleOverlay, toggleRecording, stopStreaming, pauseRecording, resumeRecording, startReplayBuffer, stopReplayBuffer, exportClip } =
     useStudio.getState();
-  const [modal, setModal] = useState<"collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
+  const hasUpdater = useStudio((s) => !!s.api.checkForUpdates);
+  const update = useStudio((s) => s.updateCheck);
+  const updateDescription = useId();
+  const available = update?.status === "updateAvailable";
+  const [modal, setModal] = useState<"update" | "collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
   const targets = output?.streamTargets ?? [];
@@ -112,6 +117,28 @@ export function TopBar() {
       </button>
 
       <div role="group" aria-label="プロジェクト操作" className="ml-auto flex gap-0.5">
+        {hasUpdater && (
+          <button
+            type="button"
+            className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11 relative"
+            aria-label="アップデートを確認"
+            title="アップデートを確認"
+            aria-haspopup="dialog"
+            aria-describedby={available ? updateDescription : undefined}
+            onClick={() => {
+              setModal("update");
+              if (!update && !pending.update) void useStudio.getState().checkForUpdates();
+            }}
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+            {available && (
+              <>
+                <span data-testid="update-badge" aria-hidden="true" className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-warn" />
+                <span id={updateDescription} className="sr-only">新しいバージョン {update.latestVersion} があります</span>
+              </>
+            )}
+          </button>
+        )}
         <button type="button" className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11" aria-label="配信前診断" title="配信前診断" aria-haspopup="dialog" onClick={() => setModal("preflight")}>
           <ShieldCheck size={16} aria-hidden="true" />
         </button>
@@ -202,6 +229,7 @@ export function TopBar() {
         </button>}
       </div>
 
+      {modal === "update" && <UpdateModal onClose={() => setModal(null)} />}
       {modal === "collections" && <CollectionsModal onClose={() => setModal(null)} />}
       {modal === "settings" && <SettingsModal onClose={() => setModal(null)} />}
       {modal === "export" && <ExportModal onClose={() => setModal(null)} />}

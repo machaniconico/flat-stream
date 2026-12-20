@@ -1088,6 +1088,17 @@ impl OutputPipeline {
         Ok(config)
     }
 
+    pub(crate) fn on_air_snapshot(&self) -> crate::updater::OnAirSnapshot {
+        let live = self.stream_live();
+        crate::updater::OnAirSnapshot {
+            recording: self.recording.encoder.is_some(),
+            replay: self.replay,
+            virtual_camera: self.camera.is_some(),
+            streaming: live && self.targets.is_empty(),
+            multistream: live && !self.targets.is_empty(),
+        }
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.camera.is_some() || self.capturing()
     }

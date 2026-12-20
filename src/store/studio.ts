@@ -43,9 +43,11 @@ import type {
   Rect,
   Slide,
   SystemCapabilities,
+  UpdateCheckResult, UpdateInstallPlan,
   WhisperConfig,
   WhisperStatus,
 } from "../lib/types";
+import { updateErrorMessage } from "../lib/updater";
 
 export type ViewMode = "landscape" | "portrait" | "dual";
 export type SidebarTab = "inspector" | "audio" | "cockpit";
@@ -65,6 +67,12 @@ export interface StudioState {
   startMultiStream(requests: StreamTargetRequest[], config?: { fps?: number }): Promise<string | null>;
   stopStreamTarget(id: string): Promise<string | null>;
   api: StudioApi;
+  updateCheck: UpdateCheckResult | null;
+  updatePlan: UpdateInstallPlan | null;
+  updateError: string | null;
+  checkForUpdates(): Promise<void>;
+  prepareUpdateInstall(): Promise<void>;
+  openUpdatePage(): Promise<void>;
   status: "loading" | "ready" | "failed";
   loadError: string | null;
   project: Project;
@@ -109,6 +117,7 @@ export interface StudioState {
   videoTargets: VideoCaptureTarget[];
   audioTargets: AudioCaptureTarget[];
   pending: {
+    update: boolean;
     virtualCamera: boolean;
     studio: boolean;
     replay: boolean;
@@ -237,6 +246,7 @@ const latestMove = new Map<string, number>();
 let layerEditSeq = 0;
 // 状態取得の世代。操作の前後で進め、操作より古い応答で状態を巻き戻さない
 let outputSeq = 0;
+let updateSession = 0;
 let chatSeq = 0;
 let whisperSeq = 0;
 let targetSeq = 0;
@@ -253,6 +263,9 @@ let subtitleBeforeClear: SubtitleDisplay | null = null;
 let liveSubtitleSkipped = false;
 
 const initialData = () => ({
+  updateCheck: null,
+  updatePlan: null,
+  updateError: null,
   streamSecrets: {} as Record<string, string>,
   status: "loading" as const,
   loadError: null,
@@ -286,6 +299,7 @@ const initialData = () => ({
   videoTargets: [] as VideoCaptureTarget[],
   audioTargets: [] as AudioCaptureTarget[],
   pending: {
+    update: false,
     virtualCamera: false,
     studio: false,
     replay: false,
@@ -663,6 +677,21 @@ export const useStudio = create<StudioState>()((set, get) => {
   const setPending = (key: keyof StudioState["pending"], value: boolean) =>
     set((s) => ({ pending: { ...s.pending, [key]: value } }));
 
+  const runUpdate = async (run: () => Promise<Partial<Pick<StudioState, "updateCheck" | "updatePlan">>>) => {
+    if (get().pending.update) return;
+    const session = updateSession;
+    setPending("update", true);
+    set({ updateError: null, updatePlan: null });
+    try {
+      const result = await run();
+      if (session === updateSession) set(result);
+    } catch (error) {
+      if (session === updateSession) set({ updateError: updateErrorMessage(error) });
+    } finally {
+      if (session === updateSession) setPending("update", false);
+    }
+  };
+
   const changeOutput = async (key: "recording" | "replay" | "virtualCamera", run: () => Promise<void>) => {
     if (get().pending[key]) return;
     setPending(key, true);
@@ -806,6 +835,31 @@ export const useStudio = create<StudioState>()((set, get) => {
   return {
     api: createStudioApi({ clip: browserClipSink }),
     ...initialData(),
+
+    async checkForUpdates() {
+      const { checkForUpdates } = api();
+      if (!checkForUpdates) return;
+      await runUpdate(async () => {
+        set({ updateCheck: null });
+        return { updateCheck: await checkForUpdates() };
+      });
+    },
+
+    async prepareUpdateInstall() {
+      const { prepareUpdateInstall } = api();
+      const { updateCheck, output } = get();
+      if (!prepareUpdateInstall || !updateCheck?.installAllowed || isOnAir(output) || output?.recordingPaused) return;
+      await runUpdate(async () => ({ updatePlan: await prepareUpdateInstall(updateCheck.latestVersion) }));
+    },
+
+    async openUpdatePage() {
+      const session = updateSession;
+      try {
+        await api().openUpdatePage?.();
+      } catch (error) {
+        if (session === updateSession) set({ updateError: updateErrorMessage(error) });
+      }
+    },
 
     startOsMonitor: () => monitorRequest(async (engine) => {
       await flushWrites();
@@ -1950,6 +2004,7 @@ export async function resetStudio(api: StudioApi) {
   await chain;
   latest.clear();
   latestMove.clear();
+  updateSession++;
   useStudio.setState({ ...initialData(), api });
   await useStudio.getState().init();
 }

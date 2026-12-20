@@ -40,6 +40,7 @@ pub struct StudioEngine {
     pub(crate) whisper: Mutex<WhisperManager>,
     pub(crate) chat: Mutex<ChatManager>,
     pub(crate) scene: Arc<Mutex<StudioState>>,
+    pub(crate) updater: Mutex<Option<crate::updater::UpdateCheck>>,
     pub(crate) worker: Mutex<Option<Worker>>,
 }
 
@@ -229,6 +230,7 @@ impl StudioEngine {
             whisper: Mutex::default(),
             chat: Mutex::default(),
             scene,
+            updater: Mutex::new(None),
             worker: Mutex::new(None),
         }
     }

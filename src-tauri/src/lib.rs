@@ -7,6 +7,7 @@ pub mod os_hooks;
 pub mod multistream;
 pub use multistream::{StreamTargetRequest, StreamTargetStatus};
 mod output;
+pub mod updater;
 pub mod whisper;
 
 pub use output::{
@@ -23,6 +24,9 @@ pub fn run() {
         .manage(obs.clone())
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::check_for_updates,
+            commands::prepare_update_install,
+            commands::open_update_page,
             commands::start_os_monitor,
             commands::stop_os_monitor,
             commands::get_os_monitor_status,

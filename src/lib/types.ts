@@ -589,3 +589,30 @@ export interface OsMonitorStatus {
   smartZoomScale?: number;
   lastError: string | null;
 }
+
+export type UpdateStatus = "upToDate" | "updateAvailable";
+export type UpdateIntegrity = "verified" | "unverified";
+export type UpdateSource = "manifest" | "githubRelease";
+
+export interface UpdateCheckResult {
+  status: UpdateStatus;
+  currentVersion: string;
+  latestVersion: string;
+  source: UpdateSource;
+  integrity: UpdateIntegrity;
+  installAllowed: boolean;
+  notes: string | null;
+  publishedAt: string | null;
+  releaseUrl: string;
+  target: string;
+  prerelease: boolean;
+}
+
+export interface UpdateInstallPlan {
+  version: string;
+  target: string;
+  downloadUrl: string;
+  sha256: string | null;
+  signature: string | null;
+  integrity: "verified";
+}
