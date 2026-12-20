@@ -1,21 +1,21 @@
 use crate::{
-    StreamTargetRequest, StreamTargetStatus,
     chat::{ChatConnectConfig, ChatStatus},
-    signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
-    engine::{GuestAudioStatus, GuestMixSettings},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
-    os_hooks::{OsMonitorStatus, OsSnapshot},
+    engine::{GuestAudioStatus, GuestMixSettings},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
+    os_hooks::{OsMonitorStatus, OsSnapshot},
     output::{OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport, SystemCapabilities},
+    signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
     updater::{UpdateCheckResult, UpdateInstallPlan},
     whisper::{WhisperConfig, WhisperStatus},
+    StreamTargetRequest, StreamTargetStatus,
 };
 use flat_audio::AudioCaptureTarget;
 use flat_capture::VideoCaptureTarget;
 use flat_core::{
-    ObsImportResult, StreamTarget,
-    AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer, MagicMoveTransition,
-    OutputConfig, PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem,
+    AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer,
+    MagicMoveTransition, ObsImportResult, OutputConfig, PresetKind, Project, Rect, Slide,
+    SnapResult, StreamTarget, SubtitleEntry, TopicItem,
 };
 use flat_output::{ExportInfo, OutputStats};
 use std::{path::PathBuf, sync::Arc};
@@ -41,7 +41,10 @@ pub async fn prepare_update_install(
     studio: Studio<'_>,
     version: String,
 ) -> StudioResult<UpdateInstallPlan> {
-    blocking(studio, move |engine| engine.prepare_update_install(&version)).await
+    blocking(studio, move |engine| {
+        engine.prepare_update_install(&version)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -108,7 +111,11 @@ pub fn select_slide(studio: Studio<'_>, slide_id: String) -> StudioResult<Slide>
 }
 
 #[tauri::command]
-pub fn replace_slides(studio: Studio<'_>, slides: Vec<Slide>, slide_id: String) -> StudioResult<()> {
+pub fn replace_slides(
+    studio: Studio<'_>,
+    slides: Vec<Slide>,
+    slide_id: String,
+) -> StudioResult<()> {
     studio.replace_slides(slides, &slide_id)
 }
 
@@ -162,7 +169,10 @@ pub async fn render_preview_frame(
     vertical: bool,
     program: Option<bool>,
 ) -> StudioResult<PreviewFrame> {
-    blocking(studio, move |engine| engine.render_monitor(vertical, program.unwrap_or(false))).await
+    blocking(studio, move |engine| {
+        engine.render_monitor(vertical, program.unwrap_or(false))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -368,19 +378,24 @@ pub async fn stop_recording(studio: Studio<'_>) -> StudioResult<OutputStats> {
 
 #[tauri::command]
 pub async fn start_multi_stream(
-    studio: Studio<'_>, targets: Vec<StreamTargetRequest>,
+    studio: Studio<'_>,
+    targets: Vec<StreamTargetRequest>,
 ) -> StudioResult<Vec<StreamTargetStatus>> {
     blocking(studio, move |engine| engine.start_multi_stream(targets)).await
 }
 
 #[tauri::command]
-pub async fn stop_stream_target(studio: Studio<'_>, id: String) -> StudioResult<StreamTargetStatus> {
+pub async fn stop_stream_target(
+    studio: Studio<'_>,
+    id: String,
+) -> StudioResult<StreamTargetStatus> {
     blocking(studio, move |engine| engine.stop_stream_target(&id)).await
 }
 
 #[tauri::command]
 pub async fn set_stream_targets(
-    studio: Studio<'_>, targets: Vec<StreamTarget>,
+    studio: Studio<'_>,
+    targets: Vec<StreamTarget>,
 ) -> StudioResult<Vec<StreamTarget>> {
     blocking(studio, move |engine| engine.set_stream_targets(targets)).await
 }
@@ -428,6 +443,16 @@ pub async fn run_preflight_check(
 }
 
 #[tauri::command]
+pub async fn get_virtual_camera_capability(
+    studio: Studio<'_>,
+) -> StudioResult<flat_output::VirtualCameraCapability> {
+    blocking(studio, |_| {
+        Ok(flat_output::detect_virtual_camera_capability())
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn start_virtual_camera(studio: Studio<'_>, device: Option<String>) -> StudioResult<()> {
     blocking(studio, move |engine| engine.start_virtual_camera(device)).await
 }
@@ -453,7 +478,9 @@ pub async fn start_obs_websocket(
 ) -> StudioResult<ObsWsStatus> {
     let config = ObsWsConfig::new(port, password)?;
     let (engine, manager) = studio.inner().clone();
-    spawn_blocking(move || manager.start(engine, config)).await.map_err(err)?
+    spawn_blocking(move || manager.start(engine, config))
+        .await
+        .map_err(err)?
 }
 
 #[tauri::command]
@@ -473,7 +500,10 @@ pub async fn play_sound_pad(studio: Studio<'_>, pad_id: String) -> StudioResult<
 }
 
 #[tauri::command]
-pub async fn upsert_sound_pad(studio: Studio<'_>, pad: flat_core::SoundPad) -> StudioResult<Project> {
+pub async fn upsert_sound_pad(
+    studio: Studio<'_>,
+    pad: flat_core::SoundPad,
+) -> StudioResult<Project> {
     blocking(studio, move |engine| engine.upsert_sound_pad(pad)).await
 }
 
@@ -483,8 +513,14 @@ pub async fn remove_sound_pad(studio: Studio<'_>, pad_id: String) -> StudioResul
 }
 
 #[tauri::command]
-pub async fn upsert_studio_macro(studio: Studio<'_>, studio_macro: flat_core::StudioMacro) -> StudioResult<Project> {
-    blocking(studio, move |engine| engine.upsert_studio_macro(studio_macro)).await
+pub async fn upsert_studio_macro(
+    studio: Studio<'_>,
+    studio_macro: flat_core::StudioMacro,
+) -> StudioResult<Project> {
+    blocking(studio, move |engine| {
+        engine.upsert_studio_macro(studio_macro)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -499,22 +535,37 @@ pub async fn run_studio_macro(studio: Studio<'_>, macro_id: String) -> StudioRes
 
 #[tauri::command]
 pub async fn start_os_monitor(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
-    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).start())).await
+    blocking(studio, move |engine| {
+        Ok(crate::engine::lock(&engine.os_monitor).start())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn stop_os_monitor(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
-    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).stop())).await
+    blocking(studio, move |engine| {
+        Ok(crate::engine::lock(&engine.os_monitor).stop())
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn get_os_monitor_status(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
-    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).status())).await
+    blocking(studio, move |engine| {
+        Ok(crate::engine::lock(&engine.os_monitor).status())
+    })
+    .await
 }
 
 #[tauri::command]
-pub async fn simulate_os_event(studio: Studio<'_>, event: OsSnapshot) -> StudioResult<OsMonitorStatus> {
-    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).simulate_event(event))).await
+pub async fn simulate_os_event(
+    studio: Studio<'_>,
+    event: OsSnapshot,
+) -> StudioResult<OsMonitorStatus> {
+    blocking(studio, move |engine| {
+        Ok(crate::engine::lock(&engine.os_monitor).simulate_event(event))
+    })
+    .await
 }
 
 type Signaling<'a> = State<'a, Arc<SignalingManager>>;

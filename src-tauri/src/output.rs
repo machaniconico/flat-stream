@@ -561,7 +561,7 @@ impl StudioEngine {
         }
         let settings = &scene.project.output;
         let config = VirtualCameraConfig {
-            device: device.unwrap_or_else(|| "/dev/video10".into()),
+            device: device.unwrap_or_else(flat_output::default_virtual_camera_device),
             width: settings.width,
             height: settings.height,
             fps: settings.fps,

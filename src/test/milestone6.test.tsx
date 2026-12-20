@@ -247,3 +247,57 @@ it("detects audio only on tracks selected for recording", async () => {
   await api.getOutputStats();
   expect((await api.getProject()).highlights).toMatchObject([{ label: "Audio peak" }]);
 });
+
+it("describes the simulated camera without claiming a detected device", async () => {
+  const camera = await state().api.getVirtualCameraCapability();
+  expect(camera).toMatchObject({ available: false, detectedDevices: [], defaultDevice: "/dev/video10" });
+  render(<TopBar />);
+  expect(button("仮想カメラ")).toHaveAccessibleDescription(/デモ/);
+  expect(button("仮想カメラ")).toBeEnabled();
+});
+
+it("rechecks native camera setup on start and always allows stopping", async () => {
+  const api = createBrowserApi();
+  const camera = {
+    backend: "macOsCoreMediaIo" as const, available: false, defaultDevice: "Flat Stream Virtual Camera",
+    detectedDevices: [] as string[], setupHint: "CoreMediaIO を有効にしてください。",
+  };
+  const getVirtualCameraCapability = vi.fn().mockResolvedValue(camera);
+  const startVirtualCamera = vi.fn(() => api.startVirtualCamera(camera.defaultDevice));
+  await resetStudio({ ...api, backend: "tauri", getVirtualCameraCapability, startVirtualCamera });
+  render(<TopBar />);
+  const toggle = button("仮想カメラ");
+  expect(toggle).toHaveAccessibleDescription(camera.setupHint);
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toBeEnabled());
+  expect(state().toasts.at(-1)?.message).toBe(camera.setupHint);
+  expect(startVirtualCamera).not.toHaveBeenCalled();
+  getVirtualCameraCapability.mockResolvedValue({ ...camera, available: true, setupHint: null });
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "true"));
+  expect(toggle).toHaveAccessibleDescription(/Flat Stream Virtual Camera/);
+  const calls = getVirtualCameraCapability.mock.calls.length;
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
+  expect(getVirtualCameraCapability).toHaveBeenCalledTimes(calls);
+});
+
+it("starts the Windows shared-memory camera when DirectShow discovery finds no device", async () => {
+  const api = createBrowserApi();
+  const defaultDevice = "Unity Video Capture";
+  const getVirtualCameraCapability = vi.fn().mockResolvedValue({
+    backend: "windowsSharedMemory",
+    available: false,
+    defaultDevice,
+    detectedDevices: [],
+    setupHint: "DirectShow のデバイスを自動検出できませんでした。",
+  });
+  const startVirtualCamera = vi.fn(() => api.startVirtualCamera(defaultDevice));
+  await resetStudio({ ...api, backend: "tauri", getVirtualCameraCapability, startVirtualCamera });
+  render(<TopBar />);
+  const toggle = button("仮想カメラ");
+  fireEvent.click(toggle);
+  await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "true"));
+  expect(startVirtualCamera).toHaveBeenCalledExactlyOnceWith(null);
+  expect(state().output?.virtualCameraDevice).toBe(defaultDevice);
+});

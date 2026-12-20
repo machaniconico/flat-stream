@@ -46,6 +46,11 @@ export function TopBar() {
   const streaming = output?.streaming.live ?? false;
   const virtualCameraLive = output?.virtualCameraLive ?? false;
   const simulated = useStudio((s) => s.api.backend === "browser");
+  const camera = useStudio((s) => s.cameraCapability);
+  const cameraDescription = useId();
+  const cameraHint = simulated ? camera?.setupHint ?? "仮想カメラ（デモ）"
+    : virtualCameraLive ? `仮想カメラを停止（${output?.virtualCameraDevice ?? ""}）`
+    : camera?.setupHint ?? (camera ? `仮想カメラを開始（${camera.defaultDevice}）` : undefined);
   const onAir = isOnAir(output);
   const liveReason = virtualCameraLive ? "仮想カメラ出力中" : "録画・配信・リプレイ中";
   const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || onAir;
@@ -157,13 +162,14 @@ export function TopBar() {
       </div>
       <div role="group" aria-label="出力操作" className="flex flex-wrap items-center gap-1 min-[1440px]:flex-nowrap border-l border-line-strong pl-2">
         <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
-          title={simulated ? "仮想カメラ（デモ）" : "仮想カメラ"}
+          aria-describedby={cameraHint ? cameraDescription : undefined}
           className="btn px-1.5 pointer-coarse:min-h-11"
           disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
           onClick={() => void useStudio.getState().toggleVirtualCamera()}>
           <Video size={15} aria-hidden className="hidden 2xl:block" />
           VCAM{simulated && " デモ"} {pending.virtualCamera ? "…" : virtualCameraLive ? "ON" : "OFF"}
         </button>
+        {cameraHint && <span className="sr-only" id={cameraDescription}>{cameraHint}</span>}
         <button type="button" className="btn px-1.5" aria-pressed={replay} disabled={pending.replay}
           onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>
           <History size={15} />リプレイ

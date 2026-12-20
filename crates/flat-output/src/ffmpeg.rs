@@ -315,6 +315,7 @@ impl FfmpegConfig {
     }
 
     // Older projects implicitly recorded VP9/Opus in WebM while streaming H.264/AAC.
+    #[cfg(unix)]
     fn recording_codecs(&self) -> (VideoCodec, AudioCodec) {
         match (self.record_format, self.video_codec, self.audio_codec) {
             (RecordFormat::Webm, VideoCodec::H264, AudioCodec::Aac) => {

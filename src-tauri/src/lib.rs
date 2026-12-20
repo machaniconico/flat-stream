@@ -98,6 +98,7 @@ pub fn run() {
             commands::toggle_subtitle_overlay,
             commands::update_dual_canvas,
             commands::update_output_config,
+            commands::get_virtual_camera_capability,
             commands::start_virtual_camera,
             commands::stop_virtual_camera,
             commands::push_keystroke,

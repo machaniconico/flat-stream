@@ -430,6 +430,14 @@ export interface OutputStatus {
   capture: CaptureStatus;
 }
 
+export interface VirtualCameraCapability {
+  backend: "v4l2" | "windowsSharedMemory" | "macOsCoreMediaIo";
+  available: boolean;
+  defaultDevice: string;
+  detectedDevices: string[];
+  setupHint: string | null;
+}
+
 export interface SystemCapabilities {
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;

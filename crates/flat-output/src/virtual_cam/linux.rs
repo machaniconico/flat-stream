@@ -1,5 +1,4 @@
 use crate::ffmpeg::{validate_frame, InputWriter};
-use crate::{FfmpegConfig, OutputError};
 use flat_render::Frame;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -9,14 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone)]
-pub struct VirtualCameraConfig {
-    pub device: String,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-}
-
+use super::VirtualCameraConfig;
+use crate::{FfmpegConfig, OutputError};
 pub fn validate_virtual_camera_device(device: &str) -> Result<(), OutputError> {
     if device
         .strip_prefix("/dev/video")
@@ -192,6 +185,34 @@ impl Drop for VirtualCameraOutput {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn detect() -> super::VirtualCameraCapability {
+    use std::os::unix::fs::FileTypeExt;
+    let mut devices: Vec<_> = std::fs::read_dir("/dev")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_char_device()))
+        .filter_map(|entry| entry.path().into_os_string().into_string().ok())
+        .filter(|path| validate_virtual_camera_device(path).is_ok())
+        .collect();
+    devices.sort();
+    // A physical capture device alone is not evidence of a loopback sink.
+    let default = super::default_virtual_camera_device();
+    let available = devices.contains(&default)
+        && std::path::Path::new("/sys/module/v4l2loopback").exists()
+        && Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+    super::capability(
+        available,
+        devices,
+        (!available).then_some(
+            "FFmpeg と v4l2loopback を用意し、/dev/video10 の書き込み権限を確認してください。",
+        ),
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;

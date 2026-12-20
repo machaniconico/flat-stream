@@ -39,6 +39,7 @@ import type {
   SnapResult,
   SubtitleEntry,
   SystemCapabilities,
+  VirtualCameraCapability,
   TopicItem,
   WhisperConfig,
   WhisperStatus,
@@ -67,6 +68,7 @@ export interface StudioApi {
   setGuestAudioMix?(roomId: string, mix: GuestMixSettings): Promise<GuestMixSettings>;
   stopGuestAudio?(roomId: string): Promise<boolean>;
   setGuestFrame?(roomId: string, jpeg: string | null): Promise<void>;
+  getVirtualCameraCapability(): Promise<VirtualCameraCapability>;
   startVirtualCamera(device: string | null): Promise<void>;
   stopVirtualCamera(): Promise<void>;
   pushKeystroke(text: string): Promise<void>;
@@ -221,6 +223,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     updateDualCanvas: (config) => invoke("update_dual_canvas", { config }),
     diagnoseAndOptimizeOutput: (goal = "auto") => invoke("diagnose_and_optimize_output", { goal }),
     updateOutputConfig: (config) => invoke("update_output_config", { config }),
+    getVirtualCameraCapability: () => invoke("get_virtual_camera_capability"),
     startVirtualCamera: (device) => invoke("start_virtual_camera", { device }),
     stopVirtualCamera: () => invoke("stop_virtual_camera"),
     pushKeystroke: (text) => invoke("push_keystroke", { text }),

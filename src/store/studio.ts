@@ -43,6 +43,7 @@ import type {
   Rect,
   Slide,
   SystemCapabilities,
+  VirtualCameraCapability,
   UpdateCheckResult, UpdateInstallPlan,
   WhisperConfig,
   WhisperStatus,
@@ -98,6 +99,7 @@ export interface StudioState {
   output: OutputStatus | null;
   recordingPath: string | null;
   capabilities: SystemCapabilities | null;
+  cameraCapability: VirtualCameraCapability | null;
   meters: AudioMeters | null;
   tab: SidebarTab;
   toasts: Toast[];
@@ -286,6 +288,7 @@ const initialData = () => ({
   output: null,
   recordingPath: null,
   capabilities: null,
+  cameraCapability: null,
   meters: null,
   tab: "inspector" as SidebarTab,
   toasts: [] as Toast[],
@@ -692,6 +695,13 @@ export const useStudio = create<StudioState>()((set, get) => {
     }
   };
 
+  const refreshCameraCapability = async () => {
+    const engine = api();
+    const cameraCapability = await engine.getVirtualCameraCapability().catch(() => null);
+    if (engine === api()) set({ cameraCapability });
+    return cameraCapability;
+  };
+
   const changeOutput = async (key: "recording" | "replay" | "virtualCamera", run: () => Promise<void>) => {
     if (get().pending[key]) return;
     setPending(key, true);
@@ -896,6 +906,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         return;
       }
       // ffmpeg の探索は時間がかかるので画面表示を待たせない
+      void refreshCameraCapability();
       api()
         .getSystemCapabilities()
         .then((capabilities) => set({ capabilities }))
@@ -1631,8 +1642,21 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (patch.enabled === true) void ensurePrivacyMonitor();
     },
     updateAutoHighlight: (patch) => updateDirector("auto_highlight", patch),
-    toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", () =>
-      get().output?.virtualCameraLive ? api().stopVirtualCamera() : api().startVirtualCamera(device)),
+    toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", async () => {
+      if (get().output?.virtualCameraLive) return api().stopVirtualCamera();
+      const camera = device === null && api().backend === "tauri" ? await refreshCameraCapability() : null;
+      // Windows and V4L2 device discovery is advisory.
+      if (camera?.backend === "macOsCoreMediaIo" && !camera.available) {
+        notify("info", camera.setupHint ?? "仮想カメラが見つかりません。");
+        return;
+      }
+      try {
+        await api().startVirtualCamera(device);
+      } catch (error) {
+        if (camera?.setupHint) throw new Error(`${camera.setupHint} ${String(error)}`);
+        throw error;
+      }
+    }),
     async pushKeystroke(text) {
       if (!get().project.keystroke_overlay?.enabled) return;
       const value = [...text.trim()].slice(0, 64).join("");

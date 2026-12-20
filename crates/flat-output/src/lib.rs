@@ -14,8 +14,9 @@ pub use highlight::{
 pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
 pub use stats::OutputStats;
 pub use virtual_cam::{
-    build_virtual_camera_args, validate_virtual_camera_device, VirtualCameraConfig,
-    VirtualCameraOutput,
+    build_virtual_camera_args, default_virtual_camera_device, detect_virtual_camera_capability,
+    validate_virtual_camera_device, validate_virtual_camera_device_for, VirtualCameraBackend,
+    VirtualCameraCapability, VirtualCameraConfig, VirtualCameraOutput,
 };
 
 use thiserror::Error;

@@ -336,6 +336,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   let replayBufferActive = false;
   let pausedAt: number | null = null;
+  const demoCamera = "/dev/video10";
   let virtualCameraDevice: string | null = null;
   let lastTrigger: number | null = null;
   let nextMarker = 0;
@@ -632,9 +633,16 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     updateDirector: (config) => call(() => {
       Object.assign(project, parseDirector(config));
     }),
+    getVirtualCameraCapability: () => call(() => ({
+      backend: "v4l2",
+      available: false,
+      defaultDevice: demoCamera,
+      detectedDevices: [],
+      setupHint: "ブラウザー版はデモです。外部アプリへの出力にはデスクトップ版を使用してください。",
+    })),
     startVirtualCamera: (device) => call(() => {
       if (virtualCameraDevice !== null) throw "Virtual camera is already running";
-      virtualCameraDevice = device ?? "/dev/video10";
+      virtualCameraDevice = device ?? demoCamera;
     }),
     stopVirtualCamera: () => call(() => {
       virtualCameraDevice = null;
