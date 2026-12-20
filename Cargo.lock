@@ -877,7 +877,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "flat-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flat-core",
  "serde",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "flat-capture"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flat-core",
  "flat-render",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "flat-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "flat-output"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "flat-audio",
  "flat-core",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "flat-render"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytemuck",
  "flat-core",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "flat-studio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "flat-audio",
