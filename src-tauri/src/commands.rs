@@ -1,6 +1,8 @@
 use crate::{
     StreamTargetRequest, StreamTargetStatus,
     chat::{ChatConnectConfig, ChatStatus},
+    signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
+    engine::{GuestAudioStatus, GuestMixSettings},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
     os_hooks::{OsMonitorStatus, OsSnapshot},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
@@ -513,4 +515,100 @@ pub async fn get_os_monitor_status(studio: Studio<'_>) -> StudioResult<OsMonitor
 #[tauri::command]
 pub async fn simulate_os_event(studio: Studio<'_>, event: OsSnapshot) -> StudioResult<OsMonitorStatus> {
     blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).simulate_event(event))).await
+}
+
+type Signaling<'a> = State<'a, Arc<SignalingManager>>;
+
+async fn signal_task<T: Send + 'static>(
+    manager: Signaling<'_>,
+    task: impl FnOnce(&SignalingManager) -> StudioResult<T> + Send + 'static,
+) -> StudioResult<T> {
+    let manager = manager.inner().clone();
+    spawn_blocking(move || task(&manager))
+        .await
+        .map_err(|_| "Signaling task failed")?
+}
+
+#[tauri::command]
+pub async fn start_signaling(
+    studio: Signaling<'_>,
+    port: u16,
+    allow_lan: bool,
+) -> StudioResult<SignalingStatus> {
+    signal_task(studio, move |m| {
+        m.start(SignalingConfig::new(port, allow_lan)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stop_signaling(studio: Signaling<'_>) -> StudioResult<SignalingStatus> {
+    signal_task(studio, move |m| Ok(m.stop())).await
+}
+
+#[tauri::command]
+pub async fn get_signaling_status(studio: Signaling<'_>) -> StudioResult<SignalingStatus> {
+    signal_task(studio, move |m| Ok(m.status())).await
+}
+
+#[tauri::command]
+pub async fn create_signal_room(
+    studio: Signaling<'_>,
+    room_id: String,
+    relay_url: Option<String>,
+) -> StudioResult<SignalRoom> {
+    signal_task(studio, move |m| {
+        m.create_room(&room_id, relay_url.as_deref())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn close_signal_room(studio: Signaling<'_>, room_id: String) -> StudioResult<bool> {
+    signal_task(studio, move |m| Ok(m.close_room(&room_id))).await
+}
+
+#[tauri::command]
+pub async fn publish_signal_offer(
+    studio: Signaling<'_>,
+    room_id: String,
+    sdp: String,
+) -> StudioResult<()> {
+    signal_task(studio, move |m| m.publish_offer(&room_id, &sdp)).await
+}
+
+#[tauri::command]
+pub async fn poll_signal_answer(
+    studio: Signaling<'_>,
+    room_id: String,
+) -> StudioResult<Option<String>> {
+    signal_task(studio, move |m| m.poll_answer(&room_id)).await
+}
+
+#[tauri::command]
+pub async fn push_guest_audio_pcm(
+    studio: Studio<'_>,
+    room_id: String,
+    pcm_base64: String,
+    sample_rate: u32,
+    channels: u16,
+) -> StudioResult<GuestAudioStatus> {
+    blocking(studio, move |m| {
+        m.push_guest_audio_pcm(&room_id, &pcm_base64, sample_rate, channels)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_guest_audio_mix(
+    studio: Studio<'_>,
+    room_id: String,
+    mix: GuestMixSettings,
+) -> StudioResult<GuestMixSettings> {
+    blocking(studio, move |m| m.set_guest_audio_mix(&room_id, mix)).await
+}
+
+#[tauri::command]
+pub async fn stop_guest_audio(studio: Studio<'_>, room_id: String) -> StudioResult<bool> {
+    blocking(studio, move |m| Ok(m.stop_guest_audio(&room_id))).await
 }

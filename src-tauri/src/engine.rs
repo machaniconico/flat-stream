@@ -4,7 +4,8 @@ use crate::output::{OutputPipeline, Worker};
 use crate::whisper::{AudioTap, LiveSubtitleState, WhisperConfig, WhisperManager, WhisperStatus};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flat_audio::{
-    discover_audio_targets, AudioBus, AudioCaptureTarget, AudioMixer, BusOutputs, MeterReading,
+    discover_audio_targets, AudioBus, AudioCapture, AudioCaptureTarget, AudioMixer, BusOutputs,
+    GuestAudioSource, MeterReading,
 };
 use flat_core::{
     ObsImportResult, TransitionKind,
@@ -24,7 +25,9 @@ use std::{
 };
 
 mod capture;
+mod guest;
 mod soundboard;
+pub use guest::*;
 use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
 pub use capture::{CaptureMode, CaptureStatus};
 
@@ -137,6 +140,8 @@ pub(crate) struct StudioState {
     guest_frames: HashMap<String, (Instant, Frame)>,
     video_sources: HashMap<(VideoKind, String), VideoInput>,
     pub(crate) whisper_tap: Option<AudioTap>,
+    guests: HashMap<String, (GuestAudioSource, Instant)>,
+    guest_mix: HashMap<String, GuestMixSettings>,
     mixer: AudioMixer,
     soundboard: flat_audio::SoundboardPlayer,
     project_epoch: u64,
@@ -207,6 +212,8 @@ impl StudioEngine {
             whisper_tap: None,
             soundboard: Default::default(),
             project_epoch: 0,
+            guests: HashMap::new(),
+            guest_mix: HashMap::new(),
             mixer: AudioMixer::new(48_000, 2),
             audio_sources: HashMap::new(),
             active_topic: None,
@@ -591,6 +598,9 @@ impl StudioEngine {
     ) -> StudioResult<AudioSourceConfig> {
         let mut scene = lock(&self.scene);
         source.sanitize();
+        if source.id.starts_with(GUEST_SOURCE_PREFIX) {
+            return Err("Reserved guest source id".into());
+        }
         scene.mixer.add_source(source.clone()).map_err(err)?;
         let input = scene.audio_input(&source);
         scene.audio_sources.insert(source.id.clone(), input);
@@ -600,6 +610,9 @@ impl StudioEngine {
 
     pub fn remove_audio_source(&self, source_id: &str) -> StudioResult<()> {
         let mut scene = lock(&self.scene);
+        if source_id.starts_with(GUEST_SOURCE_PREFIX) {
+            return Err("Reserved guest source id".into());
+        }
         if !scene.mixer.remove_source(source_id) {
             return Err(missing("audio source", source_id));
         }
@@ -787,7 +800,7 @@ impl StudioEngine {
         config.record_enabled = false;
         config.stream_enabled = false;
         let sources = scene.project.audio_sources.clone();
-        scene.configure_audio(&config, &sources)?;
+        scene.configure_audio(&config, &sources, true)?;
         scene.project.output = config.clone();
         Ok(config)
     }
@@ -863,7 +876,9 @@ impl StudioState {
     fn replace_project(&mut self, mut project: Project) -> StudioResult<()> {
         self.require_idle()?;
         validate_slides(&project.slides)?;
-        self.configure_audio(&project.output, &project.audio_sources)?;
+        self.configure_audio(&project.output, &project.audio_sources, false)?;
+        self.guests.clear();
+        self.guest_mix.clear();
         self.selected = project.slides.first().map(|slide| slide.id.clone());
         self.transition = None;
         self.program_slide = project.slides.first().filter(|_| self.studio_mode).cloned();
@@ -904,6 +919,7 @@ impl StudioState {
         &mut self,
         output: &OutputConfig,
         sources: &[AudioSourceConfig],
+        preserve_guests: bool,
     ) -> StudioResult<()> {
         let mut mixer = AudioMixer::new(output.audio_sample_rate, output.audio_channels);
         let mut inputs = HashMap::new();
@@ -913,6 +929,9 @@ impl StudioState {
                 source.id.clone(),
                 AudioInput::new(&self.capture_devices, source, mixer.sample_rate(), mixer.channels()),
             );
+        }
+        if preserve_guests {
+            self.rebuild_guests(&mut mixer)?;
         }
         if let Some(tap) = &mut self.whisper_tap {
             tap.reset();
@@ -1281,11 +1300,15 @@ impl StudioState {
         frames: usize,
         mask: u8,
     ) -> StudioResult<(BusOutputs, Vec<Vec<f32>>)> {
-        let inputs = self
+        self.prune_guests(GUEST_AUDIO_STALE);
+        let mut inputs = self
             .audio_sources
             .iter_mut()
             .map(|(id, source)| Ok((id.clone(), source.samples(&self.capture_devices, frames).map_err(err)?)))
             .collect::<StudioResult<HashMap<_, _>>>()?;
+        for (room, (source, _)) in &mut self.guests {
+            inputs.insert(format!("{GUEST_SOURCE_PREFIX}{room}"), source.read_samples(frames).map_err(err)?);
+        }
         let entries: Vec<_> = inputs
             .iter()
             .map(|(id, pcm)| (id.as_str(), pcm.as_slice()))

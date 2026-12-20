@@ -3,6 +3,7 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { createBrowserApi, type BrowserEngineOptions } from "./browserEngine";
 import type {
+  GuestAudioStatus, GuestMixSettings, SignalRoom, SignalingStatus,
   SoundPad,
   StudioMacro,
   AudioCaptureTarget,
@@ -55,6 +56,16 @@ export interface StudioApi {
   startObsWebsocket?(port: number, password: string | null): Promise<ObsWsStatus>;
   stopObsWebsocket?(): Promise<ObsWsStatus>;
   getObsWebsocketStatus?(): Promise<ObsWsStatus>;
+  startSignaling?(port: number, allowLan: boolean): Promise<SignalingStatus>;
+  stopSignaling?(): Promise<SignalingStatus>;
+  getSignalingStatus?(): Promise<SignalingStatus>;
+  createSignalRoom?(roomId: string, relayUrl: string | null): Promise<SignalRoom>;
+  closeSignalRoom?(roomId: string): Promise<boolean>;
+  publishSignalOffer?(roomId: string, sdp: string): Promise<null>;
+  pollSignalAnswer?(roomId: string): Promise<string | null>;
+  pushGuestAudioPcm?(roomId: string, pcmBase64: string, sampleRate: number, channels: number): Promise<GuestAudioStatus>;
+  setGuestAudioMix?(roomId: string, mix: GuestMixSettings): Promise<GuestMixSettings>;
+  stopGuestAudio?(roomId: string): Promise<boolean>;
   setGuestFrame?(roomId: string, jpeg: string | null): Promise<void>;
   startVirtualCamera(device: string | null): Promise<void>;
   stopVirtualCamera(): Promise<void>;
@@ -152,6 +163,16 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     startObsWebsocket: (port, password) => invoke("start_obs_websocket", { port, password }),
     stopObsWebsocket: () => invoke("stop_obs_websocket"),
     getObsWebsocketStatus: () => invoke("get_obs_websocket_status"),
+    startSignaling: (port, allowLan) => invoke("start_signaling", { port, allowLan }),
+    stopSignaling: () => invoke("stop_signaling"),
+    getSignalingStatus: () => invoke("get_signaling_status"),
+    createSignalRoom: (roomId, relayUrl) => invoke("create_signal_room", { roomId, relayUrl }),
+    closeSignalRoom: (roomId) => invoke("close_signal_room", { roomId }),
+    publishSignalOffer: (roomId, sdp) => invoke("publish_signal_offer", { roomId, sdp }),
+    pollSignalAnswer: (roomId) => invoke("poll_signal_answer", { roomId }),
+    pushGuestAudioPcm: (roomId, pcmBase64, sampleRate, channels) => invoke("push_guest_audio_pcm", { roomId, pcmBase64, sampleRate, channels }),
+    setGuestAudioMix: (roomId, mix) => invoke("set_guest_audio_mix", { roomId, mix }),
+    stopGuestAudio: (roomId) => invoke("stop_guest_audio", { roomId }),
     setGuestFrame: (roomId, jpeg) => invoke("set_guest_frame", { roomId, jpeg }),
     getStudioMode: () => invoke("get_studio_mode"),
     setStudioMode: (enabled) => invoke("set_studio_mode", { enabled }),

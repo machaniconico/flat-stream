@@ -4,6 +4,8 @@ pub mod dsp;
 pub mod mixer;
 
 pub use capture::{
+    GuestAudioSource, GuestAudioStats, GUEST_AUDIO_BUFFER_MS, GUEST_AUDIO_PREBUFFER_MS,
+    GUEST_AUDIO_MAX_LATENCY_MS, GUEST_AUDIO_MAX_CHUNK_FRAMES, GUEST_AUDIO_MIN_RATE, GUEST_AUDIO_MAX_RATE,
     build_audio_capture_args, AudioCapture, FfmpegAudioSource, VirtualAudioKind,
     VirtualToneSource,
 };

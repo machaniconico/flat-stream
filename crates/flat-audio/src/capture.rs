@@ -1,14 +1,206 @@
 use crate::dsp::sanitize_sample;
 use crate::mixer::AudioError;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub trait AudioCapture {
     fn name(&self) -> &str;
     fn sample_rate(&self) -> u32;
     fn channels(&self) -> u16;
     fn read_samples(&mut self, frames: usize) -> Result<Vec<f32>, AudioError>;
+}
+
+pub const GUEST_AUDIO_BUFFER_MS: u32 = 1000;
+pub const GUEST_AUDIO_PREBUFFER_MS: u32 = 80;
+pub const GUEST_AUDIO_MAX_LATENCY_MS: u32 = 250;
+pub const GUEST_AUDIO_MAX_CHUNK_FRAMES: usize = 9600;
+pub const GUEST_AUDIO_MIN_RATE: u32 = 8000;
+pub const GUEST_AUDIO_MAX_RATE: u32 = 96000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestAudioStats {
+    pub buffered_frames: usize,
+    pub dropped_frames: u64,
+    pub underruns: u64,
+}
+
+#[derive(Default)]
+struct GuestRing {
+    samples: VecDeque<f32>,
+    primed: bool,
+    dropped_frames: u64,
+    underruns: u64,
+    format: (u32, u16),
+    phase: u64,
+    previous: [f32; 2],
+}
+
+impl GuestRing {
+    fn discard(&mut self, frames: usize, channels: usize) {
+        self.samples.drain(..frames * channels);
+        self.dropped_frames += frames as u64;
+    }
+}
+
+#[derive(Clone)]
+pub struct GuestAudioSource {
+    name: String,
+    sample_rate: u32,
+    channels: u16,
+    ring: Arc<Mutex<GuestRing>>,
+}
+
+impl GuestAudioSource {
+    pub fn new(
+        name: impl Into<String>,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Self, AudioError> {
+        if sample_rate == 0 || channels == 0 {
+            return Err(AudioError::InvalidConfig(
+                "Invalid guest output format".into(),
+            ));
+        }
+        Ok(Self {
+            name: name.into(),
+            sample_rate,
+            channels,
+            ring: Default::default(),
+        })
+    }
+
+    fn lock_ring(&self) -> MutexGuard<'_, GuestRing> {
+        self.ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn capacity_frames(&self) -> usize {
+        self.sample_rate as usize
+    }
+
+    pub fn stats(&self) -> GuestAudioStats {
+        let ring = self.lock_ring();
+        GuestAudioStats {
+            buffered_frames: ring.samples.len() / self.channels as usize,
+            dropped_frames: ring.dropped_frames,
+            underruns: ring.underruns,
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut ring = self.lock_ring();
+        ring.samples.clear();
+        ring.primed = false;
+        ring.format = (0, 0);
+        ring.phase = 0;
+        ring.previous = [0.; 2];
+    }
+
+    pub fn push_interleaved(
+        &self,
+        samples: &[f32],
+        in_rate: u32,
+        in_channels: u16,
+    ) -> Result<usize, AudioError> {
+        let input = in_channels as usize;
+        if !(1..=2).contains(&input)
+            || !(GUEST_AUDIO_MIN_RATE..=GUEST_AUDIO_MAX_RATE).contains(&in_rate)
+            || samples.is_empty()
+            || !samples.chunks_exact(input).remainder().is_empty()
+            || samples.len() / input > GUEST_AUDIO_MAX_CHUNK_FRAMES
+        {
+            return Err(AudioError::InvalidConfig("Invalid guest input".into()));
+        }
+        let channels = self.channels as usize;
+        let mut ring = self.lock_ring();
+        let mut written = 0;
+        let clean = |x: f32| sanitize_sample(x).clamp(-1., 1.);
+        for frame in samples.chunks_exact(input) {
+            let left = clean(frame[0]);
+            let current = if input == 1 {
+                [left; 2]
+            } else {
+                [left, clean(frame[1])]
+            };
+            if ring.format != (in_rate, in_channels) {
+                ring.format = (in_rate, in_channels);
+                ring.phase = 0;
+                ring.previous = current;
+            }
+            // Count output ticks with integer arithmetic. Each crossing lies between
+            // the previous input frame and this one, including across push boundaries.
+            ring.phase += self.sample_rate as u64;
+            while ring.phase >= in_rate as u64 {
+                ring.phase -= in_rate as u64;
+                let t = ring.phase as f32 / self.sample_rate as f32;
+                let [l, r] = if ring.phase == 0 {
+                    current
+                } else {
+                    std::array::from_fn(|i| current[i] + (ring.previous[i] - current[i]) * t)
+                };
+                if ring.samples.len() == self.capacity_frames() * channels {
+                    ring.discard(1, channels);
+                }
+                if input == 1 {
+                    ring.samples.extend(std::iter::repeat_n(l, channels));
+                } else if channels == 1 {
+                    ring.samples.push_back((l + r) * 0.5);
+                } else {
+                    ring.samples.extend([l, r]);
+                    ring.samples.extend(std::iter::repeat_n(0., channels - 2));
+                }
+                written += 1;
+            }
+            ring.previous = current;
+        }
+        Ok(written)
+    }
+}
+
+impl AudioCapture for GuestAudioSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn read_samples(&mut self, frames: usize) -> Result<Vec<f32>, AudioError> {
+        let channels = self.channels as usize;
+        let mut out = vec![0.; frames * channels];
+        if frames == 0 {
+            return Ok(out);
+        }
+        let mut ring = self.lock_ring();
+        let buffered = ring.samples.len() / channels;
+        let ms = |duration: u32| self.capacity_frames() * duration as usize / 1000;
+        let pre = ms(GUEST_AUDIO_PREBUFFER_MS);
+        if !ring.primed && buffered < pre {
+            return Ok(out);
+        }
+        ring.primed = true;
+        if buffered > frames + ms(GUEST_AUDIO_MAX_LATENCY_MS) {
+            ring.discard(buffered - frames - pre, channels);
+        }
+        let len = out.len().min(ring.samples.len());
+        if len < out.len() {
+            ring.underruns += 1;
+            ring.primed = false;
+        }
+        for (dst, sample) in out.iter_mut().zip(ring.samples.drain(..len)) {
+            *dst = sample;
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +500,19 @@ impl Drop for FfmpegAudioSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_catch_up_across_legal_chunks() {
+        let mut source = GuestAudioSource::new("guest", 48_000, 1).unwrap();
+        let samples: Vec<_> = (0..24_000).map(|n| n as f32 / 24_000.0).collect();
+        for chunk in samples.chunks(GUEST_AUDIO_MAX_CHUNK_FRAMES) {
+            source.push_interleaved(chunk, 48_000, 1).unwrap();
+        }
+        let first = 24_000 - 480 - 3840;
+        assert_eq!(source.read_samples(480).unwrap(), samples[first..first + 480]);
+        assert_eq!(source.stats().buffered_frames, 3840);
+        assert_eq!(source.stats().dropped_frames, first as u64);
+    }
 
     #[test]
     fn virtual_sine_respects_nyquist_at_one_hertz() {

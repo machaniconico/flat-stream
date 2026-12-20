@@ -212,7 +212,7 @@ fn valid_host(host: &str) -> bool {
     !last.bytes().all(|b| b.is_ascii_digit()) || host.parse::<Ipv4Addr>().is_ok()
 }
 
-fn valid_url(url: &str, allow_loopback_http: bool) -> bool {
+pub(crate) fn valid_url(url: &str, allow_loopback_http: bool) -> bool {
     if url.len() > MAX_URL_BYTES
         || !url
             .bytes()

@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod signaling;
 mod commands;
 pub mod engine;
 pub mod obs_ws;
@@ -18,9 +19,11 @@ use std::sync::Arc;
 
 pub fn run() {
     let studio = Arc::new(engine::StudioEngine::new());
+    let signaling = Arc::new(signaling::SignalingManager::default());
     let obs = Arc::new(obs_ws::ObsWsManager::default());
     tauri::Builder::default()
         .manage(studio.clone())
+        .manage(signaling.clone())
         .manage(obs.clone())
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
@@ -57,6 +60,16 @@ pub fn run() {
             commands::update_layer,
             commands::delete_layer,
             commands::snap_layer_rect,
+            commands::start_signaling,
+            commands::stop_signaling,
+            commands::get_signaling_status,
+            commands::create_signal_room,
+            commands::close_signal_room,
+            commands::publish_signal_offer,
+            commands::poll_signal_answer,
+            commands::push_guest_audio_pcm,
+            commands::set_guest_audio_mix,
+            commands::stop_guest_audio,
             commands::set_guest_frame,
             commands::render_preview_frame,
             commands::list_video_targets,
@@ -108,6 +121,7 @@ pub fn run() {
         .expect("failed to build the Flat Stream desktop app")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                signaling.stop();
                 obs.stop();
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();

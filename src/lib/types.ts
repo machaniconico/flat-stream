@@ -616,3 +616,34 @@ export interface UpdateInstallPlan {
   signature: string | null;
   integrity: "verified";
 }
+
+export interface SignalingStatus {
+  running: boolean;
+  port: number | null;
+  address: string | null;
+  allowLan: boolean;
+  rooms: number;
+  connections: number;
+  lastError: string | null;
+}
+export interface SignalRoom {
+  roomId: string;
+  roomToken: string;
+  transport: "local" | "relay";
+  signalUrl: string;
+  expiresAtMs: number;
+}
+export interface GuestAudioStatus {
+  roomId: string;
+  sourceId: string;
+  bufferedMs: number;
+  droppedFrames: number;
+  underruns: number;
+  muted: boolean;
+}
+export interface GuestMixSettings {
+  muted: boolean;
+  gainDb: number;
+  buses: BusRouting;
+  recordTracks: number;
+}
