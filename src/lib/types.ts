@@ -456,6 +456,15 @@ export interface NativeCaptureCapability {
   reason: string | null;
 }
 
+export interface NativeAudioCapability {
+  backend: "wasapiProcessLoopback" | "pipeWire" | null;
+  available: boolean;
+  perApp: boolean;
+  exclude: boolean;
+  system: boolean;
+  reason: string | null;
+}
+
 export interface SystemCapabilities {
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;
@@ -470,6 +479,7 @@ export interface SystemCapabilities {
   capture: CaptureStatus;
   renderer?: RendererStatus;
   nativeCapture?: NativeCaptureCapability;
+  nativeAudio?: NativeAudioCapability;
 }
 
 export type PreflightSeverity = "pass" | "warn" | "fail";

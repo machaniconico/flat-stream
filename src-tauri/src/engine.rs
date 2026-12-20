@@ -220,6 +220,14 @@ impl From<RendererInfo> for RendererStatus {
 }
 
 impl StudioEngine {
+    pub fn native_audio_capability(&self) -> flat_audio::NativeAudioCapability {
+        if cfg!(test) {
+            flat_audio::detect_native_audio_capability_with(flat_audio::NativeAudioPolicy::Off)
+        } else {
+            flat_audio::detect_native_audio_capability()
+        }
+    }
+
     pub fn native_capture_capability(&self) -> flat_capture::NativeCaptureCapability {
         if cfg!(test) {
             flat_capture::detect_native_capture_capability_with(flat_capture::NativeCapturePolicy::Off)

@@ -1,4 +1,12 @@
 pub mod capture;
+pub mod denoise;
+pub mod native;
+#[cfg(target_os = "linux")]
+mod native_linux;
+#[cfg(target_os = "windows")]
+mod native_win;
+pub use denoise::*;
+pub use native::*;
 pub mod devices;
 pub mod dsp;
 pub mod mixer;

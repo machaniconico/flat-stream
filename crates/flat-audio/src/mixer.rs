@@ -250,7 +250,9 @@ impl AudioMixer {
             .find(|s| s.config.id == id)
             .ok_or_else(|| AudioError::SourceNotFound(id.to_string()))?;
         if source.dsp.sample_rate() != sample_rate {
+            let suppression = source.dsp.noise_suppression();
             source.dsp = DspChain::new(sample_rate);
+            source.dsp.set_noise_suppression(suppression);
         }
         // Never queue muted microphone samples for playback after unmuting.
         if source.config.muted {

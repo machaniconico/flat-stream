@@ -1,3 +1,4 @@
+pub use crate::denoise::*;
 use flat_core::{finite_or, sanitize_cutoff, DspPreset};
 use serde::Serialize;
 
@@ -318,6 +319,7 @@ impl Dynamics {
 
 #[derive(Debug, Clone)]
 pub struct DspChain {
+    suppressor: AiNoiseSuppressor,
     delay: DelayLine,
     gains: [f32; 3],
     cutoffs: [f32; 2],
@@ -339,6 +341,7 @@ impl DspChain {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
+            suppressor: AiNoiseSuppressor::new(sample_rate),
             delay: DelayLine::default(),
             gains: [0.0; 3],
             cutoffs: [0.0; 2],
@@ -355,7 +358,21 @@ impl DspChain {
     }
 
     pub fn reset(&mut self) {
+        let config = self.noise_suppression();
         *self = Self::new(self.sample_rate);
+        self.set_noise_suppression(config);
+    }
+
+    pub fn set_noise_suppression(&mut self, config: NoiseSuppressionConfig) {
+        self.suppressor.set_config(config);
+    }
+
+    pub fn noise_suppression(&self) -> NoiseSuppressionConfig {
+        self.suppressor.config()
+    }
+
+    pub fn noise_suppression_latency_frames(&self) -> usize {
+        self.suppressor.latency_frames()
     }
 
     pub(crate) fn prepare(
@@ -428,6 +445,13 @@ impl DspChain {
         noise_gate_db: f32,
         limiter_enabled: bool,
     ) -> Vec<f32> {
+        let filtered;
+        let samples = if self.suppressor.is_active() {
+            filtered = self.suppressor.process(samples, self.channels as u16);
+            filtered.as_slice()
+        } else {
+            samples
+        };
         let params = PresetParams::for_preset(preset);
         let gate_db = if noise_gate_db.is_finite() {
             noise_gate_db.clamp(-120.0, -1.0)

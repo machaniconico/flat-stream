@@ -68,8 +68,9 @@ fn system_capabilities_reports_native_capture_additively() {
 
     let mut top = expected(&EXISTING_TOP_LEVEL_KEYS);
     top.insert("nativeCapture".to_string());
+    top.insert("nativeAudio".to_string());
     assert_eq!(keys_of(&value), top);
-    assert_eq!(top.len(), 13);
+    assert_eq!(top.len(), 14);
 
     assert_eq!(keys_of(&value["capture"]), expected(&CAPTURE_KEYS));
     assert_eq!(

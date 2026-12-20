@@ -90,6 +90,7 @@ pub struct SystemCapabilities {
     pub capture: CaptureStatus,
     pub renderer: crate::RendererStatus,
     pub native_capture: flat_capture::NativeCaptureCapability,
+    pub native_audio: flat_audio::NativeAudioCapability,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1047,6 +1048,7 @@ impl StudioEngine {
             capture,
             renderer: self.renderer_info(),
             native_capture: self.native_capture_capability(),
+            native_audio: self.native_audio_capability(),
         }
     }
 
