@@ -47,6 +47,7 @@ const captureProgram = () => {
   ctx.setTransform(ctx.canvas.width / width, 0, 0, ctx.canvas.height / height, 0, 0);
   composeProgram(ctx, {
     project: state.project,
+    monitor: state.osMonitorStatus,
     slide: shown.slide,
     blend: "blend" in shown ? shown.blend : undefined,
     keystroke: state.keystroke,
@@ -190,6 +191,10 @@ function Studio() {
     window.addEventListener("keydown", handleHotkey, true);
     return () => window.removeEventListener("keydown", handleHotkey, true);
   }, [ready]);
+  const monitoring = useStudio((s) => !!s.osMonitorStatus?.running);
+  const pollMonitor = useStudio((s) => s.getOsMonitorStatus);
+  const previewZoom = useStudio((s) => s.api.backend === "browser" && s.osMonitorStatus?.smartZoomActive);
+  usePolling(pollMonitor, previewZoom ? 32 : 200, ready && monitoring);
   usePolling(pollMeters, 100, ready && metering);
   usePolling(pollOutput, 500, ready);
   // ブラウザ版はエンジン側で内容が増えないので、Tauri だけで回す

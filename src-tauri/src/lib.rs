@@ -2,6 +2,7 @@ pub mod chat;
 mod commands;
 pub mod engine;
 pub mod obs_ws;
+pub mod os_hooks;
 #[doc(hidden)]
 pub mod multistream;
 pub use multistream::{StreamTargetRequest, StreamTargetStatus};
@@ -22,6 +23,10 @@ pub fn run() {
         .manage(obs.clone())
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::start_os_monitor,
+            commands::stop_os_monitor,
+            commands::get_os_monitor_status,
+            commands::simulate_os_event,
             commands::start_obs_websocket,
             commands::stop_obs_websocket,
             commands::get_obs_websocket_status,

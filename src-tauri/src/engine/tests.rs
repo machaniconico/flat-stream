@@ -571,3 +571,47 @@ fn obs_import_selects_current_scene_and_respects_replay() {
     assert_eq!(result.project.slides[0].name, "本番");
     assert_eq!(engine.selected_slide_id(), Some(result.project.slides[0].id.clone()));
 }
+
+#[test]
+fn replay_starts_os_monitor_only_when_privacy_guard_is_enabled() {
+    let engine = StudioEngine::with_capture_devices(Default::default());
+    engine.start_replay_buffer().unwrap();
+    assert!(!lock(&engine.os_monitor).status().running);
+    engine.stop_replay_buffer().unwrap();
+
+    let mut project = engine.get_project();
+    project.privacy_guard.enabled = true;
+    engine.import_project_json(&project.to_json().unwrap()).unwrap();
+    assert!(!lock(&engine.os_monitor).status().running);
+    engine.start_replay_buffer().unwrap();
+    assert!(lock(&engine.os_monitor).status().running);
+    engine.stop_replay_buffer().unwrap();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn simulated_monitor_masks_program_and_stop_restores_pixels() {
+    use crate::os_hooks::OsSnapshot;
+
+    let engine = StudioEngine::with_capture_devices(Default::default());
+    let mut slide = Slide::new("test", "Test");
+    slide.background = "#ffffff".into();
+    engine.replace_slides(vec![slide], "test").unwrap();
+    engine.set_studio_mode(true);
+    lock(&engine.scene).project.privacy_guard.enabled = true;
+    let render = || lock(&engine.scene).render_program((64, 36)).unwrap().0;
+    let original = render();
+    let mut monitor = lock(&engine.os_monitor);
+    assert!(!monitor.start().supported);
+    let status = monitor.simulate_event(OsSnapshot {
+        foreground_title: Some("Editor - .env".into()),
+        ..Default::default()
+    });
+    assert!(status.privacy_masked);
+    let mut expected = original.clone();
+    flat_render::apply_privacy_blur(&mut expected, 24);
+    assert_ne!(original, expected);
+    assert_eq!(render(), expected);
+    assert!(!monitor.stop().running);
+    assert_eq!(render(), original);
+}

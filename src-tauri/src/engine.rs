@@ -1,4 +1,5 @@
 use crate::chat::{ChatConnectConfig, ChatManager, ChatStatus};
+use crate::os_hooks::{OsAutomationEvaluator, OsMonitorManager};
 use crate::output::{OutputPipeline, Worker};
 use crate::whisper::{AudioTap, LiveSubtitleState, WhisperConfig, WhisperManager, WhisperStatus};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -17,7 +18,8 @@ use flat_render::{Frame, SoftwareRenderer};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError},
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -34,6 +36,7 @@ const SUBTITLE_DISPLAY_MS: u64 = 3500;
 pub struct StudioEngine {
     // Keep discovery off the scene lock. Capabilities reuse the latest picker scan.
     video_specs: Mutex<Option<Vec<String>>>,
+    pub(crate) os_monitor: Arc<Mutex<OsMonitorManager>>,
     pub(crate) whisper: Mutex<WhisperManager>,
     pub(crate) chat: Mutex<ChatManager>,
     pub(crate) scene: Arc<Mutex<StudioState>>,
@@ -47,6 +50,8 @@ pub struct PreviewFrame {
     pub width: u32,
     pub height: u32,
     pub interpolating: bool,
+    pub privacy_masked: bool,
+    pub zoom_override: Option<flat_core::SmartZoomConfig>,
 }
 
 #[derive(Serialize)]
@@ -114,6 +119,10 @@ impl SubtitleDisplay {
 }
 
 pub(crate) struct StudioState {
+    pub(crate) os_evaluator: OsAutomationEvaluator,
+    pub(crate) os_simulation_time: (u64, Instant),
+    pub(crate) os_privacy_masked: bool,
+    pub(crate) os_smart_zoom_override: Option<flat_core::SmartZoomConfig>,
     pub(crate) project: Project,
     selected: Option<String>,
     transition: Option<Transition>,
@@ -178,6 +187,10 @@ impl StudioEngine {
 
     fn with_capture_devices(capture_devices: CaptureDevices) -> Self {
         let mut scene = StudioState {
+            os_evaluator: Default::default(),
+            os_simulation_time: (0, Instant::now()),
+            os_privacy_masked: false,
+            os_smart_zoom_override: None,
             project: Project::default(),
             selected: None,
             transition: None,
@@ -209,11 +222,13 @@ impl StudioEngine {
         scene
             .replace_project(Project::from_preset(PresetKind::GameStream))
             .expect("the GameStream preset has valid audio sources");
+        let scene = Arc::new(Mutex::new(scene));
         Self {
+            os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),
             video_specs: Mutex::default(),
             whisper: Mutex::default(),
             chat: Mutex::default(),
-            scene: Arc::new(Mutex::new(scene)),
+            scene,
             worker: Mutex::new(None),
         }
     }
@@ -475,14 +490,19 @@ impl StudioEngine {
     }
 
     pub fn render_monitor(&self, vertical: bool, program: bool) -> StudioResult<PreviewFrame> {
-        let (frame, interpolating) = {
+        let ((frame, interpolating), privacy_masked, zoom_override) = {
             let mut scene = lock(&self.scene);
             let size = scene.canvas(vertical);
-            if program {
+            let rendered = if program {
                 scene.render_program(size)?
             } else {
                 scene.render(size)?
-            }
+            };
+            (
+                rendered,
+                scene.os_privacy_masked && scene.project.privacy_guard.enabled,
+                scene.os_smart_zoom_override.filter(|_| scene.project.smart_zoom.enabled),
+            )
         };
         let jpeg = frame.encode_jpeg(80).map_err(err)?;
         Ok(PreviewFrame {
@@ -490,6 +510,8 @@ impl StudioEngine {
             width: frame.width,
             height: frame.height,
             interpolating,
+            privacy_masked,
+            zoom_override,
         })
     }
 
@@ -734,6 +756,24 @@ impl StudioEngine {
         config.sanitize();
         lock(&self.scene).project.dual_canvas = config.clone();
         config
+    }
+
+    // Call before publishing the output, without holding the scene lock.
+    pub(crate) fn start_output_privacy_monitor(&self) {
+        if !lock(&self.scene).project.privacy_guard.enabled {
+            return;
+        }
+        match self.os_monitor.try_lock() {
+            Ok(mut monitor) => monitor.start_for_privacy_guard(),
+            Err(TryLockError::Poisoned(error)) => error.into_inner().start_for_privacy_guard(),
+            Err(TryLockError::WouldBlock) => {
+                // A concurrent monitor command must not delay output startup.
+                let monitor = self.os_monitor.clone();
+                let _ = thread::Builder::new()
+                    .name("os-monitor-start".into())
+                    .spawn(move || lock(&monitor).start_for_privacy_guard());
+            }
+        }
     }
 
     pub fn update_output_config(&self, mut config: OutputConfig) -> StudioResult<OutputConfig> {
@@ -1112,7 +1152,10 @@ impl StudioState {
                 &frames,
             )
             .map_err(err)?;
-        flat_render::apply_smart_zoom(&mut frame, &project.smart_zoom);
+        let zoom = self.os_smart_zoom_override.as_ref()
+            .filter(|_| project.smart_zoom.enabled)
+            .unwrap_or(&project.smart_zoom);
+        flat_render::apply_smart_zoom(&mut frame, zoom);
         if let Some((text, start)) = &self.keystroke {
             let elapsed = start.elapsed().as_millis() as u64;
             let cfg = &project.keystroke_overlay;
@@ -1121,6 +1164,9 @@ impl StudioState {
             } else {
                 flat_render::draw_keystroke_hud_at(&mut frame, text, cfg, elapsed);
             }
+        }
+        if self.os_privacy_masked && project.privacy_guard.enabled {
+            flat_render::apply_privacy_blur(&mut frame, project.privacy_guard.blur_strength.into());
         }
         Ok((frame, interpolating))
     }

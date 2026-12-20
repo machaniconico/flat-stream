@@ -678,10 +678,44 @@ function Highlights() {
 
 const defaults = defaultDirector();
 
+function OsMonitor() {
+  const status = useStudio((s) => s.osMonitorStatus);
+  const pending = useStudio((s) => s.osMonitorPending);
+  const error = useStudio((s) => s.osMonitorError) ?? status?.lastError;
+  const { startOsMonitor, stopOsMonitor } = useStudio.getState();
+  const running = status?.running;
+  const masked = status?.privacyMasked;
+  const message = masked
+    ? `保護発動中・一致したキーワード「${status.matchedKeyword ?? "非表示"}」`
+    : running ? status.activeWindowLabel ?? "ウィンドウ情報を待っています。" : "OS 監視は停止中です。";
+  return (
+    <section aria-label="OS 監視" className="mt-3 space-y-2 border-t border-line pt-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button type="button" className="btn pointer-coarse:min-h-11" disabled={pending}
+          aria-busy={pending} onClick={() => void (running ? stopOsMonitor() : startOsMonitor())}>
+          {running ? "OS 監視を停止" : "OS 監視を開始"}
+        </button>
+        <StatusPill tone={masked ? "warn" : running ? "on" : "idle"}>
+          {masked ? "保護発動中" : running ? "監視中" : "停止中"}
+        </StatusPill>
+      </div>
+      <p className="text-xs leading-relaxed text-muted [overflow-wrap:anywhere]">
+        {message}
+        {status?.smartZoomActive && <span className="block text-ink">クリック位置にズーム中</span>}
+      </p>
+      {status && !status.supported && (
+        <p role="status" className="text-xs text-warn">この環境では OS の自動検出は非対応です。シミュレーションのみ利用できます。</p>
+      )}
+      {error && <p role="alert" className="text-xs text-warn">{error}</p>}
+    </section>
+  );
+}
+
 function PrivacyGuard() {
   const config = useStudio((s) => s.project.privacy_guard ?? defaults.privacy_guard);
   const update = useStudio((s) => s.updatePrivacyGuard);
   const hint = useId();
+  const notificationHint = useId();
   // Keep separators and IME input intact until the field loses focus.
   const [draft, setDraft] = useState<string>();
   return (
@@ -690,12 +724,13 @@ function PrivacyGuard() {
         <input type="checkbox" checked={config.enabled} onChange={(e) => update({ enabled: e.target.checked })} />
         自動プライバシー保護
       </label>
-      <p className="text-xs text-warn">現在は設定の保存のみです。配信・録画の映像にぼかしはかかりません。</p>
+      <p className="text-xs text-muted">検出対象は前面ウィンドウのタイトルのみです。背面のウィンドウや他のモニターの表示内容は検出対象外です。キーワードが一致すると映像全体をぼかします。</p>
       <label className="flex min-h-8 items-center gap-2 pointer-coarse:min-h-11">
-        <input type="checkbox" checked={config.blur_notifications}
+        <input type="checkbox" checked={config.blur_notifications} aria-describedby={notificationHint}
           onChange={(e) => update({ blur_notifications: e.target.checked })} />
         通知をぼかす
       </label>
+      <p id={notificationHint} className="text-xs text-muted">（未対応: 現在は設定の保存のみ。OS 通知トーストの個別ぼかしは今後対応予定）</p>
       <label className="block">
         <span className="label">機密ウィンドウキーワード</span>
         <input className="field" aria-describedby={hint} value={draft ?? config.sensitive_window_keywords.join(", ")}
@@ -720,11 +755,25 @@ function Director() {
   const busy = useStudio((s) => s.pending.project);
   const { updateSmartZoom, updateKeystrokeOverlay, updateAutoHighlight } = useStudio.getState();
   const guard = useStudio((s) => s.project.privacy_guard ?? defaults.privacy_guard);
+  const privacyMasked = useStudio((s) => s.osMonitorStatus?.privacyMasked);
+  const matchedKeyword = useStudio((s) => s.osMonitorStatus?.matchedKeyword);
+  const monitorRunning = useStudio((s) => s.osMonitorStatus?.running);
+  const monitorSupported = useStudio((s) => s.osMonitorStatus?.supported);
   const count = [zoom, hud, auto, guard].filter((c) => c.enabled).length;
   return (
     <div className="p-3">
-      <Disclosure title="解説・AI ディレクター"
-        status={<StatusPill tone={count ? "on" : "idle"}>{count ? `${count} 件 ON` : "OFF"}</StatusPill>}>
+      <Disclosure title="解説・AI ディレクター" unmountOnClose
+        status={<StatusPill tone={count ? "on" : "idle"}>{count ? `${count} 件 ON` : "OFF"}</StatusPill>}
+        notice={privacyMasked ? (
+          <p key="privacy-mask" role="alert" className="mx-2 mb-2 rounded-md border border-warn/40 bg-warn/10 px-2 py-1.5 text-xs font-semibold text-warn [overflow-wrap:anywhere]">
+            自動プライバシー保護が発動中（キーワード: {matchedKeyword ?? "非表示"}）
+          </p>
+        ) : guard.enabled && (!monitorRunning || !monitorSupported) ? (
+          <p key="privacy-inactive" role="status" className="px-2 pb-2 text-xs text-warn">
+            {monitorSupported === false ? "この環境では OS 監視の自動検出に対応していません。" : "OS 監視は稼働していません。"}
+            自動ぼかしは無効です。
+          </p>
+        ) : null}>
         {locked && <p className="mb-2 text-warn">出力とスタジオモードを停止すると変更できます。</p>}
         <fieldset disabled={busy || locked}
           className="min-w-0 space-y-2 disabled:opacity-60 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_input]:min-h-11">
@@ -733,6 +782,7 @@ function Director() {
               onChange={(e) => updateSmartZoom({ enabled: e.target.checked })} />
             スマートズーム
           </label>
+          <p className="text-xs text-muted">OS 監視中はクリックした位置にズームし、3.5 秒後に元の表示へ滑らかに戻ります。</p>
           <Slider label="倍率" min={1} max={3} step={0.1} value={zoom.scale}
             display={`${zoom.scale.toFixed(1)}×`} onChange={(scale) => updateSmartZoom({ scale })} />
           <div className="grid grid-cols-2 gap-3">
@@ -765,6 +815,7 @@ function Director() {
           </div>
           <PrivacyGuard />
         </fieldset>
+        <OsMonitor />
       </Disclosure>
     </div>
   );

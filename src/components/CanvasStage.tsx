@@ -8,10 +8,11 @@ import {
   SNAP_THRESHOLD,
   snapRectToCanvas,
 } from "../lib/scene";
-import type { Rect } from "../lib/types";
+import type { Rect, SmartZoomConfig } from "../lib/types";
 import { currentSlide, displaySlide, programSlide, useStudio } from "../store/studio";
 
-type PreviewImages = { landscape: HTMLImageElement | null; portrait: HTMLImageElement | null };
+type PreviewImage = { bitmap: HTMLImageElement; masked: boolean; zoom?: SmartZoomConfig | null };
+type PreviewImages = { landscape: PreviewImage | null; portrait: PreviewImage | null };
 
 /** Tauri: render_preview_frame を直列に呼ぶ。送出中だけ PROGRAM を最大 60fps で取得する */
 function useTauriPreview(images: React.RefObject<PreviewImages>, program = false) {
@@ -35,7 +36,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
           image.src = frame.dataUrl;
           await image.decode();
           if (stopped) return;
-          images.current[vertical ? "portrait" : "landscape"] = image;
+          images.current[vertical ? "portrait" : "landscape"] = { bitmap: image, masked: !!frame.privacyMasked, zoom: frame.zoomOverride };
         }
         const now = performance.now();
         stamps.push(now);
@@ -152,18 +153,22 @@ function CanvasView({
         ctx.fillStyle = shown.slide.background;
         ctx.fillRect(0, 0, view.width, view.height);
         if (image) {
-          ctx.drawImage(image, 0, 0, view.width, view.height);
+          ctx.drawImage(image.bitmap, 0, 0, view.width, view.height);
           const { stack } = resolveOverlays(
             state.project,
             shown.slide,
             state.subtitle,
             state.subtitleEnabled,
           );
-          if (!("blend" in shown)) drawOverlaysOnRendered(ctx, stack, state.project, vertical);
+          if (!image.masked && !("blend" in shown)) {
+            const project = image.zoom ? { ...state.project, smart_zoom: image.zoom } : state.project;
+            drawOverlaysOnRendered(ctx, stack, project, vertical);
+          }
         }
       } else {
         composeProgram(ctx, {
           project: state.project,
+          monitor: state.osMonitorStatus,
           slide: shown.slide,
           blend: !reduced && "blend" in shown ? shown.blend : undefined,
           keystroke: state.keystroke,

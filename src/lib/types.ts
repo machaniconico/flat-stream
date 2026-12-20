@@ -355,6 +355,8 @@ export interface AudioMeters {
 
 /** PreviewFrame は Rust 側で camelCase */
 export interface PreviewFrame {
+  privacyMasked?: boolean;
+  zoomOverride?: SmartZoomConfig | null;
   dataUrl: string;
   width: number;
   height: number;
@@ -566,4 +568,24 @@ export interface ObsImportReport {
 export interface ObsImportResult {
   project: Project;
   report: ObsImportReport;
+}
+
+export interface OsEventInput {
+  foregroundTitle?: string | null;
+  cursorNorm?: [number, number] | null;
+  leftButtonDown?: boolean;
+  timestampMs?: number;
+}
+
+export interface OsMonitorStatus {
+  running: boolean;
+  supported: boolean;
+  privacyMasked: boolean;
+  matchedKeyword: string | null;
+  activeWindowLabel: string | null;
+  smartZoomActive: boolean;
+  smartZoomFocus: [number, number] | null;
+  /** Browser preview renders the zoom itself. Native frames arrive already scaled. */
+  smartZoomScale?: number;
+  lastError: string | null;
 }

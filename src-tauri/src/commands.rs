@@ -2,6 +2,7 @@ use crate::{
     StreamTargetRequest, StreamTargetStatus,
     chat::{ChatConnectConfig, ChatStatus},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
+    os_hooks::{OsMonitorStatus, OsSnapshot},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
     output::{OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport, SystemCapabilities},
     whisper::{WhisperConfig, WhisperStatus},
@@ -473,4 +474,24 @@ pub async fn remove_studio_macro(studio: Studio<'_>, macro_id: String) -> Studio
 #[tauri::command]
 pub async fn run_studio_macro(studio: Studio<'_>, macro_id: String) -> StudioResult<usize> {
     blocking(studio, move |engine| engine.run_studio_macro(macro_id)).await
+}
+
+#[tauri::command]
+pub async fn start_os_monitor(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
+    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).start())).await
+}
+
+#[tauri::command]
+pub async fn stop_os_monitor(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
+    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).stop())).await
+}
+
+#[tauri::command]
+pub async fn get_os_monitor_status(studio: Studio<'_>) -> StudioResult<OsMonitorStatus> {
+    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).status())).await
+}
+
+#[tauri::command]
+pub async fn simulate_os_event(studio: Studio<'_>, event: OsSnapshot) -> StudioResult<OsMonitorStatus> {
+    blocking(studio, move |engine| Ok(crate::engine::lock(&engine.os_monitor).simulate_event(event))).await
 }

@@ -16,7 +16,7 @@ import type {
   AudioSourceConfig,
   CaptureStatus,
   ChatConnectConfig,
-  ChatStatus,
+  ChatStatus, OsMonitorStatus, OsEventInput,
   CommentItem,
   ExportInfo,
   LiveSubtitleState,
@@ -33,6 +33,21 @@ import type {
   WhisperConfig,
   WhisperStatus,
 } from "./types";
+
+// Browser preview accepts explicit snapshots only. Never retain the original title.
+function redactWindowLabel(text: string) {
+  return text
+    .replace(/(rtmps?:\/\/[^/\s]+\/[^/\s]+\/)[^\s"',;(){}]+/gi, "$1[REDACTED]")
+    .replace(/(bearer[ \t]+)[\w.~+\/=-]+/gi, "$1[REDACTED]")
+    .replace(/(?:sk-|ghp_|AIza)[\w.~+\/=-]+/g, "[REDACTED]");
+}
+
+function stoppedMonitor(): OsMonitorStatus {
+  return {
+    running: false, supported: false, privacyMasked: false, matchedKeyword: null,
+    activeWindowLabel: null, smartZoomActive: false, smartZoomFocus: null, lastError: null,
+  };
+}
 
 export interface ClipSink {
   /** endAt で終わる durationMs 分を書き出す。該当フレームが無ければ null */
@@ -205,6 +220,64 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const now = options.now ?? (() => Date.now());
   const started = now();
   let project: Project = presetProject("game_stream");
+  let monitor = stoppedMonitor();
+  let down = false;
+  let target: [number, number] | null = null;
+  let holdUntil = 0;
+  let lastTick = 0;
+  let clockOffset = 0;
+  const monitorStatus = (time = now() + clockOffset) => {
+    if (!project.privacy_guard?.enabled) {
+      monitor.privacyMasked = false;
+      monitor.matchedKeyword = null;
+    }
+    const zoom = project.smart_zoom;
+    if (!zoom?.enabled) target = null;
+    if (zoom && target) {
+      const returning = time >= holdUntil;
+      const elapsed = time - (returning ? Math.max(lastTick, holdUntil) : lastTick);
+      const weight = 1 - (1 - zoom.smoothing) ** (Math.max(1, elapsed) / 16);
+      const [x, y] = monitor.smartZoomFocus ?? [zoom.focus_x, zoom.focus_y];
+      const [tx, ty] = returning ? [zoom.focus_x, zoom.focus_y] : target;
+      const focus: [number, number] = [x + (tx - x) * weight, y + (ty - y) * weight];
+      monitor.smartZoomFocus = focus;
+      const scale = monitor.smartZoomScale ?? zoom.scale;
+      const goal = returning ? zoom.scale : Math.min(3, zoom.scale * 1.5);
+      monitor.smartZoomScale = scale + (goal - scale) * weight;
+      if (returning && Math.max(Math.abs(focus[0] - tx), Math.abs(focus[1] - ty),
+        Math.abs(monitor.smartZoomScale - goal)) < 0.001) target = null;
+    }
+    lastTick = time;
+    monitor.smartZoomActive = !!target;
+    if (!target) {
+      monitor.smartZoomFocus = null;
+      delete monitor.smartZoomScale;
+    }
+    return clone(monitor);
+  };
+
+  const simulateOsEvent = (event: OsEventInput) => {
+    monitor.running = true;
+    const title = event.foregroundTitle ?? null;
+    const privacy = project.privacy_guard;
+    const lower = title?.toLowerCase();
+    const match = privacy?.sensitive_window_keywords.find((word) => word.trim() && lower?.includes(word.trim().toLowerCase()));
+    monitor.privacyMasked = !!(privacy?.enabled && match);
+    monitor.matchedKeyword = monitor.privacyMasked && match ? redactWindowLabel(match) : null;
+    monitor.activeWindowLabel = match ? "[保護対象ウィンドウ]" : title && redactWindowLabel(title);
+    const at = now();
+    const time = event.timestampMs ?? at;
+    clockOffset = time - at;
+    const cursor = event.cursorNorm;
+    if (project.smart_zoom?.enabled && !down && event.leftButtonDown && cursor?.every(Number.isFinite)) {
+      target = [clamp(cursor[0], 0, 1), clamp(cursor[1], 0, 1)];
+      holdUntil = time + 3500;
+      lastTick = time - 16;
+    }
+    down = !!event.leftButtonDown;
+    return monitorStatus(time);
+  };
+
   let selected = project.slides[0];
   let studioMode = false;
   let program: Slide | null = null;
@@ -543,6 +616,19 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   return {
     backend: "browser",
+    startOsMonitor: () => call(() => {
+      monitor.running = true;
+      return monitorStatus();
+    }),
+    stopOsMonitor: () => call(() => {
+      monitor = stoppedMonitor();
+      down = false;
+      target = null;
+      clockOffset = 0;
+      return clone(monitor);
+    }),
+    getOsMonitorStatus: () => call(() => monitorStatus()),
+    simulateOsEvent: (event) => call(() => simulateOsEvent(event)),
     updateDirector: (config) => call(() => {
       Object.assign(project, parseDirector(config));
     }),

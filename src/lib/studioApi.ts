@@ -10,7 +10,7 @@ import type {
   AudioMeters,
   AudioSourceConfig,
   ChatConnectConfig,
-  ChatStatus,
+  ChatStatus, OsMonitorStatus, OsEventInput,
   CommentItem,
   DirectorConfig,
   DualCanvasConfig,
@@ -44,6 +44,10 @@ import type {
 
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
+  startOsMonitor(): Promise<OsMonitorStatus>;
+  stopOsMonitor(): Promise<OsMonitorStatus>;
+  getOsMonitorStatus(): Promise<OsMonitorStatus>;
+  simulateOsEvent(event: OsEventInput): Promise<OsMonitorStatus>;
   startObsWebsocket?(port: number, password: string | null): Promise<ObsWsStatus>;
   stopObsWebsocket?(): Promise<ObsWsStatus>;
   getObsWebsocketStatus?(): Promise<ObsWsStatus>;
@@ -134,6 +138,10 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
+    startOsMonitor: () => invoke("start_os_monitor"),
+    stopOsMonitor: () => invoke("stop_os_monitor"),
+    getOsMonitorStatus: () => invoke("get_os_monitor_status"),
+    simulateOsEvent: (event) => invoke("simulate_os_event", { event }),
     startObsWebsocket: (port, password) => invoke("start_obs_websocket", { port, password }),
     stopObsWebsocket: () => invoke("stop_obs_websocket"),
     getObsWebsocketStatus: () => invoke("get_obs_websocket_status"),

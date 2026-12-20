@@ -86,6 +86,7 @@ export function Disclosure({
   children,
   notice,
   defaultOpen = false,
+  unmountOnClose = false,
 }: {
   title: string;
   status: ReactNode;
@@ -93,6 +94,7 @@ export function Disclosure({
   /** 閉じていても見せる内容(エラーや直近の結果) */
   notice?: ReactNode;
   defaultOpen?: boolean;
+  unmountOnClose?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const id = useId();
@@ -117,7 +119,7 @@ export function Disclosure({
       </div>
       {notice}
       <div id={id} hidden={!open} className="border-t border-line p-2">
-        {children}
+        {(open || !unmountOnClose) && children}
       </div>
     </div>
   );

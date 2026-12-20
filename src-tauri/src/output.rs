@@ -617,9 +617,12 @@ impl StudioEngine {
 
     pub fn start_replay_buffer(&self) -> StudioResult<()> {
         let mut worker = lock(&self.worker);
-        let mut scene = lock(&self.scene);
+        let scene = lock(&self.scene);
         let config = OutputPipeline::config(&scene.project.output)?;
         let seconds = scene.project.output.replay_buffer_seconds;
+        drop(scene);
+        self.start_output_privacy_monitor();
+        let mut scene = lock(&self.scene);
         self.ensure_worker(&mut worker)?;
         if !scene.output.active() {
             scene.output.audio_remainder = 0;
@@ -654,6 +657,7 @@ impl StudioEngine {
         let encoder =
             FfmpegOutput::record_file(config.clone(), std::path::absolute(path).map_err(err)?)
                 .map_err(err)?;
+        self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
         self.ensure_worker(&mut worker)?;
         if !scene.output.active() {
@@ -699,6 +703,7 @@ impl StudioEngine {
         if let Some(error) = sink.error {
             return Err(error);
         }
+        self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
         self.ensure_worker(&mut worker)?;
         if !scene.output.active() {
@@ -748,10 +753,14 @@ impl StudioEngine {
             .into_iter()
             .map(|r| Target::start(r, spawn))
             .collect();
+        let live = targets.iter().any(|t| t.sink.live());
+        if live {
+            self.start_output_privacy_monitor();
+        }
         let mut scene = lock(&self.scene);
         scene.output.streaming = StreamSink::default();
         scene.output.targets.clear();
-        if !targets.iter().any(|t| t.sink.live()) {
+        if !live {
             return Err("No stream target could be started".into());
         }
         self.ensure_worker(&mut worker)?;

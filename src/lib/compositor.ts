@@ -11,12 +11,13 @@ import {
 } from "./scene";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
 import { filterPixels, sourceWindow } from "./filters";
-import type { Keystroke, Layer, Project, Rect, Slide } from "./types";
+import type { Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
 export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
 
 export interface ComposeInput {
+  monitor?: OsMonitorStatus | null;
   project: Project;
   slide: Slide;
   blend?: { from: Slide; progress: number };
@@ -539,6 +540,30 @@ let sceneBuffer: HTMLCanvasElement | undefined;
 
 /** spec 座標系(例 1920x1080)へ描画する。呼び出し側で ctx.scale しておく */
 export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
+  const { monitor, project } = input;
+  const focus = monitor?.smartZoomFocus;
+  const zoom = project.smart_zoom;
+  if (focus && zoom?.enabled) {
+    const smart_zoom = { ...zoom, focus_x: focus[0], focus_y: focus[1], scale: monitor.smartZoomScale ?? zoom.scale };
+    input = { ...input, project: { ...project, smart_zoom } };
+  }
+  paintProgram(ctx, input);
+  if (monitor?.privacyMasked && project.privacy_guard?.enabled) {
+    ctx.save();
+    ctx.resetTransform();
+    ctx.globalCompositeOperation = "copy";
+    ctx.filter = `blur(${project.privacy_guard.blur_strength}px)`;
+    ctx.drawImage(ctx.canvas, 0, 0);
+    ctx.restore();
+    ctx.save();
+    ctx.resetTransform();
+    ctx.fillStyle = "rgba(10, 12, 18, 0.47)";
+    ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.restore();
+  }
+}
+
+function paintProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
   const { blend, slide, project, vertical } = input;
   const { kind, fade_color } = slide.transition;
   if (!blend || !kind || kind === "magic_move" || kind === "cut") return paintScene(ctx, input);

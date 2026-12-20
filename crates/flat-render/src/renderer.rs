@@ -974,6 +974,75 @@ fn external_frames_override_media_and_browser_cards() {
     assert_eq!(render(browser, &frames).pixel(100, 60), Some(color));
 }
 
+/// Two sliding sums keep the work per pixel independent of the blur radius.
+/// Clip the kernel at the edges so a corner pixel is never repeated.
+pub fn apply_privacy_blur(frame: &mut Frame, strength: u32) {
+    if !frame.is_valid() {
+        return;
+    }
+    let radius = strength.clamp(4, 48) as usize;
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut horizontal = vec![[0u8; 4]; w * h];
+    for (row, out) in frame.data.chunks_exact(w * 4).zip(horizontal.chunks_exact_mut(w)) {
+        let mut sum = [0u32; 4];
+        for i in 0..w + radius {
+            for c in 0..4 {
+                if i < w {
+                    sum[c] += u32::from(row[i * 4 + c]);
+                }
+                if i > 2 * radius {
+                    sum[c] -= u32::from(row[(i - 2 * radius - 1) * 4 + c]);
+                }
+            }
+            if i >= radius {
+                let count = (i + 1).min(w) - i.saturating_sub(2 * radius);
+                out[i - radius] = sum.map(|v| (v / count as u32) as u8);
+            }
+        }
+    }
+
+    let mut columns = vec![[0u32; 4]; w];
+    for i in 0..h + radius {
+        let count = (i + 1).min(h) - i.saturating_sub(2 * radius);
+        for (x, sum) in columns.iter_mut().enumerate() {
+            for c in 0..4 {
+                if i < h {
+                    sum[c] += u32::from(horizontal[i * w + x][c]);
+                }
+                if i > 2 * radius {
+                    sum[c] -= u32::from(horizontal[(i - 2 * radius - 1) * w + x][c]);
+                }
+            }
+            if i >= radius {
+                let offset = ((i - radius) * w + x) * 4;
+                frame.data[offset..offset + 4].copy_from_slice(&sum.map(|v| (v / count as u32) as u8));
+            }
+        }
+    }
+    frame.fill_rect(0, 0, w as i32, h as i32, [10, 12, 18, 120], 1.0);
+}
+
+#[test]
+fn privacy_blurs_edges_in_both_directions() {
+    let mut frame = Frame::filled(32, 32, [0, 0, 0, 255]);
+    frame.fill_rect(16, 16, 16, 16, [255; 4], 1.0);
+    apply_privacy_blur(&mut frame, 0);
+    let red = |x, y| frame.pixel(x, y).unwrap()[0];
+    assert!(red(0, 0) < red(15, 24) && red(15, 24) < red(16, 24));
+    assert!(red(16, 24) < red(31, 31) && red(31, 31) < 150);
+    assert_eq!(red(15, 24), red(24, 15));
+}
+
+#[test]
+fn privacy_handles_empty_and_tiny_frames() {
+    for (w, h) in [(0, 0), (1, 1), (1, 64), (64, 1)] {
+        let mut frame = Frame::filled(w, h, [255; 4]);
+        apply_privacy_blur(&mut frame, u32::MAX);
+        assert_eq!(frame.data.len(), (w * h * 4) as usize);
+        assert!(frame.data.chunks_exact(4).all(|p| p[0] < 150 && p[3] == 255));
+    }
+}
+
 /// Sample a viewport from the enlarged canvas without allocating that canvas.
 pub fn apply_smart_zoom(frame: &mut Frame, zoom: &flat_core::SmartZoomConfig) {
     let mut zoom = *zoom;

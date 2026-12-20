@@ -27,7 +27,7 @@ import type {
   AudioSourceConfig,
   AudioSourceKind,
   ChatConnectConfig,
-  ChatStatus,
+  ChatStatus, OsMonitorStatus, OsEventInput,
   DirectorConfig,
   Keystroke,
   DualCanvasConfig,
@@ -93,6 +93,13 @@ export interface StudioState {
   meters: AudioMeters | null;
   tab: SidebarTab;
   toasts: Toast[];
+  osMonitorStatus: OsMonitorStatus | null;
+  osMonitorPending: boolean;
+  osMonitorError: string | null;
+  startOsMonitor(): Promise<void>;
+  stopOsMonitor(): Promise<void>;
+  getOsMonitorStatus(): Promise<void>;
+  simulateOsEvent(event: OsEventInput): Promise<void>;
   chatStatus: ChatStatus | null;
   /** connect_chat は接続完了前に返る。connected か lastError が出るまで true */
   chatConnecting: boolean;
@@ -269,6 +276,9 @@ const initialData = () => ({
   meters: null,
   tab: "inspector" as SidebarTab,
   toasts: [] as Toast[],
+  osMonitorStatus: null,
+  osMonitorPending: false,
+  osMonitorError: null,
   chatStatus: null,
   chatConnecting: false,
   whisperStatus: null,
@@ -363,6 +373,39 @@ export const needsLivePolling = (
 
 export const useStudio = create<StudioState>()((set, get) => {
   const api = () => get().api;
+  let monitorSeq = 0;
+  let monitorChange: Promise<void> | undefined;
+  const monitorRequest = (request: (engine: StudioApi) => Promise<OsMonitorStatus>, poll = false): Promise<void> => {
+    if (get().osMonitorPending) return Promise.resolve();
+    const engine = api();
+    const seq = ++monitorSeq;
+    if (!poll) set({ osMonitorPending: true, osMonitorError: null });
+    const run = async () => {
+      try {
+        const osMonitorStatus = await request(engine);
+        if (seq === monitorSeq && engine === api()) set({ osMonitorStatus, osMonitorError: null });
+      } catch {
+        if (seq === monitorSeq && engine === api()) set({ osMonitorError: "OS 監視の状態を確認できませんでした。再試行してください。" });
+      } finally {
+        if (!poll && engine === api()) {
+          monitorChange = undefined;
+          set({ osMonitorPending: false });
+        }
+      }
+    };
+    const result = run();
+    if (!poll) monitorChange = result;
+    return result;
+  };
+
+  const ensurePrivacyMonitor = async () => {
+    if (!get().project.privacy_guard?.enabled) return;
+    const engine = api();
+    if (get().osMonitorPending) await monitorChange;
+    if (engine === api() && get().project.privacy_guard?.enabled && !get().osMonitorStatus?.running) {
+      await get().startOsMonitor();
+    }
+  };
 
   const notify: StudioState["notify"] = (tone, message, action) => {
     const id = ++counter;
@@ -403,6 +446,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           ? s.currentSlideId
           : (project.slides[0]?.id ?? ""),
       }));
+      void ensurePrivacyMonitor();
     } catch (error) {
       notify("error", `状態の再取得に失敗しました: ${String(error)}`);
     }
@@ -604,6 +648,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       // 旧プロジェクトの「元に戻す」(削除の復元など)は新しいプロジェクトに混入させない
       toasts: s.toasts.filter((t) => !t.action),
     }));
+    return ensurePrivacyMonitor();
   };
 
   const persistTargets = async (targets: StreamTargetRequest[]) => {
@@ -762,11 +807,22 @@ export const useStudio = create<StudioState>()((set, get) => {
     api: createStudioApi({ clip: browserClipSink }),
     ...initialData(),
 
+    startOsMonitor: () => monitorRequest(async (engine) => {
+      await flushWrites();
+      return engine.startOsMonitor();
+    }),
+    stopOsMonitor: () => monitorRequest((engine) => engine.stopOsMonitor()),
+    getOsMonitorStatus: () => monitorRequest((engine) => engine.getOsMonitorStatus(), true),
+    simulateOsEvent: (event) => monitorRequest(async (engine) => {
+      await flushWrites();
+      return engine.simulateOsEvent(event);
+    }),
+
     async init() {
       set({ status: "loading", loadError: null });
       try {
         const project = await api().getProject();
-        loadProject(project);
+        const monitor = loadProject(project);
         // エンジン側にしかない状態(選択スライド・字幕表示・話題)を画面に合わせる
         const first = project.slides[0];
         if (first) await api().selectSlide(first.id);
@@ -779,6 +835,8 @@ export const useStudio = create<StudioState>()((set, get) => {
         ]);
         patchProject(() => ({ audio_sources }));
         set({ output, studioMode, status: "ready" });
+        await monitor;
+        await get().getOsMonitorStatus();
       } catch (error) {
         set({ status: "failed", loadError: String(error) });
         return;
@@ -806,7 +864,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const project = await switchProject(() => api().applyPreset(preset), "プリセットの適用に失敗しました");
       setPending("project", false);
       if (!project) return;
-      loadProject(project);
+      await loadProject(project);
       if (previous !== null) {
         notify("info", "プリセットを切り替えました", {
           label: "元に戻す",
@@ -835,7 +893,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       setPending("project", true);
       try {
         const { project, report } = await switchProject(() => api().importObsCollection(json));
-        loadProject(project);
+        await loadProject(project);
         notify("success", success?.message ?? `「${project.name}」を読み込みました`, success?.action);
         return report;
       } finally {
@@ -854,7 +912,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         } catch {
           completed = undefined;
         }
-        loadProject(
+        await loadProject(
           project,
           Array.isArray(completed) ? completed.filter((x) => typeof x === "string") : [],
         );
@@ -1514,7 +1572,10 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     updateSmartZoom: (patch) => updateDirector("smart_zoom", patch),
     updateKeystrokeOverlay: (patch) => updateDirector("keystroke_overlay", patch),
-    updatePrivacyGuard: (patch) => updateDirector("privacy_guard", patch),
+    updatePrivacyGuard(patch) {
+      updateDirector("privacy_guard", patch);
+      if (patch.enabled === true) void ensurePrivacyMonitor();
+    },
     updateAutoHighlight: (patch) => updateDirector("auto_highlight", patch),
     toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", () =>
       get().output?.virtualCameraLive ? api().stopVirtualCamera() : api().startVirtualCamera(device)),
@@ -1680,6 +1741,11 @@ export const useStudio = create<StudioState>()((set, get) => {
           set({ output, streamSecrets });
         } else {
           set({ output });
+        }
+        if (api().backend === "tauri" && isCapturing(output) &&
+          get().project.privacy_guard?.enabled && !get().osMonitorStatus?.running) {
+          // Native output startup can restart the monitor after a manual stop.
+          void get().getOsMonitorStatus();
         }
         if (output.recordingError && output.recordingError !== before?.recordingError) {
           notify("error", `録画が中断しました: ${output.recordingError}`);
