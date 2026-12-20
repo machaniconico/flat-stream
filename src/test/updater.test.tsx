@@ -274,7 +274,7 @@ describe("CI ワークフローと不変ファイル", () => {
 
   it("build.yml defines build-macos on macos-14 with ordered steps", () => {
     const block = job("build-macos");
-    expect(block).toMatch(/^ {4}runs-on: macos-14$/m);
+    expect(block).toMatch(/^ {4}runs-on: macos-latest$/m);
     expect(block).toMatch(/^ {4}needs: check$/m);
 
     // CI-1: if は他のビルドジョブと同一

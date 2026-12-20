@@ -123,7 +123,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     needs: check
     if: >-
       github.event_name == 'workflow_dispatch' ||
