@@ -438,6 +438,15 @@ export interface VirtualCameraCapability {
   setupHint: string | null;
 }
 
+export interface RendererStatus {
+  backend: "wgpu" | "software";
+  adapterName: string | null;
+  adapterBackend: string | null;
+  deviceType: "discrete" | "integrated" | "virtual" | "cpu" | "other" | null;
+  fallbackReason: string | null;
+  gpuErrorCount: number;
+}
+
 export interface SystemCapabilities {
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;
@@ -450,6 +459,7 @@ export interface SystemCapabilities {
   videoSources: string[];
   audioBuses: string[];
   capture: CaptureStatus;
+  renderer?: RendererStatus;
 }
 
 export type PreflightSeverity = "pass" | "warn" | "fail";

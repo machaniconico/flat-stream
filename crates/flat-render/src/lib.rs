@@ -1,3 +1,10 @@
+pub mod compositor;
+pub mod shader;
+pub mod wgpu_renderer;
+pub use compositor::*;
+pub use shader::*;
+pub use wgpu_renderer::*;
+
 mod filters;
 pub mod font;
 pub mod frame;
@@ -29,6 +36,8 @@ pub enum RenderError {
     Jpeg(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("gpu error: {0}")]
+    Gpu(String),
 }
 
 #[derive(Debug, Clone)]

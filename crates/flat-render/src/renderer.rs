@@ -131,7 +131,7 @@ impl SoftwareRenderer {
         }
     }
 
-    fn mapping(source_w: u32, source_h: u32, target_w: u32, target_h: u32, cover: bool) -> Mapping {
+    pub(crate) fn mapping(source_w: u32, source_h: u32, target_w: u32, target_h: u32, cover: bool) -> Mapping {
         let sw = source_w.max(1) as f32;
         let sh = source_h.max(1) as f32;
         let tw = target_w.max(1) as f32;
@@ -166,22 +166,8 @@ impl SoftwareRenderer {
         let background = parse_color(&slide.background);
         let mut frame = Frame::filled(target_w, target_h, background);
 
-        let mut layers: Vec<&Layer> = slide
-            .layers
-            .iter()
-            .filter(|l| l.transform.visible)
-            .collect();
-        flat_core::sort_layers_for_draw(&mut layers);
-
-        for layer in layers {
-            let captured = video_frames.and_then(|frames| match &layer.kind {
-                LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => frames.get(source_id),
-                LayerKind::Camera { device_id } => frames.get(device_id),
-                LayerKind::Guest { room_id, .. } => frames.get(&layer.id).or_else(|| frames.get(room_id)),
-                LayerKind::Media { path, .. } => frames.get(&layer.id).or_else(|| frames.get(path)),
-                LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
-                _ => None,
-            });
+        for layer in draw_order(slide) {
+            let captured = video_frames.and_then(|frames| capture(layer, frames));
             self.draw_layer(&mut frame, layer, mapping, captured);
         }
         Ok(frame)
@@ -194,36 +180,77 @@ impl SoftwareRenderer {
         mapping: Mapping,
         captured: Option<&Frame>,
     ) {
-        let mut t = layer.transform;
-        // 幅・高さは MAGIC_UNION_EXTENT_LIMIT まで保つ(目隠し union の右端・下端を切り詰めない)
-        t.sanitize_for_draw();
-        if !t.visible || t.opacity <= 0.0 || t.width <= 0.0 || t.height <= 0.0 {
+        let Some(PreparedLayer {
+            image: mut temp,
+            filters,
+            sample,
+            region,
+            crop,
+            radius,
+            opacity,
+            shadow,
+            blur,
+            work,
+            content,
+        }) = self.prepare_layer((frame.width, frame.height), layer, mapping, captured)
+        else {
             return;
-        }
-        // 端点 (x0, x1) / (y0, y1) を f64 のまま出力座標系へ写像する。
-        // 先に幅を上限クランプすると、左端が遠くにある巨大レイヤー(目隠し)の右端がずれて可視領域から外れる
-        let scale = mapping.scale as f64;
-        let width_f = t.width as f64 * scale;
-        let height_f = t.height as f64 * scale;
-        let x0 = mapping.offset_x as f64 + t.x as f64 * scale;
-        let y0 = mapping.offset_y as f64 + t.y as f64 * scale;
-        let x1 = x0 + width_f;
-        let y1 = y0 + height_f;
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return;
-        }
-        // ぼかし半径の上限は元(クリップ前)のレイヤーサイズ基準(クリップで結果が変わらないように)
-        let blur = if t.blur_radius > 0.0 {
-            let radius = (t.blur_radius * mapping.scale * 0.5).round().clamp(1.0, 256.0) as u32;
-            let min_side = width_f.round().min(height_f.round()).max(1.0);
-            radius.min((min_side / 2.0).floor().clamp(1.0, 256.0) as u32)
-        } else {
-            0
         };
+        crate::filters::apply_region(&mut temp, filters, sample);
+        if let Some(bounds) = crop {
+            apply_crop_mask(&mut temp, bounds, region);
+        }
+        if radius > 0.0 {
+            temp.apply_rounded_mask_region(
+                radius,
+                region.full_w,
+                region.full_h,
+                region.x0,
+                region.y0,
+            );
+        }
+        let (dest_x, dest_y) = if blur > 0 {
+            let mut padded = Frame::new((work.2 - work.0) as u32, (work.3 - work.1) as u32);
+            padded.composite(
+                &temp,
+                (content.0 - work.0) as i32,
+                (content.1 - work.1) as i32,
+                1.0,
+            );
+            padded.gaussian_blur(blur);
+            temp = padded;
+            (work.0 as i32, work.1 as i32)
+        } else {
+            (content.0 as i32, content.1 as i32)
+        };
+
+        if shadow {
+            self.composite_shadow(frame, &temp, dest_x, dest_y, opacity);
+        }
+        frame.composite(&temp, dest_x, dest_y, opacity);
+    }
+
+    pub(crate) fn prepare_layer<'a>(
+        &self,
+        size: (u32, u32),
+        layer: &'a Layer,
+        mapping: Mapping,
+        captured: Option<&Frame>,
+    ) -> Option<PreparedLayer<'a>> {
+        let Geometry {
+            t,
+            edges: [x0, y0, x1, y1],
+            width_f,
+            height_f,
+            blur,
+        } = geometry(layer, mapping)?;
+        if ![x0, y0, x1, y1].iter().all(|x| x.is_finite()) {
+            return None;
+        }
         // Leave enough transparent space for the Gaussian kernel on all sides.
         let pad = blur as i64 * 2;
-        let canvas_w = frame.width as i64;
-        let canvas_h = frame.height as i64;
+        let canvas_w = size.0 as i64;
+        let canvas_h = size.1 as i64;
         let shadow = self.style.drop_shadow && layer_has_shadow(&layer.kind);
         // margin はガウスカーネル到達範囲(<= pad)と影の到達範囲の和
         let margin = pad + if shadow { self.shadow_pad() } else { 0 };
@@ -235,12 +262,20 @@ impl SoftwareRenderer {
         let cx1 = x1.min((canvas_w + margin) as f64 + LAYER_GUARD);
         let cy1 = y1.min((canvas_h + margin) as f64 + LAYER_GUARD);
         if cx1 <= cx0 || cy1 <= cy0 {
-            return;
+            return None;
         }
         let origin_x = cx0.round() as i64;
         let origin_y = cy0.round() as i64;
-        let full_w = if cx0 == x0 && cx1 == x1 { width_f } else { cx1 - cx0 };
-        let full_h = if cy0 == y0 && cy1 == y1 { height_f } else { cy1 - cy0 };
+        let full_w = if cx0 == x0 && cx1 == x1 {
+            width_f
+        } else {
+            cx1 - cx0
+        };
+        let full_h = if cy0 == y0 && cy1 == y1 {
+            height_f
+        } else {
+            cy1 - cy0
+        };
         let full_w = full_w.round().max(1.0) as i64;
         let full_h = full_h.round().max(1.0) as i64;
         // ぼかし余白込みのレイヤー矩形
@@ -251,7 +286,7 @@ impl SoftwareRenderer {
             origin_y + full_h + pad,
         );
         if padded.0 >= canvas_w || padded.1 >= canvas_h || padded.2 <= 0 || padded.3 <= 0 {
-            return;
+            return None;
         }
 
         // 作業領域 = 余白込みレイヤー矩形 ∩ (キャンバスを margin だけ広げた範囲)。
@@ -270,7 +305,7 @@ impl SoftwareRenderer {
             work.3.min(origin_y + full_h),
         );
         if content.0 >= content.2 || content.1 >= content.3 {
-            return;
+            return None;
         }
         let region = LayerRegion {
             full_w: full_w as u32,
@@ -282,7 +317,11 @@ impl SoftwareRenderer {
         let content_h = (content.3 - content.1) as u32;
 
         // Never key out a privacy mask, even if a project supplies filters for it.
-        let filters: &[_] = if layer.is_privacy_mask() { &[] } else { &layer.filters };
+        let filters: &[_] = if layer.is_privacy_mask() {
+            &[]
+        } else {
+            &layer.filters
+        };
         let sample = region.source_window(filters, content_w, content_h);
         let paint = |tile: LayerRegion, w, h| {
             if let Some(captured) = captured {
@@ -296,13 +335,15 @@ impl SoftwareRenderer {
         // A wrapped source window spans at most four rectangles.
         let left = content_w.min(sample.full_w - sample.x0);
         let top = content_h.min(sample.full_h - sample.y0);
-        let mut temp = if left == content_w && top == content_h {
+        let temp = if left == content_w && top == content_h {
             paint(sample, content_w, content_h)
         } else {
             let mut image = Frame::new(content_w, content_h);
             for (x0, dx, w) in [(sample.x0, 0, left), (0, left, content_w - left)] {
                 for (y0, dy, h) in [(sample.y0, 0, top), (0, top, content_h - top)] {
-                    if w == 0 || h == 0 { continue; }
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
                     let tile = paint(LayerRegion { x0, y0, ..sample }, w, h);
                     for (row, pixels) in tile.data.chunks_exact(w as usize * 4).enumerate() {
                         let start = ((dy as usize + row) * content_w as usize + dx as usize) * 4;
@@ -312,15 +353,16 @@ impl SoftwareRenderer {
             }
             image
         };
-        crate::filters::apply_region(&mut temp, filters, sample);
         // crop はクリップ前の元の矩形 (x0, y0)-(x1, y1) に f64 で適用してから、レイヤー局所座標
         // (origin 基準)へ移して可視範囲にクランプする。クリップ後の幅に掛けると、巨大レイヤーで
         // crop の位置が元の矩形とずれる
         let mut crop = t.crop;
         crop.sanitize();
-        if crop.left > 0.0 || crop.top > 0.0 || crop.right > 0.0 || crop.bottom > 0.0 {
+        let crop = if crop.left > 0.0 || crop.top > 0.0 || crop.right > 0.0 || crop.bottom > 0.0 {
             let local = |edge: f64, origin: i64, full: i64| {
-                (edge - origin as f64).round().clamp(-1.0, full as f64 + 1.0) as i64
+                (edge - origin as f64)
+                    .round()
+                    .clamp(-1.0, full as f64 + 1.0) as i64
             };
             let bounds = (
                 local(x0 + width_f * crop.left as f64, origin_x, full_w),
@@ -328,46 +370,35 @@ impl SoftwareRenderer {
                 local(x1 - width_f * crop.right as f64, origin_x, full_w),
                 local(y1 - height_f * crop.bottom as f64, origin_y, full_h),
             );
-            apply_crop_mask(&mut temp, bounds, region);
-        }
-        let radius = t.corner_radius * mapping.scale;
-        if radius > 0.0 {
-            temp.apply_rounded_mask_region(
-                radius,
-                region.full_w,
-                region.full_h,
-                region.x0,
-                region.y0,
-            );
-        }
-        let (dest_x, dest_y) = if blur > 0 {
-            let mut padded =
-                Frame::new((work.2 - work.0) as u32, (work.3 - work.1) as u32);
-            padded.composite(
-                &temp,
-                (content.0 - work.0) as i32,
-                (content.1 - work.1) as i32,
-                1.0,
-            );
-            padded.gaussian_blur(blur);
-            temp = padded;
-            (work.0 as i32, work.1 as i32)
+            Some(bounds)
         } else {
-            (content.0 as i32, content.1 as i32)
+            None
         };
-
-        if shadow {
-            self.composite_shadow(frame, &temp, dest_x, dest_y, t.opacity);
-        }
-        frame.composite(&temp, dest_x, dest_y, t.opacity);
+        let radius = t.corner_radius * mapping.scale;
+        Some(PreparedLayer {
+            image: temp,
+            filters,
+            sample,
+            region,
+            crop,
+            radius,
+            opacity: t.opacity,
+            shadow,
+            blur,
+            work,
+            content,
+        })
     }
 
     /// 影フレームの余白(ぼかしとオフセットの到達範囲を含む)
-    fn shadow_pad(&self) -> i64 {
-        (self.style.shadow_blur as i64 * 2)
-            + self.style.shadow_offset_x.abs().ceil() as i64
-            + self.style.shadow_offset_y.abs().ceil() as i64
-            + 2
+    pub(crate) fn shadow_pad(&self) -> i64 {
+        // A pad over 4095 can never fit the software shadow texture limit.
+        let offset = |v: f32| (v.abs().ceil() as i64).min(4096);
+        (i64::from(self.style.shadow_blur) * 2
+            + offset(self.style.shadow_offset_x)
+            + offset(self.style.shadow_offset_y)
+            + 2)
+        .min(4096)
     }
 
     fn composite_shadow(
@@ -418,6 +449,86 @@ impl SoftwareRenderer {
     }
 }
 
+pub(crate) fn draw_order(slide: &Slide) -> Vec<&Layer> {
+    let mut layers: Vec<&Layer> = slide
+        .layers
+        .iter()
+        .filter(|l| l.transform.visible)
+        .collect();
+    flat_core::sort_layers_for_draw(&mut layers);
+    layers
+}
+
+pub(crate) fn capture<'a>(layer: &Layer, frames: &'a HashMap<String, Frame>) -> Option<&'a Frame> {
+    match &layer.kind {
+        LayerKind::Screen { source_id } | LayerKind::Window { source_id, .. } => {
+            frames.get(source_id)
+        }
+        LayerKind::Camera { device_id } => frames.get(device_id),
+        LayerKind::Guest { room_id, .. } => frames.get(&layer.id).or_else(|| frames.get(room_id)),
+        LayerKind::Media { path, .. } => frames.get(&layer.id).or_else(|| frames.get(path)),
+        LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
+        _ => None,
+    }
+}
+
+pub(crate) struct Geometry {
+    pub t: flat_core::Transform,
+    pub edges: [f64; 4],
+    pub width_f: f64,
+    pub height_f: f64,
+    pub blur: u32,
+}
+
+pub(crate) struct PreparedLayer<'a> {
+    pub image: Frame,
+    pub filters: &'a [flat_core::LayerFilter],
+    pub region: LayerRegion,
+    sample: LayerRegion,
+    pub crop: Option<(i64, i64, i64, i64)>,
+    pub radius: f32,
+    pub opacity: f32,
+    pub shadow: bool,
+    pub blur: u32,
+    pub work: (i64, i64, i64, i64),
+    pub content: (i64, i64, i64, i64),
+}
+
+pub(crate) fn geometry(layer: &Layer, mapping: Mapping) -> Option<Geometry> {
+    let mut t = layer.transform;
+    // 幅・高さは MAGIC_UNION_EXTENT_LIMIT まで保つ(目隠し union の右端・下端を切り詰めない)
+    t.sanitize_for_draw();
+    if !t.visible || t.opacity <= 0.0 || t.width <= 0.0 || t.height <= 0.0 {
+        return None;
+    }
+    // 端点 (x0, x1) / (y0, y1) を f64 のまま出力座標系へ写像する。
+    // 先に幅を上限クランプすると、左端が遠くにある巨大レイヤー(目隠し)の右端がずれて可視領域から外れる
+    let scale = mapping.scale as f64;
+    let width_f = t.width as f64 * scale;
+    let height_f = t.height as f64 * scale;
+    let x0 = mapping.offset_x as f64 + t.x as f64 * scale;
+    let y0 = mapping.offset_y as f64 + t.y as f64 * scale;
+    let x1 = x0 + width_f;
+    let y1 = y0 + height_f;
+    // ぼかし半径の上限は元(クリップ前)のレイヤーサイズ基準(クリップで結果が変わらないように)
+    let blur = if t.blur_radius > 0.0 {
+        let radius = (t.blur_radius * mapping.scale * 0.5)
+            .round()
+            .clamp(1.0, 256.0) as u32;
+        let min_side = width_f.round().min(height_f.round()).max(1.0);
+        radius.min((min_side / 2.0).floor().clamp(1.0, 256.0) as u32)
+    } else {
+        0
+    };
+    Some(Geometry {
+        t,
+        edges: [x0, y0, x1, y1],
+        width_f,
+        height_f,
+        blur,
+    })
+}
+
 impl Renderer for SoftwareRenderer {
     fn render_slide(&self, slide: &Slide, width: u32, height: u32) -> Result<Frame, RenderError> {
         self.render_internal(slide, width, height, Self::identity_mapping(), None)
@@ -458,6 +569,14 @@ impl Renderer for SoftwareRenderer {
         let source_h = project.canvas_height.max(1);
         let landscape_spec = &project.dual_canvas.landscape;
         let portrait_spec = &project.dual_canvas.portrait;
+        for spec in [landscape_spec, portrait_spec] {
+            if !canvas_size_supported(spec.width, spec.height) {
+                return Err(RenderError::InvalidDimensions {
+                    width: spec.width,
+                    height: spec.height,
+                });
+            }
+        }
         let auto_reframe = project.dual_canvas.auto_reframe;
         let landscape_map = Self::mapping(
             source_w,
@@ -1045,10 +1164,23 @@ fn privacy_handles_empty_and_tiny_frames() {
 
 /// Sample a viewport from the enlarged canvas without allocating that canvas.
 pub fn apply_smart_zoom(frame: &mut Frame, zoom: &flat_core::SmartZoomConfig) {
+    if !frame.is_valid() {
+        return;
+    }
+    let Some((width, height, x, y)) = zoom_region((frame.width, frame.height), zoom) else {
+        return;
+    };
+    *frame = frame.cover_resize_region(width, height, x, y, frame.width, frame.height);
+}
+
+pub(crate) fn zoom_region(
+    size: (u32, u32),
+    zoom: &flat_core::SmartZoomConfig,
+) -> Option<(u32, u32, u32, u32)> {
     let mut zoom = *zoom;
     zoom.sanitize();
-    if !zoom.enabled || zoom.scale <= 1.01 || !frame.is_valid() {
-        return;
+    if !zoom.enabled || zoom.scale <= 1.01 {
+        return None;
     }
     let axis = |size: u32, focus: f32| {
         let scaled = (size as f32 * zoom.scale).round() as u32;
@@ -1057,9 +1189,9 @@ pub fn apply_smart_zoom(frame: &mut Frame, zoom: &flat_core::SmartZoomConfig) {
             .clamp(0.0, (scaled - size) as f32) as u32;
         (scaled, origin)
     };
-    let (width, x) = axis(frame.width, zoom.focus_x);
-    let (height, y) = axis(frame.height, zoom.focus_y);
-    *frame = frame.cover_resize_region(width, height, x, y, frame.width, frame.height);
+    let (width, x) = axis(size.0, zoom.focus_x);
+    let (height, y) = axis(size.1, zoom.focus_y);
+    Some((width, height, x, y))
 }
 
 pub fn draw_keystroke_hud(frame: &mut Frame, text: &str, cfg: &flat_core::KeystrokeOverlayConfig) {

@@ -15,7 +15,7 @@ use flat_core::{
     PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem, Transform,
 };
 use flat_output::SubtitleCue;
-use flat_render::{Frame, SoftwareRenderer};
+use flat_render::{BackendPreference, CompositorRenderer, Frame, GpuDeviceType, RendererInfo};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
@@ -134,7 +134,7 @@ pub(crate) struct StudioState {
     program_slide: Option<Slide>,
     program_transition: Option<Transition>,
     preview_media: HashMap<String, MediaInput>,
-    renderer: SoftwareRenderer,
+    renderer: CompositorRenderer,
     capture_devices: CaptureDevices,
     media_sources: HashMap<String, MediaInput>,
     guest_frames: HashMap<String, (Instant, Frame)>,
@@ -186,7 +186,53 @@ impl Default for StudioEngine {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererStatus {
+    pub backend: String,
+    pub adapter_name: Option<String>,
+    pub adapter_backend: Option<String>,
+    pub device_type: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub gpu_error_count: u64,
+}
+
+impl From<RendererInfo> for RendererStatus {
+    fn from(info: RendererInfo) -> Self {
+        let adapter = info.adapter;
+        Self {
+            backend: info.kind.as_str().into(),
+            adapter_name: adapter.as_ref().map(|a| a.name.clone()),
+            adapter_backend: adapter.as_ref().map(|a| a.backend.clone()),
+            device_type: adapter.map(|a| {
+                match a.device_type {
+                    GpuDeviceType::Discrete => "discrete",
+                    GpuDeviceType::Integrated => "integrated",
+                    GpuDeviceType::Virtual => "virtual",
+                    GpuDeviceType::Cpu => "cpu",
+                    GpuDeviceType::Other => "other",
+                }.into()
+            }),
+            fallback_reason: info.fallback_reason,
+            gpu_error_count: info.gpu_error_count,
+        }
+    }
+}
+
 impl StudioEngine {
+    pub fn renderer_info(&self) -> RendererStatus {
+        lock(&self.scene).renderer.info().into()
+    }
+
+    pub fn select_renderer_backend(&self, preference: BackendPreference) -> RendererStatus {
+        let renderer = CompositorRenderer::new(preference);
+        let status = renderer.info().into();
+        // Keep device creation and destruction outside the scene lock.
+        let previous = std::mem::replace(&mut lock(&self.scene).renderer, renderer);
+        drop(previous);
+        status
+    }
+
     pub fn new() -> Self {
         Self::with_capture_devices(CaptureDevices::detect())
     }
@@ -204,7 +250,7 @@ impl StudioEngine {
             program_slide: None,
             program_transition: None,
             preview_media: HashMap::new(),
-            renderer: SoftwareRenderer::new(),
+            renderer: CompositorRenderer::software(),
             capture_devices,
             media_sources: HashMap::new(),
             guest_frames: HashMap::new(),

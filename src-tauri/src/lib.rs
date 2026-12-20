@@ -2,6 +2,7 @@ pub mod chat;
 pub mod signaling;
 mod commands;
 pub mod engine;
+pub use engine::RendererStatus;
 pub mod obs_ws;
 pub mod os_hooks;
 #[doc(hidden)]
@@ -19,6 +20,7 @@ use std::sync::Arc;
 
 pub fn run() {
     let studio = Arc::new(engine::StudioEngine::new());
+    studio.select_renderer_backend(flat_render::BackendPreference::from_env());
     let signaling = Arc::new(signaling::SignalingManager::default());
     let obs = Arc::new(obs_ws::ObsWsManager::default());
     tauri::Builder::default()

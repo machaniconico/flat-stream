@@ -62,7 +62,10 @@ impl Frame {
     pub fn is_valid(&self) -> bool {
         self.width > 0
             && self.height > 0
-            && self.data.len() == self.width as usize * self.height as usize * 4
+            && (self.width as usize)
+                .checked_mul(self.height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                == Some(self.data.len())
     }
 
     pub fn fill(&mut self, color: [u8; 4]) {

@@ -88,6 +88,7 @@ pub struct SystemCapabilities {
     pub video_sources: Vec<String>,
     pub audio_buses: [&'static str; 3],
     pub capture: CaptureStatus,
+    pub renderer: crate::RendererStatus,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1030,6 +1031,7 @@ impl StudioEngine {
         let encoders_by_codec = flat_output::ffmpeg::detect_encoders_by_codec("ffmpeg");
         let available_encoders = encoders_by_codec["h264"].clone();
         let supported = cfg!(unix) && ffmpeg_available && !available_encoders.is_empty();
+        let capture = lock(&self.scene).capture_status();
         SystemCapabilities {
             available_encoders,
             encoders_by_codec,
@@ -1041,7 +1043,8 @@ impl StudioEngine {
             streaming_available: supported,
             video_sources: self.video_specs(),
             audio_buses: ["monitor", "stream", "record"],
-            capture: lock(&self.scene).capture_status(),
+            capture,
+            renderer: self.renderer_info(),
         }
     }
 
