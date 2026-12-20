@@ -471,7 +471,7 @@ export function resolveOverlays(
   const overlays: Overlay[] = [];
   const placed = new Set<string>();
   const live = subtitle.state === "live" ? subtitle.entry : null;
-  const liveShown = live ? (live.translation ?? live.text) : "";
+  const liveShown = live?.text.trim() || live?.translation?.trim() || "";
   let hasSubtitleLayer = false;
   const base: Layer[] = [];
   const placedInSlide: StackItem[] = [];
@@ -520,7 +520,7 @@ export function resolveOverlays(
         type: "subtitle",
         key: layer.id,
         text: live ? live.text : layer.kind.text,
-        translation: live ? live.translation : null,
+        translation: live?.translation?.trim() || null,
         layer,
       });
     } else {
@@ -547,7 +547,7 @@ export function resolveOverlays(
       type: "subtitle",
       key: `live-${live.id}`,
       text: live.text,
-      translation: live.translation,
+      translation: live.translation?.trim() || null,
       layer: synthetic(live.id, width * 0.27, height * 0.84, width * 0.46, height * 0.1),
     });
   }

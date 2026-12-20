@@ -761,11 +761,86 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
         }
         LayerKind::SubtitleOverlay { text, .. } => {
             region.fill_rect(frame, 0, 0, w, h, [12, 12, 16, 190], 1.0);
-            let s = (hf / 28.0).round().clamp(1.0, 5.0) as u32;
-            let (tw, th) = frame.text_size(text, s);
-            let tx = ((w - tw as i64) / 2).max(4);
-            let ty = ((h - th as i64) / 2).max(2);
-            region.draw_text(frame, text, tx, ty, s, [255, 255, 255, 255], 1.0);
+            draw_subtitle(frame, region, text);
+        }
+    }
+}
+
+// See fonts/generate.py for the packed ranges. Only trusted, embedded data is read.
+fn subtitle_glyph(ch: char) -> &'static [u8] {
+    const DATA: &[u8] = include_bytes!("../fonts/subtitle.bin");
+    const SIZE: usize = 33;
+    let mut bytes = DATA;
+    while !bytes.is_empty() {
+        let start = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let end = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        bytes = &bytes[8..];
+        if (start..end).contains(&(ch as u32)) {
+            let pos = (ch as u32 - start) as usize * SIZE;
+            return &bytes[pos..pos + SIZE];
+        }
+        bytes = &bytes[(end - start) as usize * SIZE..];
+    }
+    // The first range starts at U+0020.
+    let fallback = 8 + (b'?' - b' ') as usize * SIZE;
+    &DATA[fallback..fallback + SIZE]
+}
+
+fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str) {
+    let lines = text.lines().take(2);
+    let count = lines.clone().count().max(1) as i64;
+    let width = i64::from(region.full_w);
+    let height = i64::from(region.full_h);
+    let advance = |ch| i64::from(subtitle_glyph(ch)[0]);
+    let line_width = |line: &str| line.chars().map(advance).sum::<i64>();
+    let max_width = (width - 8).max(0);
+    let longest = lines.clone().map(line_width).max().unwrap_or(0).max(1);
+    let scale = (max_width / longest).min(height / (count * 19)).clamp(1, 3);
+    let ellipsis = "...";
+    let ellipsis_width = line_width(ellipsis) * scale;
+    let step = 19 * scale;
+    let top = (height - (count * step - 3 * scale)) / 2;
+    for (index, line) in lines.enumerate() {
+        let color = if index == 0 { [255; 4] } else { [186, 230, 253, 255] };
+        let mut rendered_width = line_width(line) * scale;
+        let (prefix, suffix) = if rendered_width > max_width {
+            if ellipsis_width > max_width {
+                continue;
+            }
+            rendered_width = ellipsis_width;
+            let end = line
+                .char_indices()
+                .find_map(|(offset, ch)| {
+                    let next_width = rendered_width + advance(ch) * scale;
+                    if next_width > max_width {
+                        return Some(offset);
+                    }
+                    rendered_width = next_width;
+                    None
+                })
+                .unwrap_or(line.len());
+            (&line[..end], ellipsis)
+        } else {
+            (line, "")
+        };
+        let mut x = ((width - rendered_width) / 2).max(4);
+        let y = top + index as i64 * step;
+        for ch in prefix.chars().chain(suffix.chars()) {
+            if x >= i64::from(region.x0) + i64::from(frame.width) {
+                break;
+            }
+            let glyph = subtitle_glyph(ch);
+            if x + 16 * scale > i64::from(region.x0) {
+                for (row, pair) in glyph[1..].chunks_exact(2).enumerate() {
+                    let mut bits = u16::from_le_bytes([pair[0], pair[1]]);
+                    while bits != 0 {
+                        let col = i64::from(bits.trailing_zeros());
+                        region.fill_rect(frame, x + col * scale, y + row as i64 * scale, scale, scale, color, 1.0);
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            x += i64::from(glyph[0]) * scale;
         }
     }
 }
@@ -822,6 +897,38 @@ pub fn fit_text_scale(text: &str, max_width: u32, initial: u32) -> u32 {
         scale -= 1;
     }
     scale
+}
+
+#[test]
+fn bilingual_subtitles_center_two_colored_lines() {
+    assert_ne!(subtitle_glyph('日'), subtitle_glyph('本'));
+    assert_ne!(subtitle_glyph('🌏'), subtitle_glyph('?'));
+    let layer = Layer::new("sub", "sub", LayerKind::SubtitleOverlay {
+        text: "こんにちは🌏\nHello\nignored".into(),
+        language: None,
+    });
+    for (full_w, full_h) in [(160, 64), (1, 1)] {
+        let mut frame = Frame::new(full_w, full_h);
+        draw_layer_content(&mut frame, &layer, 1.0, LayerRegion { full_w, full_h, x0: 0, y0: 0 });
+        if full_h == 64 {
+            let (top, bottom) = frame.data.split_at(frame.data.len() / 2);
+            assert!(top.chunks_exact(4).any(|pixel| pixel == [255; 4]));
+            assert!(bottom.chunks_exact(4).any(|pixel| pixel == [186, 230, 253, 255]));
+        }
+    }
+}
+
+#[test]
+fn overflowing_subtitle_keeps_its_start_and_draws_an_ellipsis() {
+    let mut frame = Frame::new(160, 64);
+    let region = LayerRegion { full_w: 160, full_h: 64, x0: 0, y0: 0 };
+    let text = "日".repeat(20) + "\nHello";
+    draw_subtitle(&mut frame, region, &text);
+    assert!((0..32).any(|y| (4..20).any(|x| frame.pixel(x, y) == Some([255; 4]))));
+
+    let mut expected = Frame::new(160, 64);
+    draw_subtitle(&mut expected, region, &("日".repeat(8) + "...\nHello"));
+    assert_eq!(frame.data, expected.data);
 }
 
 #[test]

@@ -24,6 +24,172 @@ pub enum WhisperMode {
     Server,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslationProvider {
+    #[default]
+    Off,
+    OpenAiCompatible,
+    DeepL,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TranslationConfig {
+    pub provider: TranslationProvider,
+    pub target_language: String,
+    pub endpoint_url: Option<String>,
+    pub model: Option<String>,
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Debug for TranslationConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslationConfig")
+            .field("provider", &self.provider)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for TranslationConfig {
+    fn default() -> Self {
+        Self {
+            provider: TranslationProvider::Off,
+            target_language: "en".into(),
+            endpoint_url: None,
+            model: None,
+            api_key: None,
+            timeout_ms: 5000,
+        }
+    }
+}
+
+impl TranslationConfig {
+    fn validate(&mut self) -> StudioResult<()> {
+        self.timeout_ms = self.timeout_ms.clamp(500, 15_000);
+        if !(2..=10).contains(&self.target_language.len())
+            || !self
+                .target_language
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err("Invalid translation language".into());
+        }
+        let default_url = match self.provider {
+            TranslationProvider::Off => return Ok(()),
+            TranslationProvider::OpenAiCompatible => {
+                if self.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+                    self.model = Some("llama3.2".into());
+                }
+                "http://127.0.0.1:11434/v1/chat/completions"
+            }
+            TranslationProvider::DeepL => "https://api-free.deepl.com/v2/translate",
+        };
+        let url = self.endpoint_url.as_deref().unwrap_or(default_url);
+        let invalid = "Invalid translation endpoint";
+        if url.contains(['\\', '#']) || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(invalid.into());
+        }
+        let parsed = tauri::Url::parse(url).map_err(|_| invalid)?;
+        if !parsed.username().is_empty() || parsed.password().is_some() || !parsed.has_host() {
+            return Err(invalid.into());
+        }
+        self.endpoint_url = Some(if let Some(rest) = url.strip_prefix("http://") {
+            let authority = rest.split(['/', '?']).next().unwrap_or_default();
+            let host = match authority {
+                "localhost" | "127.0.0.1" | "[::1]" => format!("{authority}:80"),
+                _ => authority.to_owned(),
+            };
+            let local = loopback_authority(&host).ok_or(invalid)?;
+            format!("http://{local}{}", &rest[authority.len()..])
+        } else if url.starts_with("https://") && !url.starts_with("https:///") {
+            parsed.into()
+        } else {
+            return Err(invalid.into());
+        });
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|s| s.chars().any(char::is_control))
+        {
+            return Err("Invalid translation API key".into());
+        }
+        Ok(())
+    }
+}
+
+fn translate_text(
+    config: &TranslationConfig,
+    text: &str,
+    send: impl FnOnce(ureq::Request, &[u8]) -> StudioResult<ureq::Response>,
+) -> StudioResult<Option<String>> {
+    use serde_json::json;
+    let (body, auth, path) = match config.provider {
+        TranslationProvider::Off => return Ok(None),
+        TranslationProvider::OpenAiCompatible => (
+            json!({
+                "model": config.model,
+                "stream": false,
+                "messages": [
+                    {"role":"system","content":format!("Translate the subtitle into {}. Return only the translation.", config.target_language)},
+                    {"role":"user","content":text}
+                ]
+            }),
+            "Bearer",
+            "/choices/0/message/content",
+        ),
+        TranslationProvider::DeepL => (
+            json!({"text":[text], "target_lang":config.target_language.to_ascii_uppercase()}),
+            "DeepL-Auth-Key",
+            "/translations/0/text",
+        ),
+    };
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_millis(config.timeout_ms))
+        .build();
+    let mut request = agent
+        .post(
+            config
+                .endpoint_url
+                .as_deref()
+                .ok_or("Missing translation endpoint")?,
+        )
+        .set("Content-Type", "application/json");
+    let key = config.api_key.as_deref().filter(|s| !s.is_empty());
+    if let Some(key) = key {
+        request = request.set("Authorization", &format!("{auth} {key}"));
+    }
+    // Transport errors and provider bodies can echo credentials.
+    let response =
+        send(request, body.to_string().as_bytes()).map_err(|_| "Translation request failed")?;
+    if !(200..300).contains(&response.status()) {
+        return Err("Translation request failed".into());
+    }
+    let invalid = "Invalid translation response";
+    let data: serde_json::Value =
+        serde_json::from_reader(response.into_reader().take(1024 * 1024)).map_err(|_| invalid)?;
+    let raw = data.pointer(path).and_then(|v| v.as_str()).ok_or(invalid)?;
+    if key.is_some_and(|key| raw.contains(key)) {
+        return Err(invalid.into());
+    }
+    let mut line = raw.trim();
+    for (open, close) in [('"', '"'), ('\'', '\''), ('「', '」'), ('『', '』'), ('“', '”')] {
+        if let Some(inner) = line.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+            if !inner.contains([open, close]) {
+                line = inner;
+                break;
+            }
+        }
+    }
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok((!line.is_empty()).then_some(line))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WhisperConfig {
@@ -35,6 +201,8 @@ pub struct WhisperConfig {
     pub speaker: Option<String>,
     pub segment_seconds: f32,
     pub vad_threshold_db: f32,
+    #[serde(default)]
+    pub translation: Option<TranslationConfig>,
 }
 
 impl Default for WhisperConfig {
@@ -48,6 +216,7 @@ impl Default for WhisperConfig {
             speaker: Some("配信者".into()),
             segment_seconds: 3.0,
             vad_threshold_db: -45.0,
+            translation: None,
         }
     }
 }
@@ -70,6 +239,12 @@ pub struct WhisperStatus {
     pub mode: Option<WhisperMode>,
     pub language: String,
     pub last_transcript: Option<String>,
+    #[serde(default)]
+    pub last_translation: Option<String>,
+    #[serde(default)]
+    pub translation_error: Option<String>,
+    #[serde(default)]
+    pub translation_target_language: Option<String>,
     pub segments_processed: u64,
     pub last_error: Option<String>,
     pub cli_available: bool,
@@ -108,6 +283,9 @@ impl WhisperConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if let Some(translation) = &mut self.translation {
+            translation.validate()?;
+        }
         match self.mode {
             WhisperMode::Cli => {
                 let model = self.model_path.as_deref().unwrap_or_default();
@@ -462,6 +640,11 @@ impl WhisperManager {
             mode: Some(config.mode),
             language: config.language.clone(),
             cli_available,
+            translation_target_language: config
+                .translation
+                .as_ref()
+                .filter(|c| c.provider != TranslationProvider::Off)
+                .map(|c| c.target_language.clone()),
             ..Default::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -563,7 +746,7 @@ impl Session {
         &self,
         config: &WhisperConfig,
         segment: Segment,
-        send: impl FnOnce(ureq::Request, &[u8]) -> StudioResult<ureq::Response>,
+        send: impl Fn(ureq::Request, &[u8]) -> StudioResult<ureq::Response>,
     ) {
         if rms_db(&segment.samples) < config.vad_threshold_db {
             return;
@@ -571,7 +754,7 @@ impl Session {
         let wav = encode_wav_pcm16_mono_16k(&segment.samples, segment.rate, 1);
         let result = match config.mode {
             WhisperMode::Cli => cli(config, &wav, &self.stop),
-            WhisperMode::Server => server(config, &wav, send),
+            WhisperMode::Server => server(config, &wav, &send),
         };
         let raw = match result {
             Ok(raw) => raw,
@@ -584,6 +767,24 @@ impl Session {
         };
         let Some(text) = clean_whisper_transcript(&raw) else {
             return;
+        };
+        // Never hold the scene lock during HTTP requests.
+        let (translation, translation_error) = match &config.translation {
+            Some(cfg) if cfg.provider != TranslationProvider::Off => {
+                if self.stopped()
+                    || lock(&self.scene)
+                        .whisper_tap
+                        .as_ref()
+                        .is_none_or(|tap| tap.generation != segment.generation)
+                {
+                    return;
+                }
+                match translate_text(cfg, &text, send) {
+                    Ok(line) => (line, None),
+                    Err(message) => (None, Some(message)),
+                }
+            }
+            _ => (None, None),
         };
         let mut scene = lock(&self.scene);
         // Project replacement or format changes invalidate queued and in-flight audio.
@@ -601,6 +802,7 @@ impl Session {
                 start_ms: end_ms.saturating_sub((config.segment_seconds * 1000.0).round() as u64),
                 end_ms,
                 text: text.clone(),
+                translation: translation.clone(),
                 language: Some(config.language.clone()),
                 speaker: config.speaker.clone(),
                 ..Default::default()
@@ -609,6 +811,8 @@ impl Session {
         );
         let mut status = lock(&self.status);
         status.last_transcript = Some(text);
+        status.last_translation = translation;
+        status.translation_error = translation_error;
         status.segments_processed += 1;
         status.last_error = None;
     }
@@ -927,6 +1131,174 @@ mod tests {
         assert!(sub.translation.is_none() && sub.end_ms > sub.start_ms);
         assert!(sub.id.starts_with("whisper-"));
         assert!(lock(&studio.scene).whisper_tap.is_none());
+    }
+
+    #[test]
+    fn translation_validates_targets_endpoints_and_timeouts() {
+        let mut cfg = TranslationConfig::default();
+        assert_eq!(cfg.provider, TranslationProvider::Off);
+        assert_eq!(cfg.timeout_ms, 5000);
+        cfg.provider = TranslationProvider::OpenAiCompatible;
+        for language in ["", "x", "12345678901", "日本語", "en_US", "ja\n"] {
+            cfg.target_language = language.into();
+            assert!(cfg.validate().is_err());
+        }
+        for language in ["en", "ja", "en-US", "zh-Hans"] {
+            cfg.target_language = language.into();
+            cfg.validate().unwrap();
+        }
+        for url in [
+            "http://example.com:80",
+            "http://localhost:80@evil.test",
+            "https://bad host/",
+            "https://example.com/#",
+            "https://example.com/\\",
+            "https://example.com/\r\n",
+        ] {
+            cfg.endpoint_url = Some(url.into());
+            assert!(cfg.validate().is_err());
+        }
+        for (url, timeout, expected) in [
+            ("https://example.com/v1", 0, 500),
+            ("http://[::1]:1234", 20000, 15000),
+        ] {
+            cfg.endpoint_url = Some(url.into());
+            cfg.timeout_ms = timeout;
+            cfg.validate().unwrap();
+            assert_eq!(cfg.timeout_ms, expected);
+        }
+        cfg.api_key = Some("bad\nkey".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn open_ai_translation_preserves_unicode_and_cleans_quotes() {
+        let mut cfg = TranslationConfig {
+            provider: TranslationProvider::OpenAiCompatible,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let line = translate_text(&cfg, "こんにちは 🌏", |req, body| {
+            assert_eq!(req.url(), "http://127.0.0.1:11434/v1/chat/completions");
+            let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(payload["model"], "llama3.2");
+            assert_eq!(payload["messages"][1]["content"], "こんにちは 🌏");
+            response(r#"{"choices":[{"message":{"content":"  \"Hello\n🌏\" "}}]}"#)
+                .parse()
+                .map_err(err)
+        })
+        .unwrap();
+        assert_eq!(line.as_deref(), Some("Hello 🌏"));
+        let empty = translate_text(&cfg, "hello", |_, _| {
+            response(r#"{"choices":[{"message":{"content":"  "}}]}"#)
+                .parse()
+                .map_err(err)
+        })
+        .unwrap();
+        assert_eq!(empty, None);
+    }
+
+    #[test]
+    fn translation_strips_quotes_only_around_a_single_quoted_string() {
+        let mut cfg = TranslationConfig {
+            provider: TranslationProvider::OpenAiCompatible,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        for (raw, expected) in [
+            (r#""Yes," he said. "Go.""#, r#""Yes," he said. "Go.""#),
+            (r#""Hello world""#, "Hello world"),
+            ("'Hello world'", "Hello world"),
+            ("「こんにちは」", "こんにちは"),
+            ("『こんにちは』", "こんにちは"),
+            ("“Hello world”", "Hello world"),
+            ("“Keep this “ quote”", "“Keep this “ quote”"),
+            ("『Keep this 』 quote』", "『Keep this 』 quote』"),
+        ] {
+            let body = serde_json::json!({ "choices": [{ "message": { "content": raw } }] });
+            let line = translate_text(&cfg, "test", |_, _| response(&body.to_string()).parse().map_err(err))
+                .unwrap();
+            assert_eq!(line.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn deepl_failure_keeps_original_and_recovers_without_exposing_key() {
+        let studio = studio(AudioSourceKind::Virtual);
+        let session = Session {
+            scene: studio.scene.clone(),
+            status: Arc::default(),
+            stop: Arc::default(),
+        };
+        let (tx, _rx) = sync_channel(1);
+        lock(&studio.scene).whisper_tap = Some(AudioTap {
+            generation: 0,
+            tx,
+            seconds: 1.5,
+            samples: Vec::new(),
+        });
+        let mut cfg = config();
+        cfg.translation = Some(
+            serde_json::from_str(
+                r#"{"provider":"deep_l","apiKey":"private-token","targetLanguage":"ja"}"#,
+            )
+            .unwrap(),
+        );
+        cfg.validate().unwrap();
+        assert!(!format!("{cfg:?}").contains("private-token"));
+        assert!(!serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("private-token"));
+        for success in [false, true] {
+            let segment = Segment {
+                generation: 0,
+                samples: vec![0.5; 24000],
+                rate: 16000,
+                end_ms: 2000,
+            };
+            session.process(&cfg, segment, |req, body| {
+                if req.url().ends_with("/inference") {
+                    assert!(req.header("Authorization").is_none());
+                    return response("Hello").parse().map_err(err);
+                }
+                assert_eq!(req.url(), "https://api-free.deepl.com/v2/translate");
+                assert_eq!(
+                    req.header("Authorization"),
+                    Some("DeepL-Auth-Key private-token")
+                );
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(body).unwrap(),
+                    serde_json::json!({"text":["Hello"],"target_lang":"JA"})
+                );
+                if !success {
+                    return Err("timeout private-token".into());
+                }
+                response(r#"{"translations":[{"text":"「こんにちは🌏」"}]}"#)
+                    .parse()
+                    .map_err(err)
+            });
+            let project = studio.get_project();
+            let sub = project.subtitles.last().unwrap();
+            assert_eq!(sub.text, "Hello");
+            assert_eq!(
+                sub.translation.as_deref(),
+                success.then_some("こんにちは🌏")
+            );
+            let status = lock(&session.status).clone();
+            assert_eq!(status.last_translation, sub.translation);
+            assert_eq!(status.translation_error.is_some(), !success);
+            assert!(!serde_json::to_string(&(status, project))
+                .unwrap()
+                .contains("private-token"));
+            let cue = lock(&studio.scene).subtitle_history.back().unwrap().clone();
+            let expected = if success {
+                "Hello\nこんにちは🌏"
+            } else {
+                "Hello"
+            };
+            assert_eq!(cue.text, expected);
+            assert!(flat_output::format_srt(&[cue]).ends_with(&format!("\n{expected}\n\n")));
+        }
     }
 
     #[test]

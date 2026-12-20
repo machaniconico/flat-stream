@@ -2,7 +2,9 @@ import { clipPath } from "../lib/clipBuffer";
 import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Play, Plus, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { formatClock } from "../lib/format";
-import type { ChatPlatform, WhisperMode } from "../lib/types";
+import { PrivateInput } from "./PrivateInput";
+import { translationEndpoints, validTranslationEndpoint } from "../lib/translation";
+import type { ChatPlatform, TranslationProvider, WhisperMode } from "../lib/types";
 import { defaultDirector } from "../lib/presets";
 import { isOnAir, makeId, useStudio } from "../store/studio";
 import { GuestList } from "./Guest";
@@ -161,8 +163,20 @@ function AutoSubtitle({ speaker }: { speaker: string }) {
   const [serverUrl, setServerUrl] = useState(DEFAULT_WHISPER_URL);
   const [failure, setFailure] = useState<string | null>(null);
   const errorId = useId();
+  const endpointErrorId = useId();
+  const keyNoteId = useId();
+  const [provider, setProvider] = useState<TranslationProvider>("off");
+  const [targetLanguage, setTargetLanguage] = useState("en");
+  const [endpoint, setEndpoint] = useState("");
+  const [model, setModel] = useState("llama3.2");
+  const [apiKey, setApiKey] = useState("");
+  const translating = provider !== "off";
+  const invalidEndpoint = translating && !validTranslationEndpoint(endpoint);
+  const missingDeepLKey = provider === "deep_l" && !apiKey.trim();
 
   const cli = mode === "cli";
+  const canStart = Boolean((cli ? modelPath : serverUrl).trim())
+    && !invalidEndpoint && !missingDeepLKey;
   const cliMissing = cli && !running && !cliDetected && status?.cliAvailable === false;
   const error = failure ?? status?.lastError ?? null;
   const transcript = status?.lastTranscript ?? null;
@@ -175,7 +189,18 @@ function AutoSubtitle({ speaker }: { speaker: string }) {
       await useStudio.getState().stopWhisper();
       return;
     }
+    if (!canStart) return;
     const message = await useStudio.getState().startWhisper({
+      ...(translating && {
+        translation: {
+          provider,
+          targetLanguage,
+          endpointUrl: endpoint,
+          model: provider === "open_ai_compatible" ? model.trim() || "llama3.2" : null,
+          apiKey: apiKey.trim() || null,
+          timeoutMs: 5000,
+        },
+      }),
       mode,
       modelPath: cli ? modelPath.trim() : null,
       serverUrl: cli ? null : serverUrl.trim(),
@@ -197,9 +222,15 @@ function AutoSubtitle({ speaker }: { speaker: string }) {
         </span>
       }
       notice={
-        (error || transcript) && (
+        (error || transcript || status?.lastTranslation || status?.translationError) && (
           <div className="space-y-0.5 px-2 pb-1.5 text-[11px] break-words">
             {transcript && <p className="line-clamp-2 text-muted">直近の認識: {transcript}</p>}
+            {status?.lastTranslation && (
+              <p className="line-clamp-2">直近の翻訳: {status.lastTranslation}</p>
+            )}
+            {status?.translationError && (
+              <p role="alert" className="text-warn">翻訳エラー: {status.translationError}</p>
+            )}
             {error && (
               <p id={errorId} role="alert" className="text-warn">
                 {error}
@@ -252,11 +283,78 @@ function AutoSubtitle({ speaker }: { speaker: string }) {
             }}
           />
         </label>
+        {running && !translating && status?.translationTargetLanguage ? (
+          <p className="text-xs text-muted">リアルタイム翻訳中（{status.translationTargetLanguage}）</p>
+        ) : (
+          <fieldset className="min-w-0 space-y-1.5 border-t border-line pt-1.5" disabled={running || pending}>
+            <legend className="sr-only">翻訳設定</legend>
+            <label className="block">
+              <span className="label">リアルタイム翻訳</span>
+              <select className="field" value={provider} onChange={(event) => {
+                const next = event.target.value as TranslationProvider;
+                setProvider(next);
+                setEndpoint(translationEndpoints[next]);
+                setApiKey("");
+                setFailure(null);
+              }}>
+                <option value="off">OFF</option>
+                <option value="open_ai_compatible">ローカル LLM (OpenAI互換)</option>
+                <option value="deep_l">DeepL</option>
+              </select>
+            </label>
+            {translating && (
+              <>
+                <div className="flex gap-1.5">
+                  <label className="w-20 shrink-0">
+                    <span className="label">翻訳先言語</span>
+                    <select className="field" value={targetLanguage} onChange={(e) => setTargetLanguage(e.target.value)}>
+                      {["en", "ja", "zh", "ko", "es", "fr", "de"].map((code) => (
+                        <option key={code} value={code}>{code}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {provider === "open_ai_compatible" && (
+                    <label className="min-w-0 flex-1">
+                      <span className="label">モデル名</span>
+                      <input className="field" value={model} placeholder="llama3.2" onChange={(e) => setModel(e.target.value)} />
+                    </label>
+                  )}
+                </div>
+                <label className="block">
+                  <span className="label">翻訳エンドポイント URL</span>
+                  <input className="field num" value={endpoint} autoComplete="off" spellCheck={false}
+                    aria-invalid={invalidEndpoint} aria-describedby={invalidEndpoint ? endpointErrorId : undefined}
+                    onChange={(e) => {
+                      setEndpoint(e.target.value);
+                      setApiKey("");
+                      setFailure(null);
+                    }} />
+                </label>
+                {invalidEndpoint && (
+                  <p id={endpointErrorId} role="alert" className="text-xs text-warn">
+                    HTTPS またはローカルの HTTP URL を入力してください。
+                  </p>
+                )}
+                <label className="block">
+                  <span className="label">翻訳 API キー{provider === "open_ai_compatible" && "（任意）"}</span>
+                  <PrivateInput className="field" type="password" value={apiKey} aria-describedby={keyNoteId}
+                    required={provider === "deep_l"} onChange={(e) => setApiKey(e.target.value)} />
+                </label>
+                <p id={keyNoteId} className="text-xs text-muted">
+                  {missingDeepLKey && (
+                    <span className="block">DeepL で開始するには API キーが必要です。</span>
+                  )}
+                  API キーはメモリ内でのみ保持し、プロジェクトファイルには保存しません。
+                </p>
+              </>
+            )}
+          </fieldset>
+        )}
         <div className="flex justify-end">
           <button
             type="submit"
             className="btn"
-            disabled={pending || (!running && !(cli ? modelPath : serverUrl).trim())}
+            disabled={pending || (!running && !canStart)}
           >
             {running ? "自動字幕を停止" : "自動字幕を開始"}
           </button>
@@ -395,7 +493,7 @@ function SubtitleForm() {
         {!enabled
           ? "字幕オーバーレイは OFF です。"
           : live
-            ? `表示中: ${live.text}`
+            ? `表示中: ${live.text}${live.translation?.trim() ? ` / ${live.translation}` : ""}`
             : "ライブ字幕は送出していません。"}
       </p>
     </section>

@@ -498,7 +498,19 @@ export interface ChatStatus {
 
 export type WhisperMode = "cli" | "server";
 
+export type TranslationProvider = "off" | "open_ai_compatible" | "deep_l";
+
+export interface TranslationConfig {
+  provider: TranslationProvider;
+  targetLanguage: string;
+  endpointUrl?: string | null;
+  model?: string | null;
+  apiKey?: string | null;
+  timeoutMs?: number;
+}
+
 export interface WhisperConfig {
+  translation?: TranslationConfig | null;
   mode: WhisperMode;
   binaryPath?: string | null;
   modelPath?: string | null;
@@ -514,6 +526,9 @@ export interface WhisperStatus {
   mode: WhisperMode | null;
   language: string;
   lastTranscript: string | null;
+  lastTranslation?: string | null;
+  translationError?: string | null;
+  translationTargetLanguage?: string | null;
   segmentsProcessed: number;
   lastError: string | null;
   cliAvailable: boolean;

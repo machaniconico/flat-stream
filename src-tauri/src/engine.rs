@@ -751,6 +751,13 @@ impl StudioEngine {
     }
 }
 
+fn subtitle_text(entry: &SubtitleEntry) -> String {
+    match entry.translation.as_deref().filter(|t| !t.trim().is_empty()) {
+        Some(translation) => format!("{}\n{translation}", entry.text),
+        None => entry.text.clone(),
+    }
+}
+
 impl StudioState {
     pub(crate) fn mix_for_whisper(&mut self) -> StudioResult<()> {
         if !self.output.active() {
@@ -786,7 +793,7 @@ impl StudioState {
     ) -> SubtitleEntry {
         subtitle.sanitize();
         self.end_subtitle_cue(confirmed_at_ms);
-        let text = subtitle.translation.as_ref().unwrap_or(&subtitle.text);
+        let text = subtitle_text(&subtitle);
         if !text.trim().is_empty() {
             if self.subtitle_history.len() == SUBTITLE_HISTORY_CAPACITY {
                 self.subtitle_history.pop_front();
@@ -794,7 +801,7 @@ impl StudioState {
             self.subtitle_history.push_back(SubtitleCue {
                 start_ms: confirmed_at_ms,
                 end_ms: confirmed_at_ms.saturating_add(SUBTITLE_DISPLAY_MS),
-                text: text.clone(),
+                text,
             });
         }
         if let Some(existing) = self
@@ -1181,7 +1188,7 @@ impl StudioState {
         let mut has_subtitle_layer = false;
         let live = match &self.subtitle {
             SubtitleDisplay::Live(subtitle) => {
-                let text = subtitle.translation.as_ref().unwrap_or(&subtitle.text);
+                let text = subtitle_text(subtitle);
                 Some((subtitle.id.as_str(), text, &subtitle.language))
             }
             _ => None,
@@ -1190,7 +1197,7 @@ impl StudioState {
             if let LayerKind::SubtitleOverlay { text, language } = &mut layer.kind {
                 layer.transform.visible &=
                     self.subtitle_overlay && !matches!(self.subtitle, SubtitleDisplay::Cleared);
-                if let Some((_, live_text, live_language)) = live {
+                if let Some((_, live_text, live_language)) = &live {
                     text.clone_from(live_text);
                     language.clone_from(live_language);
                     layer.transform.visible &= !text.trim().is_empty();
@@ -1203,7 +1210,7 @@ impl StudioState {
             self.subtitle_overlay && !has_subtitle_layer && !text.trim().is_empty()
         }) {
             let kind = LayerKind::SubtitleOverlay {
-                text: text.clone(),
+                text,
                 language: language.clone(),
             };
             overlays.push(overlay_layer(

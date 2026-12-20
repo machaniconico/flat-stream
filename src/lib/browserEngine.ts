@@ -1,6 +1,7 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
+import { validTranslationEndpoint } from "./translation";
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
@@ -123,6 +124,14 @@ const validateWhisper = (config: WhisperConfig) => {
   if (!/^[A-Za-z]{2,8}$/.test(config.language)) throw "Invalid Whisper language";
   if (!Number.isFinite(config.segmentSeconds) || !Number.isFinite(config.vadThresholdDb)) {
     throw "Invalid Whisper audio settings";
+  }
+  const translation = config.translation;
+  if (translation && translation.provider !== "off") {
+    if (!/^[A-Za-z0-9-]{2,10}$/.test(translation.targetLanguage)) throw "Invalid translation language";
+    if (translation.endpointUrl != null && !validTranslationEndpoint(translation.endpointUrl)) {
+      throw "Invalid translation endpoint";
+    }
+    if (/\p{Cc}/u.test(translation.apiKey ?? "")) throw "Invalid translation API key";
   }
   if (config.mode === "cli") {
     const model = config.modelPath ?? "";
@@ -831,7 +840,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         else project.subtitles[index] = entry;
         const at = now();
         endSubtitleCue(at);
-        const text = entry.translation ?? entry.text;
+        const text = entry.translation?.trim() ? `${entry.text}\n${entry.translation}` : entry.text;
         if (text.trim()) {
           if (subtitleHistory.length === SUBTITLE_HISTORY_CAPACITY) subtitleHistory.shift();
           subtitleHistory.push({ start_ms: at, end_ms: at + SUBTITLE_DISPLAY_MS, text });
@@ -1070,6 +1079,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           mode: config.mode,
           language: config.language,
           lastTranscript: null,
+          lastTranslation: null,
+          translationError: null,
+          translationTargetLanguage: config.translation && config.translation.provider !== "off"
+            ? config.translation.targetLanguage : null,
           segmentsProcessed: 0,
           lastError: null,
         };
