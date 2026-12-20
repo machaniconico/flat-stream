@@ -423,7 +423,8 @@ impl Ws {
                 Err(e) => panic!("close フレームを受信できなかった: {e}"),
             }
         };
-        self.stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        // macOS can return EINVAL from setsockopt(SO_RCVTIMEO) once the peer has closed.
+        let _ = self.stream.set_read_timeout(Some(READ_TIMEOUT));
         (code, texts)
     }
 
