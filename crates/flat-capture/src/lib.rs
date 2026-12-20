@@ -1,3 +1,8 @@
+pub mod native;
+pub mod native_linux;
+pub mod native_macos;
+pub mod native_win;
+pub use native::*;
 pub mod devices;
 pub use devices::{list_video_targets, VideoCaptureTarget, VideoTargetKind};
 pub mod ffmpeg;

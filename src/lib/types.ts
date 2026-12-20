@@ -447,6 +447,15 @@ export interface RendererStatus {
   gpuErrorCount: number;
 }
 
+export interface NativeCaptureCapability {
+  backend: "windowsGraphicsCapture" | "pipeWirePortal" | "screenCaptureKit" | null;
+  available: boolean;
+  screen: boolean;
+  window: boolean;
+  permission: "granted" | "denied" | "prompt" | "unknown";
+  reason: string | null;
+}
+
 export interface SystemCapabilities {
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;
@@ -460,6 +469,7 @@ export interface SystemCapabilities {
   audioBuses: string[];
   capture: CaptureStatus;
   renderer?: RendererStatus;
+  nativeCapture?: NativeCaptureCapability;
 }
 
 export type PreflightSeverity = "pass" | "warn" | "fail";

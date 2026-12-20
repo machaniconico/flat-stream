@@ -12,3 +12,6 @@ flat-core.workspace = true
 serde.workspace = true
 flat-render.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

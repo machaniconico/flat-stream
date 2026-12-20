@@ -220,6 +220,14 @@ impl From<RendererInfo> for RendererStatus {
 }
 
 impl StudioEngine {
+    pub fn native_capture_capability(&self) -> flat_capture::NativeCaptureCapability {
+        if cfg!(test) {
+            flat_capture::detect_native_capture_capability_with(flat_capture::NativeCapturePolicy::Off)
+        } else {
+            flat_capture::detect_native_capture_capability()
+        }
+    }
+
     pub fn renderer_info(&self) -> RendererStatus {
         lock(&self.scene).renderer.info().into()
     }
