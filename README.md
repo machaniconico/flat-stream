@@ -6,11 +6,11 @@ OBS Studio の複雑なシーン／ソース／フィルタ階層を排し、**F
 
 - **Flat Scene Graph (`flat-core`)**: フラットなレイヤー配列 + `z_index` + プリセット 3 種（GameStream / TalkCamera / TechPresentation）。11種のソース（画面/ウィンドウ/カメラ/ゲスト/画像/テキスト/メディア/ブラウザ/コメント/字幕/目隠し）と JSON 保存・復元に対応。
 - **Magic Move & Studio Mode**: 同一 `layer_id` の Transform を Linear / EaseInOut / Spring で補間。Preview / Program 2画面スタジオモード（Magic Move 送出・0ms カット）を搭載。
-- **Software Renderer (`flat-render`)**: Pure Rust の RGBA8888 高速ソフトウェアレンダラー。16:9 / 9:16 デュアルレンダリング、クロマキー・色補正・シャープネス・映像フィルタ、角丸、ドロップシャドウ、ぼかし、PNG/JPEG プレビュー出力。
-- **Capture (`flat-capture`)**: `VideoSource` trait + 仮想ソース + 外部 `ffmpeg` による画面/ウィンドウ/カメラ/メディアキャプチャおよび実デバイス列挙。
-- **Audio (`flat-audio`)**: Monitor / Stream / Record の 3-Bus 独立ルーティングミキサー、DSP プリセット、同期オフセット遅延、L/R バランス、モノラルダウンミックス、3バンド biquad EQ、ノイズゲート、コンプレッサー、ソフトリミッター、RMS/Peak メーター。
-- **Output (`flat-output`)**: 外部 `ffmpeg` パイプ連携によるハードウェアエンコーダ自動検出（NVENC / VideoToolbox / QSV / AMF / VAAPI / x264）、MP4/MKV/WebM/FLV 録画（一時停止・再開対応）、RTMP/RTMPS/SRT 配信、独立リプレイバッファとショート動画即時書き出し。
-- **Desktop Studio UI (`src-tauri/` & `src/`)**: Tauri v2 + React 19 + Zustand によるデスクトップアプリ。ワンオペコックピット（YouTube/Twitch チャット・ローカル Whisper 字幕）、Undo/Redo、カスタムホットキー、シーンコレクション、OBS 風ステータスバーを統合。
+- **GPU Compositor (`flat-render`)**: `wgpu`（Vulkan / Metal / DX12）による WGSL シェーダ合成（16:9 / 9:16 デュアル合成・角丸・クロマキー・色補正・ガウスぼかし・Smart Zoom）と `SoftwareRenderer` 自動フォールバック。
+- **Native Capture (`flat-capture`)**: OS ネイティブ低遅延キャプチャ（Windows WGC / Linux PipeWire + Portal / macOS ScreenCaptureKit）＋外部 `ffmpeg` 自動フォールバックおよび仮想ソース。
+- **Audio & AI Denoise (`flat-audio`)**: Monitor / Stream / Record の 3-Bus + 6トラック録画ミキサー、アプリ別ネイティブ音声分離（WASAPI Process Loopback / PipeWire）、RNNoise ベースの AI ノイズ抑制、3バンド EQ・ダイナミクス・サウンドボード。
+- **Output & Virtual Camera (`flat-output`)**: Multi-RTMP 同時マルチ配信（11プラットフォーム対応）、ハードウェアエンコーダ自動検出、MP4/MKV/WebM/FLV 録画、独立リプレイ・字幕付き 9:16 ショート書き出し、3 OS 仮想カメラ（Win/macOS/Linux）。
+- **Desktop Studio UI (`src-tauri/` & `src/`)**: Tauri v2 + React 19 + Zustand。ワンオペコックピット（チャット・ローカル Whisper 字幕＆多言語翻訳・演出マクロ・Privacy Guard）、URL コラボ v2、OBS シーン JSON インポート、配信前診断、OBS-WS v5、自動アップデーター。
 
 ## URL コラボ（WebRTC）
 
@@ -53,10 +53,10 @@ pnpm tauri dev
 ```
 crates/
   flat-core/     Scene model, Magic Move interpolation, snapping, presets, JSON persistence
-  flat-render/   SoftwareRenderer, text/font, effects, PNG/JPEG encoding
-  flat-capture/  VideoSource trait, virtual sources, FFmpegCaptureSource
-  flat-audio/    3-Bus audio mixer, DSP chain, meters, virtual/ffmpeg sources
-  flat-output/   FFmpeg MP4 recorder, RTMP streamer, HighlightRingBuffer, OutputStats
+  flat-render/   wgpu GPU compositor (WGSL shaders), SoftwareRenderer fallback, effects, text/font
+  flat-capture/  OS-native capture (WGC/PipeWire/SCK), FFmpeg fallback, virtual sources
+  flat-audio/    3-Bus audio mixer, per-app native capture (WASAPI/PipeWire), AI denoise, soundboard
+  flat-output/   Multi-RTMP, MP4/MKV/WebM recorder, subtitled 9:16 highlights, 3-OS virtual camera
 ```
 
 ## Design Notes
