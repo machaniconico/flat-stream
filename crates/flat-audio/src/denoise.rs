@@ -58,6 +58,7 @@ pub struct AiNoiseSuppressor {
     rate: u32,
     config: NoiseSuppressionConfig,
     state: Option<Box<Analysis>>,
+    live: bool,
 }
 impl AiNoiseSuppressor {
     pub fn new(rate: u32) -> Self {
@@ -68,6 +69,7 @@ impl AiNoiseSuppressor {
             rate,
             config: config.sanitized(),
             state: None,
+            live: false,
         }
     }
     pub fn sample_rate(&self) -> u32 {
@@ -77,10 +79,20 @@ impl AiNoiseSuppressor {
         self.config
     }
     pub fn set_config(&mut self, config: NoiseSuppressionConfig) {
+        self.configure(config, false);
+    }
+    pub(crate) fn set_live_config(&mut self, config: NoiseSuppressionConfig) {
+        self.configure(config, true);
+    }
+    fn configure(&mut self, config: NoiseSuppressionConfig, live: bool) {
         let config = config.sanitized();
-        if self.config.mode != config.mode || self.config.is_bypass() != config.is_bypass() {
+        if self.live != live
+            || self.config.mode != config.mode
+            || self.config.is_bypass() != config.is_bypass()
+        {
             self.reset()
         }
+        self.live = live;
         self.config = config;
     }
     pub fn is_active(&self) -> bool {
@@ -94,7 +106,7 @@ impl AiNoiseSuppressor {
         }
     }
     pub fn latency_frames(&self) -> usize {
-        if self.is_active() {
+        if self.is_active() && !self.live {
             2 * self.frame_size()
         } else {
             0
@@ -120,6 +132,10 @@ impl AiNoiseSuppressor {
             .state
             .get_or_insert_with(|| Box::new(Analysis::new(hop, ch, self.rate)));
         let len = out.len() / ch * ch;
+        if self.live {
+            state.process_live(&mut out[..len], self.config);
+            return out;
+        }
         for x in &mut out[..len] {
             let pos = state.pos;
             state.input[hop * ch + pos] = *x;
@@ -184,6 +200,9 @@ struct Analysis {
     ch: usize,
     pos: usize,
     primed: bool,
+    live_gain: f32,
+    target_gain: f32,
+    previous_peak: f32,
     voice: f32,
     input: Vec<f32>,
     output: Vec<f32>,
@@ -219,6 +238,9 @@ impl Analysis {
             ch,
             pos: 0,
             primed: false,
+            live_gain: 1.,
+            target_gain: 1.,
+            previous_peak: 0.,
             voice: 0.,
             input: vec![0.; ch * len],
             output: vec![0.; ch * hop],
@@ -232,7 +254,39 @@ impl Analysis {
             bin_hz,
         }
     }
-    fn step(&mut self, config: NoiseSuppressionConfig) {
+    // Live sources cannot wait for overlap-add synthesis. Use the previous
+    // spectrum's power-weighted gain across all channels, opening immediately
+    // on a new attack. Slew over a hop to avoid clicks at block boundaries.
+    fn process_live(&mut self, samples: &mut [f32], config: NoiseSuppressionConfig) {
+        let half = self.input.len() / 2;
+        for frame in samples.chunks_exact_mut(self.ch) {
+            let start = half + self.pos;
+            self.input[start..start + self.ch].copy_from_slice(frame);
+            let peak = frame.iter().fold(0f32, |p, x| p.max(x.abs()));
+            if peak > 4. * self.previous_peak.max(1e-6) {
+                self.live_gain = 1.;
+                self.target_gain = 1.;
+            }
+            self.live_gain +=
+                (self.target_gain - self.live_gain) / ((half - self.pos) / self.ch) as f32;
+            for x in frame {
+                *x *= self.live_gain;
+            }
+            self.pos += self.ch;
+            if self.pos == half {
+                self.analyze(config);
+                let power: f32 = self.bands.iter().map(|b| b.power).sum();
+                if power > 1e-18 {
+                    self.target_gain =
+                        self.bands.iter().map(|b| b.power * b.gain).sum::<f32>() / power;
+                }
+                self.previous_peak = self.input[half..].iter().fold(0f32, |p, x| p.max(x.abs()));
+                self.input.copy_within(half.., 0);
+                self.pos = 0;
+            }
+        }
+    }
+    fn analyze(&mut self, config: NoiseSuppressionConfig) {
         let n = self.roots.len() * 2;
         self.power.fill(0.);
         for (channel, bins) in self.spectra.chunks_exact_mut(n).enumerate() {
@@ -246,6 +300,10 @@ impl Analysis {
             }
         }
         self.gains(config);
+    }
+    fn step(&mut self, config: NoiseSuppressionConfig) {
+        self.analyze(config);
+        let n = self.roots.len() * 2;
         let hop = self.window.len() / 2;
         for (channel, bins) in self.spectra.chunks_exact_mut(n).enumerate() {
             for (k, z) in bins.iter_mut().enumerate() {

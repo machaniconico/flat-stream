@@ -1,9 +1,13 @@
 use super::lock;
 use flat_audio::devices::{pipewire_source_name, valid_audio_device_name};
-use flat_audio::{AudioCapture, AudioError, FfmpegAudioSource, VirtualToneSource};
+use flat_audio::{
+    AudioCapture, AudioError, FfmpegAudioSource, HybridAudioCaptureSource, NativeAudioBackend,
+    NativeAudioConfig, NativeAudioTarget, VirtualToneSource,
+};
 use flat_capture::{
     CameraMockSource, CaptureError, ColorBarsSource, FfmpegCaptureKind, FfmpegCaptureSource,
-    ScreenMockSource, VideoSource,
+    HybridCaptureSource, NativeCaptureBackend, NativeCaptureConfig, NativeCaptureTarget,
+    PortalSources, ScreenMockSource, VideoSource,
 };
 use flat_core::{AudioSourceConfig, AudioSourceKind};
 use flat_render::Frame;
@@ -11,7 +15,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -183,11 +187,81 @@ impl CaptureDevices {
     }
 }
 
+pub(super) fn native_window_id(id: &str) -> bool {
+    matches!(
+        NativeCaptureTarget::parse(id),
+        Ok(NativeCaptureTarget::WgcWindow { .. }
+            | NativeCaptureTarget::SckWindow { .. }
+            | NativeCaptureTarget::Portal {
+                sources: PortalSources::Window | PortalSources::Any
+            })
+    )
+}
+
+fn native_video_target(
+    kind: VideoKind,
+    id: &str,
+    backend: Option<NativeCaptureBackend>,
+) -> Option<NativeCaptureTarget> {
+    use NativeCaptureBackend::*;
+    use NativeCaptureTarget::*;
+    if kind == VideoKind::Camera || is_virtual(id) {
+        return None;
+    }
+    if let Ok(target) = NativeCaptureTarget::parse(id) {
+        return match kind {
+            VideoKind::Window if native_window_id(id) => Some(target),
+            VideoKind::Screen if target.kind() == flat_capture::VideoTargetKind::Screen => {
+                Some(target)
+            }
+            _ => None,
+        };
+    }
+    let backend = backend?;
+    match (kind, id, backend) {
+        (VideoKind::Screen, "screen-0", PipeWirePortal) => Some(Portal {
+            sources: PortalSources::Screen,
+        }),
+        (VideoKind::Screen, "screen-0", _) => Some(PrimaryDisplay { backend }),
+        // A portal picker cannot address a specific X11 window. Keep its XID on X11.
+        (VideoKind::Window, _, _) => {
+            let id = flat_capture::devices::window_id(id.strip_prefix("window:")?)?;
+            match backend {
+                WindowsGraphicsCapture => Some(WgcWindow { hwnd: id.into() }),
+                ScreenCaptureKit => Some(SckWindow { window_id: id }),
+                PipeWirePortal => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn native_audio_target(
+    devices: &CaptureDevices,
+    source: &AudioSourceConfig,
+) -> Option<NativeAudioTarget> {
+    let spec = source.device_spec.as_deref().unwrap_or(&source.id);
+    if source.kind == AudioSourceKind::Virtual || !valid_audio_device_name(spec) {
+        return None;
+    }
+    let target = NativeAudioTarget::parse(spec).ok().or_else(|| {
+        let id = device_index(spec.strip_prefix("pipewire:")?)?;
+        (id != u32::MAX).then_some(NativeAudioTarget::PipeWireNode { id })
+    })?;
+    match target.backend() {
+        NativeAudioBackend::PipeWire if devices.linux => Some(target),
+        NativeAudioBackend::WasapiProcessLoopback if devices.windows => Some(target),
+        _ => None,
+    }
+}
+
 fn local_display(display: &str) -> bool {
-    display.strip_prefix(':').is_some_and(|number| match number.split_once('.') {
-        Some((display, screen)) => ascii_digits(display) && ascii_digits(screen),
-        None => ascii_digits(number),
-    })
+    display
+        .strip_prefix(':')
+        .is_some_and(|number| match number.split_once('.') {
+            Some((display, screen)) => ascii_digits(display) && ascii_digits(screen),
+            None => ascii_digits(number),
+        })
 }
 
 fn device_index(value: &str) -> Option<u32> {
@@ -225,17 +299,27 @@ struct Feed<B> {
     closed: bool,
 }
 
-struct LiveCapture<P, B> {
+struct LiveCapture<B> {
     // Dropping the FFmpeg source kills and reaps the child, closing the reader's pipe.
-    _process: P,
+    _process: Box<dyn Send>,
     feed: Arc<Mutex<Feed<B>>>,
     started: Instant,
+    startup_timeout: Duration,
 }
 
-impl<P, B: Default + Send + 'static> LiveCapture<P, B> {
+impl<B: Default + Send + 'static> LiveCapture<B> {
     fn start<T, E>(
-        process: P,
-        mut read: impl FnMut() -> Result<T, E> + Send + 'static,
+        process: impl Send + 'static,
+        read: impl FnMut() -> Result<T, E> + Send + 'static,
+        store: impl FnMut(&mut B, T) + Send + 'static,
+    ) -> Option<Self> {
+        Self::spawn(process, CAPTURE_TIMEOUT, move || Some(read), store)
+    }
+
+    fn spawn<T, E, R: FnMut() -> Result<T, E>>(
+        process: impl Send + 'static,
+        startup_timeout: Duration,
+        open: impl FnOnce() -> Option<R> + Send + 'static,
         mut store: impl FnMut(&mut B, T) + Send + 'static,
     ) -> Option<Self> {
         let feed = Arc::new(Mutex::new(Feed {
@@ -248,6 +332,10 @@ impl<P, B: Default + Send + 'static> LiveCapture<P, B> {
         thread::Builder::new()
             .name("flat-studio-capture".into())
             .spawn(move || {
+                let Some(mut read) = open() else {
+                    lock(&writer).closed = true;
+                    return;
+                };
                 while let Ok(packet) = read() {
                     let mut feed = lock(&writer);
                     store(&mut feed.buffer, packet);
@@ -257,24 +345,71 @@ impl<P, B: Default + Send + 'static> LiveCapture<P, B> {
             })
             .ok()?;
         Some(Self {
-            _process: process,
+            _process: Box::new(process),
             feed,
             started,
+            startup_timeout,
         })
     }
 
     fn expired(&self, feed: &Feed<B>) -> bool {
-        feed.closed || feed.latest.unwrap_or(self.started).elapsed() >= CAPTURE_TIMEOUT
+        feed.closed
+            || match feed.latest {
+                Some(latest) => latest.elapsed() >= CAPTURE_TIMEOUT,
+                None => self.started.elapsed() >= self.startup_timeout,
+            }
     }
 }
 
-struct CaptureInput<P, B, F> {
-    live: Option<LiveCapture<P, B>>,
+// The reader owns the hybrid source. Signal its interruptible read on drop,
+// leaving the bounded backend teardown off the scene lock.
+enum NativeStop {
+    Video(flat_capture::CaptureStopHandle),
+    Audio(flat_audio::AudioStopHandle),
+}
+
+impl Drop for NativeStop {
+    fn drop(&mut self) {
+        match self {
+            Self::Video(stop) => stop.stop(),
+            Self::Audio(stop) => stop.stop(),
+        }
+    }
+}
+
+impl<B: Default + Send + 'static> LiveCapture<B> {
+    fn native<S: Send + 'static, T, E>(
+        timeout: Duration,
+        open: impl FnOnce() -> Result<(S, NativeStop), E> + Send + 'static,
+        mut read: impl FnMut(&mut S) -> Result<T, E> + Send + 'static,
+        store: impl FnMut(&mut B, T) + Send + 'static,
+    ) -> Option<Self> {
+        let owner = Arc::new(OnceLock::new());
+        let weak = Arc::downgrade(&owner);
+        // A late open after drop must stop before the first read.
+        Self::spawn(
+            owner,
+            timeout + CAPTURE_TIMEOUT,
+            move || {
+                if weak.strong_count() == 0 {
+                    return None;
+                }
+                let (mut source, stop) = open().ok()?;
+                weak.upgrade()?.set(stop).ok()?;
+                Some(move || read(&mut source))
+            },
+            store,
+        )
+    }
+}
+
+struct CaptureInput<B, F> {
+    live: Option<LiveCapture<B>>,
     fallback: F,
     fallback_mode: CaptureMode,
 }
 
-impl<P, B: Default + Send + 'static, F> CaptureInput<P, B, F> {
+impl<B: Default + Send + 'static, F> CaptureInput<B, F> {
     fn mode(&self) -> CaptureMode {
         if let Some(live) = &self.live {
             let feed = lock(&live.feed);
@@ -298,16 +433,12 @@ impl<P, B: Default + Send + 'static, F> CaptureInput<P, B, F> {
     }
 }
 
-fn start_video(
-    mut process: FfmpegCaptureSource,
-) -> Option<LiveCapture<FfmpegCaptureSource, Option<Frame>>> {
+fn start_video(mut process: FfmpegCaptureSource) -> Option<LiveCapture<Option<Frame>>> {
     let read = process.take_reader()?;
     LiveCapture::start(process, read, |latest, frame| *latest = Some(frame))
 }
 
-pub(super) struct VideoInput(
-    CaptureInput<FfmpegCaptureSource, Option<Frame>, Box<dyn VideoSource + Send>>,
-);
+pub(super) struct VideoInput(CaptureInput<Option<Frame>, Box<dyn VideoSource + Send>>);
 
 impl VideoInput {
     pub(super) fn new(devices: &CaptureDevices, kind: VideoKind, id: &str) -> Self {
@@ -320,15 +451,57 @@ impl VideoInput {
         } else {
             Box::new(ScreenMockSource::new(320, 180))
         };
-        let live = devices.video_device(kind, id).and_then(|device| {
-            let (width, height) = match kind {
-                VideoKind::Camera => (640, 480),
-                _ => (1280, 720),
-            };
-            let process = FfmpegCaptureSource::native_input(devices.ffmpeg(), device, width, height, 30).ok()?;
-            start_video(process)
-        });
-        let fallback_mode = if is_virtual(id) || (kind == VideoKind::Window && !id.starts_with("window:")) {
+        let target = if cfg!(test) {
+            None
+        } else {
+            native_video_target(kind, id, NativeCaptureBackend::for_current_os())
+        };
+        let mut device = devices.video_device(kind, id);
+        // Never broaden an invalid spec or a window picker to the full desktop.
+        if flat_capture::is_native_spec(id)
+            && !matches!(
+                target,
+                Some(NativeCaptureTarget::Portal {
+                    sources: PortalSources::Screen
+                })
+            )
+        {
+            device = None;
+        }
+        let (width, height) = if kind == VideoKind::Camera {
+            (640, 480)
+        } else {
+            (1280, 720)
+        };
+        let live = if let Some(target) = target {
+            let config = NativeCaptureConfig::new(target, width, height, 30);
+            let bin = devices.ffmpeg().to_owned();
+            LiveCapture::native(
+                config.start_timeout,
+                move || {
+                    let source = match device {
+                        Some(kind) => {
+                            HybridCaptureSource::open_with_ffmpeg_fallback(config, &bin, kind)?
+                        }
+                        None => HybridCaptureSource::open(config, None)?,
+                    };
+                    let stop = NativeStop::Video(source.stop_handle());
+                    Ok((source, stop))
+                },
+                VideoSource::capture_frame,
+                |latest, frame| *latest = Some(frame),
+            )
+        } else {
+            device.and_then(|device| {
+                start_video(
+                    FfmpegCaptureSource::native_input(devices.ffmpeg(), device, width, height, 30)
+                        .ok()?,
+                )
+            })
+        };
+        let fallback_mode = if is_virtual(id)
+            || (kind == VideoKind::Window && !id.starts_with("window:") && !native_window_id(id))
+        {
             CaptureMode::Virtual
         } else {
             CaptureMode::Fallback
@@ -355,7 +528,7 @@ impl VideoInput {
 pub(super) struct MediaInput {
     pub path: String,
     pub looping: bool,
-    input: CaptureInput<FfmpegCaptureSource, Option<Frame>, ()>,
+    input: CaptureInput<Option<Frame>, ()>,
 }
 
 impl MediaInput {
@@ -373,7 +546,11 @@ impl MediaInput {
         Self {
             path: path.into(),
             looping,
-            input: CaptureInput { live, fallback: (), fallback_mode: CaptureMode::Fallback },
+            input: CaptureInput {
+                live,
+                fallback: (),
+                fallback_mode: CaptureMode::Fallback,
+            },
         }
     }
 
@@ -386,9 +563,60 @@ impl MediaInput {
     }
 }
 
+// Resolve only on demotion, keeping device discovery off the mixer thread.
+fn audio_fallback(target: &NativeAudioTarget, microphone: bool) -> Option<(&'static str, String)> {
+    match target.backend() {
+        NativeAudioBackend::PipeWire => {
+            let device = match target {
+                NativeAudioTarget::PipeWireNode { id } if microphone => pipewire_source_name(*id)?,
+                _ if microphone => "default".into(),
+                _ => "@DEFAULT_MONITOR@".into(),
+            };
+            Some(("pulse", device))
+        }
+        NativeAudioBackend::WasapiProcessLoopback => {
+            if cfg!(test) || !cfg!(target_os = "windows") {
+                return None;
+            }
+            let device = flat_audio::discover_audio_targets().into_iter().find(|t| {
+                t.backend == flat_audio::AudioBackendKind::Dshow
+                    && t.kind == flat_audio::AudioTargetKind::SystemAudio
+            })?;
+            Some(("dshow", device.device_spec.strip_prefix("dshow:")?.into()))
+        }
+    }
+}
+
+fn open_native_audio(
+    config: NativeAudioConfig,
+    bin: String,
+    microphone: bool,
+) -> Result<(HybridAudioCaptureSource, NativeStop), AudioError> {
+    let target = config.target.clone();
+    let (rate, channels) = (config.sample_rate, config.channels);
+    let fallback: flat_audio::AudioFallbackFactory = Box::new(move || {
+        let (driver, device) = audio_fallback(&target, microphone)
+            .ok_or_else(|| AudioError::CaptureRead("no matching FFmpeg audio device".into()))?;
+        let args = ["-f".into(), driver.into(), "-i".into(), device];
+        Ok(Box::new(FfmpegAudioSource::new(
+            &bin, &args, rate, channels,
+        )?))
+    });
+    let policy = if cfg!(test) {
+        flat_audio::NativeAudioPolicy::Off
+    } else {
+        flat_audio::NativeAudioPolicy::from_env()
+    };
+    let source = HybridAudioCaptureSource::open_with_policy(config, policy, fallback)?;
+    let stop = NativeStop::Audio(source.stop_handle());
+    Ok((source, stop))
+}
+
 pub(super) struct AudioInput {
-    input: CaptureInput<FfmpegAudioSource, VecDeque<f32>, VirtualToneSource>,
+    input: CaptureInput<VecDeque<f32>, VirtualToneSource>,
     device: Option<(&'static str, String)>,
+    native: Option<NativeAudioTarget>,
+    microphone: bool,
 }
 
 impl AudioInput {
@@ -403,11 +631,18 @@ impl AudioInput {
             AudioSourceKind::Application => 330.0,
             _ => 220.0,
         };
-        let device = devices.audio_device(source);
+        let native = native_audio_target(devices, source);
+        let device = if native.is_none() {
+            devices.audio_device(source)
+        } else {
+            None
+        };
         let virtual_source = source.kind == AudioSourceKind::Virtual
             || (source.device_spec.is_none()
                 && (is_virtual(&source.id)
-                    || (source.kind == AudioSourceKind::Application && device.is_none())));
+                    || (source.kind == AudioSourceKind::Application
+                        && device.is_none()
+                        && !flat_audio::is_native_audio_spec(&source.id))));
         let (fallback_mode, fallback) = if virtual_source {
             (
                 CaptureMode::Virtual,
@@ -426,6 +661,8 @@ impl AudioInput {
                 fallback_mode,
             },
             device,
+            native,
+            microphone: source.kind == AudioSourceKind::Microphone,
         }
     }
 
@@ -438,23 +675,36 @@ impl AudioInput {
         devices: &CaptureDevices,
         frames: usize,
     ) -> Result<Vec<f32>, AudioError> {
-        if let Some((driver, device)) = self.device.take() {
+        if self.native.is_some() || self.device.is_some() {
             let rate = self.input.fallback.sample_rate();
             let channels = self.input.fallback.channels();
-            let args = ["-f".into(), driver.into(), "-i".into(), device];
-            self.input.live = FfmpegAudioSource::new(devices.ffmpeg(), &args, rate, channels)
-                .ok()
-                .and_then(|mut process| {
-                    let chunk = (rate / 100).max(1) as usize;
-                    // Output can request as much as a second of audio per tick at 1 fps.
-                    let capacity = (rate as usize + chunk * 10) * usize::from(channels);
+            let chunk = (rate / 100).max(1) as usize;
+            // Output can request as much as a second of audio per tick at 1 fps.
+            let capacity = (rate as usize + chunk * 10) * usize::from(channels);
+            let store = move |buffer: &mut VecDeque<f32>, pcm: Vec<f32>| {
+                let excess = (buffer.len() + pcm.len()).saturating_sub(capacity);
+                buffer.drain(..excess);
+                buffer.extend(pcm);
+            };
+            self.input.live = if let Some(target) = self.native.take() {
+                let config = NativeAudioConfig::new(target, rate, channels);
+                let bin = devices.ffmpeg().to_owned();
+                let microphone = self.microphone;
+                LiveCapture::native(
+                    config.start_timeout,
+                    move || open_native_audio(config, bin, microphone),
+                    move |source| source.read_samples(chunk),
+                    store,
+                )
+            } else {
+                self.device.take().and_then(|(driver, device)| {
+                    let args = ["-f".into(), driver.into(), "-i".into(), device];
+                    let mut process =
+                        FfmpegAudioSource::new(devices.ffmpeg(), &args, rate, channels).ok()?;
                     let read = process.take_reader(chunk)?;
-                    LiveCapture::start(process, read, move |buffer: &mut VecDeque<f32>, pcm| {
-                        let excess = (buffer.len() + pcm.len()).saturating_sub(capacity);
-                        buffer.drain(..excess);
-                        buffer.extend(pcm);
-                    })
-                });
+                    LiveCapture::start(process, read, store)
+                })
+            };
         }
         let channels = usize::from(self.input.fallback.channels());
         let count = frames * channels;

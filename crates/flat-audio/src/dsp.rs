@@ -266,9 +266,7 @@ impl Biquad {
 struct Dynamics {
     threshold: f32,
     slope: f32,
-    suppression: f32,
     envelope: f32,
-    floor: f32,
 }
 
 impl Dynamics {
@@ -280,18 +278,14 @@ impl Dynamics {
         } else {
             0.0
         };
-        self.suppression = finite_or(config.noise_suppression, 0.0).clamp(0.0, 1.0);
-        if self.suppression == 0.0 {
-            self.floor = 0.0;
-            if self.threshold == 0.0 {
-                self.envelope = 0.0;
-            }
+        if self.threshold == 0.0 {
+            self.envelope = 0.0;
         }
     }
 
     // Link all channels so a quiet side never shifts the stereo image.
-    fn gain(&mut self, frame: &[f32], release: f32, rise: f32) -> f32 {
-        if self.threshold == 0.0 && self.suppression == 0.0 {
+    fn gain(&mut self, frame: &[f32], release: f32) -> f32 {
+        if self.threshold == 0.0 {
             return 1.0;
         }
         let peak = frame
@@ -299,21 +293,11 @@ impl Dynamics {
             .map(|&x| sanitize_sample(x).abs())
             .fold(0.0, f32::max);
         self.envelope = peak.max(self.envelope * release);
-        let mut gain = if self.envelope < self.threshold {
+        if self.envelope < self.threshold {
             (self.envelope / self.threshold).powf(self.slope)
         } else {
             1.0
-        };
-        if self.suppression > 0.0 {
-            // Track falling levels quickly and rising levels slowly. Cap the
-            // estimate at -34 dBFS so sustained speech cannot become the floor.
-            let target = self.envelope.min(0.02);
-            let coeff = if target < self.floor { release } else { rise };
-            self.floor += (target - self.floor) * (1.0 - coeff);
-            let noise = (2.0 * self.floor / self.envelope.max(1e-6) - 0.5).clamp(0.0, 1.0);
-            gain *= 1.0 - 0.95 * self.suppression * noise;
         }
-        gain
     }
 }
 
@@ -396,6 +380,15 @@ impl DspChain {
             sanitize_cutoff(config.high_pass_hz, 20.0, 500.0),
             sanitize_cutoff(config.low_pass_hz, 1000.0, 20000.0),
         ];
+        let strength = finite_or(config.noise_suppression, 0.0).clamp(0.0, 1.0);
+        self.suppressor.set_live_config(NoiseSuppressionConfig {
+            mode: if strength > 0.0 {
+                NoiseSuppressionMode::AiRnnoise
+            } else {
+                NoiseSuppressionMode::Off
+            },
+            strength,
+        });
         self.dynamics.configure(config);
         if gains != self.gains || self.cutoffs != cutoffs || channels != self.channels {
             self.channels = channels;
@@ -464,9 +457,8 @@ impl DspChain {
 
         let mut out = Vec::with_capacity(samples.len());
         let release = release_coeff(0.05, self.sample_rate);
-        let rise = release_coeff(0.25, self.sample_rate);
         for frame in samples.chunks(self.channels) {
-            let gain = self.dynamics.gain(frame, release, rise);
+            let gain = self.dynamics.gain(frame, release);
             for &sample in frame {
                 let x = sanitize_sample(sample) * gain;
                 let abs = x.abs();
@@ -575,6 +567,39 @@ mod tests {
         let out = run(cfg, vec![0.01, 0.5]);
         assert!((out[0] - 0.001).abs() < 1e-6);
         assert_eq!(out[1], 0.5);
+    }
+
+    #[test]
+    fn source_strength_updates_live_without_reset_or_double_attenuation() {
+        let mut chain = DspChain::default();
+        let mut cfg = AudioSourceConfig {
+            noise_suppression: 2.,
+            ..Default::default()
+        };
+        chain.prepare(&mut [], &cfg, 2);
+        assert_eq!(
+            chain.noise_suppression().mode,
+            NoiseSuppressionMode::AiRnnoise
+        );
+        assert_eq!(chain.noise_suppression().strength, 1.);
+        let out = chain.process(&[0.005; 9600], DspPreset::Off, -50., false);
+        let floor = db_to_linear(-AI_DENOISE_MAX_ATTEN_DB);
+        assert!((out[9599] / 0.005 - floor).abs() < 0.001);
+        cfg.noise_suppression = 0.5;
+        chain.prepare(&mut [], &cfg, 2);
+        assert_eq!(chain.noise_suppression().strength, 0.5);
+        let out = chain.process(&[0.005; 4800], DspPreset::Off, -50., false);
+        assert!(out[0] < 0.001);
+        assert!(out[4799] > out[0]);
+        for strength in [0., -1., f32::NAN] {
+            cfg.noise_suppression = strength;
+            chain.prepare(&mut [], &cfg, 2);
+            assert!(chain.noise_suppression().is_bypass());
+            assert_eq!(
+                chain.process(&[0.005; 2], DspPreset::Off, -50., false),
+                [0.005; 2]
+            );
+        }
     }
 
     #[test]

@@ -241,12 +241,30 @@ impl StudioEngine {
     }
 
     pub fn select_renderer_backend(&self, preference: BackendPreference) -> RendererStatus {
+        self.try_select_renderer_backend(preference)
+            .unwrap_or_else(|_| self.renderer_info())
+    }
+
+    pub(crate) fn try_select_renderer_backend(
+        &self,
+        preference: BackendPreference,
+    ) -> StudioResult<RendererStatus> {
+        const BUSY: &str = "録画・配信・仮想カメラ・リプレイを停止してからレンダラーを切り替えてください。";
+        if self.is_on_air() {
+            return Err(BUSY.into());
+        }
         let renderer = CompositorRenderer::new(preference);
         let status = renderer.info().into();
         // Keep device creation and destruction outside the scene lock.
-        let previous = std::mem::replace(&mut lock(&self.scene).renderer, renderer);
+        let mut scene = lock(&self.scene);
+        // Output may have started while the GPU was initializing.
+        if scene.output.on_air_snapshot().is_on_air() {
+            return Err(BUSY.into());
+        }
+        let previous = std::mem::replace(&mut scene.renderer, renderer);
+        drop(scene);
         drop(previous);
-        status
+        Ok(status)
     }
 
     pub fn new() -> Self {
@@ -1191,6 +1209,7 @@ impl StudioState {
             let id = std::mem::replace(source_id, frame_id.clone());
             if kind == VideoKind::Window
                 && !id.starts_with("window:")
+                && !capture::native_window_id(&id)
                 && !matches!(id.as_str(), "screen-0" | "camera-0" | "color-bars")
             {
                 continue;

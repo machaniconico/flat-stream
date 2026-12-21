@@ -8,7 +8,7 @@ use crate::{
     signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
     updater::{UpdateCheckResult, UpdateInstallPlan},
     whisper::{WhisperConfig, WhisperStatus},
-    StreamTargetRequest, StreamTargetStatus,
+    RendererStatus, StreamTargetRequest, StreamTargetStatus,
 };
 use flat_audio::AudioCaptureTarget;
 use flat_capture::VideoCaptureTarget;
@@ -18,6 +18,7 @@ use flat_core::{
     SnapResult, StreamTarget, SubtitleEntry, TopicItem,
 };
 use flat_output::{ExportInfo, OutputStats};
+use flat_render::BackendPreference;
 use std::{path::PathBuf, sync::Arc};
 use tauri::{async_runtime::spawn_blocking, State};
 
@@ -29,6 +30,24 @@ async fn blocking<T: Send + 'static>(
 ) -> StudioResult<T> {
     let engine = Arc::clone(studio.inner());
     spawn_blocking(move || call(&engine)).await.map_err(err)?
+}
+
+fn renderer_preference(value: &str) -> StudioResult<BackendPreference> {
+    match value.to_ascii_lowercase().as_str() {
+        "auto" => Ok(BackendPreference::Auto),
+        "gpu" => Ok(BackendPreference::PreferWgpu),
+        "software" => Ok(BackendPreference::ForceSoftware),
+        _ => Err("レンダラーには auto、gpu、software のいずれかを指定してください。".into()),
+    }
+}
+
+#[tauri::command]
+pub async fn select_renderer_backend(
+    studio: Studio<'_>,
+    preference: String,
+) -> StudioResult<RendererStatus> {
+    let preference = renderer_preference(&preference)?;
+    blocking(studio, move |engine| engine.try_select_renderer_backend(preference)).await
 }
 
 #[tauri::command]
@@ -662,4 +681,43 @@ pub async fn set_guest_audio_mix(
 #[tauri::command]
 pub async fn stop_guest_audio(studio: Studio<'_>, room_id: String) -> StudioResult<bool> {
     blocking(studio, move |m| Ok(m.stop_guest_audio(&room_id))).await
+}
+
+#[cfg(test)]
+mod renderer_tests {
+    use super::*;
+
+    #[test]
+    fn only_accepts_supported_preferences_case_insensitively() {
+        assert_eq!(renderer_preference("AUTO"), Ok(BackendPreference::Auto));
+        assert_eq!(
+            renderer_preference("Gpu"),
+            Ok(BackendPreference::PreferWgpu)
+        );
+        assert_eq!(
+            renderer_preference("softWare"),
+            Ok(BackendPreference::ForceSoftware)
+        );
+        for invalid in ["", "wgpu", "cpu", "auto!"] {
+            assert!(renderer_preference(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn renderer_is_locked_until_replay_stops() {
+        let engine = StudioEngine::new();
+        let before = engine.renderer_info();
+        engine.start_replay_buffer().unwrap();
+        let error = engine
+            .try_select_renderer_backend(BackendPreference::Auto)
+            .unwrap_err();
+        assert!(error.contains("リプレイ"));
+        assert_eq!(engine.renderer_info(), before);
+        engine.stop_replay_buffer().unwrap();
+        let selected = engine
+            .try_select_renderer_backend(BackendPreference::ForceSoftware)
+            .unwrap();
+        assert_eq!(selected.backend, "software");
+        assert_eq!(engine.renderer_info(), selected);
+    }
 }

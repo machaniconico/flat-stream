@@ -29,6 +29,7 @@ pub fn run() {
         .manage(obs.clone())
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::select_renderer_backend,
             commands::check_for_updates,
             commands::prepare_update_install,
             commands::open_update_page,

@@ -220,13 +220,14 @@ fn stalled_feed_expires_before_the_first_packet_and_after_a_live_packet() {
     for latest in [None, Some(Instant::now() - CAPTURE_TIMEOUT)] {
         let mut input = CaptureInput {
             live: Some(LiveCapture {
-                _process: (),
+                _process: Box::new(()),
                 feed: Arc::new(Mutex::new(Feed {
                     buffer: Some(7),
                     latest,
                     closed: false,
                 })),
                 started: Instant::now() - CAPTURE_TIMEOUT,
+                startup_timeout: CAPTURE_TIMEOUT,
             }),
             fallback: (),
             fallback_mode: CaptureMode::Fallback,
@@ -570,4 +571,222 @@ fn outgoing_media_keeps_its_input_until_the_transition_ends() {
     scene.transition = None;
     scene.render((64, 36)).unwrap();
     assert!(scene.capture_status().media.is_empty());
+}
+
+#[test]
+fn native_video_preserves_explicit_targets_and_legacy_device_boundaries() {
+    use NativeCaptureBackend::*;
+    let linux = Some(PipeWirePortal);
+    for (kind, id, backend, expected) in [
+        (VideoKind::Screen, "screen-0", linux, "portal:screen"),
+        (
+            VideoKind::Screen,
+            "screen-0",
+            Some(WindowsGraphicsCapture),
+            "wgc:display:primary",
+        ),
+        (
+            VideoKind::Screen,
+            "screen-0",
+            Some(ScreenCaptureKit),
+            "sck:display:primary",
+        ),
+        (
+            VideoKind::Window,
+            "window:0x012",
+            Some(WindowsGraphicsCapture),
+            "wgc:window:0x12",
+        ),
+        (
+            VideoKind::Window,
+            "window:0x012",
+            Some(ScreenCaptureKit),
+            "sck:window:18",
+        ),
+        (VideoKind::Window, "portal:window", linux, "portal:window"),
+        (VideoKind::Window, "sck:window:7", None, "sck:window:7"),
+        (VideoKind::Screen, "wgc:display:1", None, "wgc:display:1"),
+    ] {
+        assert_eq!(
+            native_video_target(kind, id, backend).unwrap().to_spec(),
+            expected
+        );
+    }
+    for (kind, id) in [
+        (VideoKind::Window, "window:0x12"),
+        (VideoKind::Window, "wgc:window:0x0"),
+        (VideoKind::Window, "portal:screen"),
+        (VideoKind::Screen, "x11grab::0"),
+        (VideoKind::Screen, "screen-mock"),
+        (VideoKind::Screen, "portal:bogus"),
+        (VideoKind::Camera, "v4l2:/dev/video0"),
+        (VideoKind::Camera, "portal:screen"),
+    ] {
+        assert_eq!(native_video_target(kind, id, linux), None, "{id}");
+    }
+    let mut window = VideoInput::new(
+        &CaptureDevices::detect(),
+        VideoKind::Window,
+        "portal:window",
+    );
+    assert_eq!(window.mode(), CaptureMode::Fallback);
+    assert!(window.0.live.is_none());
+    assert_eq!(window.frame().unwrap().width, 320);
+}
+
+#[test]
+fn native_audio_validates_platform_and_does_not_fall_through_to_another_app() {
+    let linux = CaptureDevices {
+        linux: true,
+        ..Default::default()
+    };
+    let windows = CaptureDevices {
+        windows: true,
+        ..Default::default()
+    };
+    let mut source = AudioSourceConfig::new("wasapi:pid:91", "Player");
+    source.kind = AudioSourceKind::Application;
+    assert_eq!(
+        native_audio_target(&windows, &source),
+        Some(NativeAudioTarget::WasapiProcess { pid: 91 })
+    );
+    assert_eq!(native_audio_target(&linux, &source), None);
+    for spec in [
+        "pipewire:0",
+        "pipewire:node:0",
+        "pipewire:app:Player",
+        "pipewire:default",
+    ] {
+        source.device_spec = Some(spec.into());
+        let target = native_audio_target(&linux, &source).unwrap();
+        assert_eq!(
+            target.to_spec(),
+            if spec == "pipewire:0" {
+                "pipewire:node:0"
+            } else {
+                spec
+            }
+        );
+        assert_eq!(
+            audio_fallback(&target, false),
+            Some(("pulse", "@DEFAULT_MONITOR@".into()))
+        );
+        assert_eq!(native_audio_target(&windows, &source), None);
+    }
+    for spec in [
+        "pipewire:4294967295",
+        "pipewire:+1",
+        "pipewire:app:-bad",
+        "wasapi:pid:0",
+        "pulse:mic",
+    ] {
+        source.device_spec = Some(spec.into());
+        assert_eq!(native_audio_target(&linux, &source), None);
+        assert_eq!(native_audio_target(&windows, &source), None);
+    }
+    source.device_spec = None;
+    let mut input = AudioInput::new(&windows, &source, 48000, 2);
+    assert_eq!(input.samples(&windows, 4).unwrap(), [0.; 8]);
+    assert_eq!(input.mode(), CaptureMode::Fallback);
+    source.kind = AudioSourceKind::Virtual;
+    assert_eq!(native_audio_target(&windows, &source), None);
+}
+
+#[test]
+fn dropping_live_capture_interrupts_a_pending_native_read() {
+    use flat_capture::{FrameSink, NativeBackend, NativeCaptureError, NativeSession};
+    use std::sync::mpsc;
+    struct Backend(mpsc::Sender<()>);
+    struct Session(mpsc::Sender<()>);
+    impl NativeSession for Session {
+        fn stop(&mut self) {
+            self.0.send(()).unwrap();
+        }
+    }
+    impl NativeBackend for Backend {
+        fn start(
+            &mut self,
+            _: &NativeCaptureConfig,
+            _: FrameSink,
+        ) -> Result<Box<dyn NativeSession>, NativeCaptureError> {
+            Ok(Box::new(Session(self.0.clone())))
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let (ready, opened) = mpsc::channel();
+    let config = NativeCaptureConfig::new(
+        NativeCaptureTarget::parse("portal:screen").unwrap(),
+        320,
+        180,
+        30,
+    );
+    let live = LiveCapture::native(
+        config.start_timeout,
+        move || {
+            let source = HybridCaptureSource::new(Box::new(Backend(tx)), config, None)?;
+            let stop = NativeStop::Video(source.stop_handle());
+            Ok((source, stop))
+        },
+        move |source| {
+            ready.send(source.stop_handle()).unwrap();
+            source.capture_frame()
+        },
+        |_: &mut (), _| {},
+    )
+    .unwrap();
+    let stop = opened.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!stop.is_stopped());
+    drop(live);
+    assert!(stop.is_stopped());
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn pipewire_application_uses_hybrid_ffmpeg_fallback_when_native_is_disabled() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let ffmpeg = dir.path().join("ffmpeg");
+    fs::write(
+        &ffmpeg,
+        r#"#!/bin/sh
+printf '%s\n' "$*" > "$0.args"
+cat "$0.pcm"
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e "$0.stop" ] && exit 0
+    sleep 0.25
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        ffmpeg.with_extension("pcm"),
+        0.25_f32.to_le_bytes().repeat(960),
+    )
+    .unwrap();
+    let devices = CaptureDevices {
+        linux: true,
+        ffmpeg: Some(ffmpeg.to_str().unwrap().into()),
+        ..Default::default()
+    };
+    let mut source = AudioSourceConfig::new("player", "Player");
+    source.kind = AudioSourceKind::Application;
+    source.device_spec = Some("pipewire:52".into());
+    let mut input = AudioInput::new(&devices, &source, 48_000, 2);
+    assert_eq!(
+        input.native,
+        Some(NativeAudioTarget::PipeWireNode { id: 52 })
+    );
+    input.samples(&devices, 0).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while input.mode() != CaptureMode::Live {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(input.samples(&devices, 480).unwrap(), vec![0.25; 960]);
+    fs::write(ffmpeg.with_extension("stop"), []).unwrap();
+    assert!(fs::read_to_string(ffmpeg.with_extension("args"))
+        .unwrap()
+        .contains("-f pulse -i @DEFAULT_MONITOR@"));
 }
