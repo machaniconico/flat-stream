@@ -188,6 +188,7 @@ export interface StudioState {
   toggleActiveTopic(topicId: string): Promise<void>;
   toggleTopicDone(topicId: string): Promise<void>;
   addMarker(label: string): Promise<void>;
+  exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<void>;
   exportClip(vertical: boolean, markerId: string | null, path: string, includeSubtitles?: boolean): Promise<void>;
   pushSubtitle(input: { speaker: string; text: string; translation: string }): Promise<boolean>;
   clearSubtitle(): Promise<void>;
@@ -1586,6 +1587,21 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (marker) {
         patchProject((p) => ({ highlights: appendNew(p.highlights, [marker]) }));
         notify("success", `マーカー「${marker.label}」を打ちました`);
+      }
+    },
+
+    async exportHighlightDigest(outputDir, vertical, markerIds, includeSubtitles) {
+      if (get().pending.exporting) return;
+      setPending("exporting", true);
+      try {
+        const { exported, failed } = await api().exportHighlightDigest(outputDir, vertical, markerIds, includeSubtitles);
+        const summary = `ダイジェスト書き出し　成功 ${exported.length} 件、失敗 ${failed.length} 件`;
+        if (failed[0]) notify("error", `${summary}（${failed[0].reason}）`);
+        else notify("success", summary);
+      } catch (error) {
+        notify("error", `ダイジェストを書き出せませんでした（${String(error)}）`);
+      } finally {
+        setPending("exporting", false);
       }
     },
 

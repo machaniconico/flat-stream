@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createBrowserApi, type ClipSink } from "../lib/browserEngine";
+import * as projectJson from "../lib/projectJson";
 import {
   canvasSizeSupported,
   clampCanvasSize,
@@ -9,7 +10,7 @@ import {
 } from "../lib/projectJson";
 import { defaultTransform, filterDefaults, interpolateSlides, PRIVACY_GROUP, resolveOverlays, snapRectToCanvas } from "../lib/scene";
 import { hitTest, MIN_LAYER_SIZE, resizeRect } from "../lib/interaction";
-import { presetProject } from "../lib/presets";
+import { defaultDirector, presetProject } from "../lib/presets";
 
 const clock = () => {
   let at = 1_000_000;
@@ -121,6 +122,28 @@ describe("ブラウザ版エンジン", () => {
       endAt: time.now() - 1000,
       durationMs: 2000,
     });
+  });
+
+  it("チャット閾値が 0 や NaN でも最初のコメントまでハイライトを作らない", async () => {
+    const parseDirector = vi.spyOn(projectJson, "parseDirector");
+    for (const chat_rate_per_min of [0, Number.NaN]) {
+      const time = clock();
+      const api = createBrowserApi({ now: time.now });
+      const director = defaultDirector();
+      Object.assign(director.auto_highlight, { enabled: true, audio_peak_db: 0, chat_rate_per_min });
+      // Feed the detector a config that bypasses input normalization.
+      parseDirector.mockReturnValueOnce(director);
+      await api.updateDirector!(director);
+      await api.startReplayBuffer();
+      time.advance(1000);
+
+      await api.getOutputStats();
+      expect((await api.getProject()).highlights).toHaveLength(0);
+
+      await api.simulateComment();
+      await api.getOutputStats();
+      expect((await api.getProject()).highlights).toMatchObject([{ label: "Chat surge" }]);
+    }
   });
 
   it("3 バスは独立してメーターに反映される", async () => {

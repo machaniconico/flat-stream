@@ -13,7 +13,8 @@ pub mod updater;
 pub mod whisper;
 
 pub use output::{
-    OutputStatus, PreflightCheckItem, PreflightReport, PreflightSeverity, SystemCapabilities,
+    DigestExportFailure, DigestExportResult, OutputStatus, PreflightCheckItem, PreflightReport,
+    PreflightSeverity, SystemCapabilities,
 };
 
 use std::sync::Arc;
@@ -97,6 +98,7 @@ pub fn run() {
             commands::set_active_topic,
             commands::add_highlight_marker,
             commands::export_highlight_clip,
+            commands::export_highlight_digest,
             commands::push_subtitle,
             commands::clear_subtitle,
             commands::toggle_subtitle_overlay,

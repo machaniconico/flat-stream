@@ -18,7 +18,7 @@ use flat_render::Frame;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,6 +29,47 @@ use std::{
 };
 
 const HIGHLIGHT_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestExportResult {
+    pub exported: Vec<ExportInfo>,
+    pub failed: Vec<DigestExportFailure>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DigestExportFailure {
+    pub marker_id: String,
+    pub reason: String,
+}
+
+// Keep earlier exports (including sidecars) intact when the same batch is run again.
+fn publish_digest_clip(mut info: ExportInfo, dir: &Path, stem: &str) -> StudioResult<ExportInfo> {
+    let mut path = dir.join(format!("{stem}.mp4"));
+    let mut suffix = 1;
+    while path.try_exists().map_err(err)? || path.with_extension("srt").try_exists().map_err(err)? {
+        suffix += 1;
+        path = dir.join(format!("{stem}-{suffix}.mp4"));
+    }
+    let publish = |from: &Path, to: &Path| {
+        tempfile::TempPath::try_from_path(from)
+            .map_err(err)?
+            .persist_noclobber(to)
+            .map_err(|error| err(error.error))
+    };
+    publish(&info.path, &path)?;
+    if info.subtitle_path.is_some() {
+        let srt = path.with_extension("srt");
+        if let Err(error) = publish(&info.path.with_extension("srt"), &srt) {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+        info.subtitle_path = Some(srt.to_string_lossy().into_owned());
+    }
+    info.path = path;
+    Ok(info)
+}
 
 #[derive(Default)]
 struct Sink {
@@ -949,6 +990,77 @@ impl StudioEngine {
         }
     }
 
+    pub fn export_highlight_digest(
+        &self,
+        output_dir: &Path,
+        vertical: bool,
+        marker_ids: &[String],
+        include_subtitles: bool,
+    ) -> StudioResult<DigestExportResult> {
+        const LIMIT: usize = 32;
+        let (dir, ids) = {
+            let scene = lock(&self.scene);
+            if scene.project.highlights.is_empty() {
+                return Err("書き出すハイライトマーカーがありません。".into());
+            }
+            let dir = if output_dir.as_os_str().is_empty() {
+                Path::new(&scene.project.output.record_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."))
+            } else {
+                output_dir
+            };
+            let ids: Vec<_> = if marker_ids.is_empty() {
+                scene
+                    .project
+                    .highlights
+                    .iter()
+                    .take(LIMIT)
+                    .map(|m| m.id.clone())
+                    .collect()
+            } else {
+                marker_ids.iter().take(LIMIT).cloned().collect()
+            };
+            (dir.to_owned(), ids)
+        };
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        let dir = std::path::absolute(&dir).map_err(err)?;
+        // Encode privately so an existing symlink cannot redirect FFmpeg's output.
+        let staging = tempfile::tempdir_in(&dir).map_err(err)?;
+        let mut result = DigestExportResult::default();
+        for (index, id) in ids.into_iter().enumerate() {
+            let safe: String = id
+                .chars()
+                .take(80)
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let stem = format!("highlight-{:02}-{safe}", index + 1);
+            let export = self
+                .export_highlight_clip_with_options(
+                    staging.path().join(format!("{stem}.mp4")),
+                    vertical,
+                    Some(&id),
+                    include_subtitles,
+                )
+                .and_then(|info| publish_digest_clip(info, &dir, &stem));
+            match export {
+                Ok(info) => result.exported.push(info),
+                Err(reason) => result.failed.push(DigestExportFailure {
+                    marker_id: id,
+                    reason,
+                }),
+            }
+        }
+        Ok(result)
+    }
+
     pub fn export_highlight_clip(
         &self,
         path: PathBuf,
@@ -1795,6 +1907,104 @@ mod tests {
                 cue(200, 250, "after the gap")
             ]
         );
+    }
+
+    #[test]
+    fn only_a_program_switch_boosts_composite_detection_in_studio_mode() {
+        let engine = StudioEngine::new();
+        let mut project = engine.get_project();
+        project.slides = vec![Slide::new("a", "A"), Slide::new("b", "B")];
+        project.auto_highlight.enabled = true;
+        engine
+            .import_project_json(&project.to_json().unwrap())
+            .unwrap();
+        engine.set_studio_mode(true);
+        engine.select_slide("b").unwrap();
+        for _ in 0..8 {
+            engine.simulate_comment();
+        }
+        lock(&engine.scene).detect_highlight(-7.5);
+        assert!(engine.get_project().highlights.is_empty());
+        engine.transition_to_program(None, None);
+        lock(&engine.scene).detect_highlight(-7.5);
+        let markers = engine.get_project().highlights;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].label, "盛り上がり（複合検知）");
+    }
+
+    #[test]
+    fn digest_exports_available_markers_and_confines_paths() {
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("clips");
+        engine
+            .update_output_config(OutputConfig {
+                width: 160,
+                height: 90,
+                fps: 10,
+                encoder: VideoEncoderKind::X264,
+                record_path: output.join("recording.mp4").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(engine
+            .export_highlight_digest(&output, true, &[], false)
+            .unwrap_err()
+            .contains("マーカー"));
+        let mut ring = HighlightRingBuffer::new(1.0, 10, 48_000, 2);
+        for at in [100, 200, 300] {
+            let audio = BusOutputs {
+                record: vec![0.0; 9600],
+                ..Default::default()
+            };
+            ring.push_captured_frame(Frame::filled(160, 90, [0, 0, 0, 255]), audio, at)
+                .unwrap();
+        }
+        lock(&engine.scene).output.highlight = Some(ring);
+        let ids = [
+            "../危険\\a".to_owned(),
+            "missing".to_owned(),
+            "ok".to_owned(),
+        ];
+        for id in [&ids[0], &ids[2]] {
+            engine
+                .add_highlight_marker(HighlightMarker {
+                    id: id.clone(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let result = engine
+            .export_highlight_digest(Path::new(""), true, &ids, false)
+            .unwrap();
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].marker_id, "missing");
+        assert!(!result.failed[0].reason.is_empty());
+        assert_eq!(result.exported.len(), 2);
+        for info in &result.exported {
+            assert!(info.path.is_file());
+            assert_eq!(info.path.parent(), Some(output.as_path()));
+            let name = info.path.file_name().unwrap().to_str().unwrap();
+            assert!(name.is_ascii() && !name.contains("..") && !name.contains('\\'));
+        }
+        assert!(result.exported[1].path.ends_with("highlight-03-ok.mp4"));
+        lock(&engine.scene).subtitle_history.push_back(SubtitleCue {
+            start_ms: 100,
+            end_ms: 300,
+            text: "Digest".into(),
+        });
+        let all = engine
+            .export_highlight_digest(&output, false, &[], true)
+            .unwrap();
+        assert_eq!(all.exported.len(), 2);
+        for info in &all.exported {
+            let srt = info.path.with_extension("srt");
+            assert_eq!(info.subtitle_path.as_deref(), srt.to_str());
+            assert!(srt.is_file());
+        }
+        assert_ne!(all.exported[0].path, result.exported[0].path);
+        assert!(result.exported[0].path.is_file());
+        assert!(all.failed.is_empty());
     }
 
     #[test]

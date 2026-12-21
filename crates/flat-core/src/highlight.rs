@@ -4,6 +4,7 @@ use crate::AutoHighlightConfig;
 pub enum HighlightTrigger {
     AudioPeak,
     ChatSurge,
+    Combined,
 }
 
 #[derive(Debug, Default)]
@@ -20,6 +21,36 @@ impl HighlightDetector {
         recent_chat_timestamps_ms: &[u64],
         config: &AutoHighlightConfig,
     ) -> Option<HighlightTrigger> {
+        self.evaluate_inner(now_ms, peak_db, recent_chat_timestamps_ms, config, None)
+    }
+
+    pub fn evaluate_composite(
+        &mut self,
+        now_ms: u64,
+        peak_db: f32,
+        recent_chat_timestamps_ms: &[u64],
+        last_scene_switch_ms: Option<u64>,
+        config: &AutoHighlightConfig,
+    ) -> Option<HighlightTrigger> {
+        let recent = last_scene_switch_ms.is_some_and(|at| at <= now_ms && now_ms - at <= 5_000);
+        let bonus = if recent { 0.25 } else { 0.0 };
+        self.evaluate_inner(
+            now_ms,
+            peak_db,
+            recent_chat_timestamps_ms,
+            config,
+            Some(bonus),
+        )
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        now_ms: u64,
+        peak_db: f32,
+        recent_chat_timestamps_ms: &[u64],
+        config: &AutoHighlightConfig,
+        composite_bonus: Option<f32>,
+    ) -> Option<HighlightTrigger> {
         let mut cfg = *config;
         cfg.sanitize();
         if !cfg.enabled
@@ -31,15 +62,28 @@ impl HighlightDetector {
         }
         let trigger = if peak_db.is_finite() && peak_db >= cfg.audio_peak_db {
             HighlightTrigger::AudioPeak
-        } else if recent_chat_timestamps_ms
-            .iter()
-            .filter(|&&time| time <= now_ms && now_ms - time < 60_000)
-            .nth(cfg.chat_rate_per_min as usize - 1)
-            .is_some()
-        {
-            HighlightTrigger::ChatSurge
         } else {
-            return None;
+            let threshold = cfg.chat_rate_per_min as usize;
+            let count = recent_chat_timestamps_ms
+                .iter()
+                .filter(|&&time| time <= now_ms && now_ms - time < 60_000)
+                .take(threshold)
+                .count();
+            if count == threshold {
+                HighlightTrigger::ChatSurge
+            } else {
+                let bonus = composite_bonus?;
+                let audio = if peak_db.is_finite() {
+                    ((peak_db - (cfg.audio_peak_db - 6.0)) / 6.0).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let chat = count as f32 / threshold as f32;
+                if audio * 0.55 + chat * 0.55 + bonus < 1.0 {
+                    return None;
+                }
+                HighlightTrigger::Combined
+            }
         };
         self.last_trigger_ms = Some(now_ms);
         Some(trigger)
@@ -71,6 +115,49 @@ mod tests {
         );
         assert_eq!(detector.evaluate(60_000, -7.0, &[0; 12], &cfg), None);
         assert_eq!(detector.evaluate(60_000, -7.0, &[60_001; 12], &cfg), None);
+    }
+
+    #[test]
+    fn composite_scores_and_shared_cooldown() {
+        let cfg = AutoHighlightConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut detector = HighlightDetector::default();
+        let now = 60_000;
+        for at in [None, Some(now - 5001), Some(now + 1)] {
+            assert_eq!(
+                detector.evaluate_composite(now, -7.5, &[now; 8], at, &cfg),
+                None
+            );
+        }
+        for db in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -10.0] {
+            assert_eq!(
+                detector.evaluate_composite(now, db, &[now; 11], Some(now), &cfg),
+                None
+            );
+        }
+        assert_eq!(
+            detector.evaluate_composite(now, -7.5, &[now; 8], Some(now - 5000), &cfg),
+            Some(HighlightTrigger::Combined)
+        );
+        assert_eq!(detector.evaluate(now + 1, 0.0, &[], &cfg), None);
+        assert_eq!(
+            detector.evaluate(now + 30_000, 0.0, &[], &cfg),
+            Some(HighlightTrigger::AudioPeak)
+        );
+        assert_eq!(
+            detector.evaluate_composite(now + 30_001, -6.1, &[now; 11], None, &cfg),
+            None
+        );
+        assert_eq!(
+            detector.evaluate_composite(now + 60_000, -6.1, &[now; 11], None, &cfg),
+            None
+        );
+        assert_eq!(
+            detector.evaluate_composite(now + 60_000, -6.1, &[now + 1; 11], None, &cfg),
+            Some(HighlightTrigger::Combined)
+        );
     }
 
     #[test]

@@ -153,6 +153,7 @@ pub(crate) struct StudioState {
     keystroke: Option<(String, Instant)>,
     detector: flat_core::HighlightDetector,
     recent_chat: Vec<u64>,
+    last_scene_switch_ms: Option<u64>,
     started: Instant,
     next_id: u64,
     pub(crate) output: OutputPipeline,
@@ -310,6 +311,7 @@ impl StudioEngine {
             keystroke: None,
             detector: Default::default(),
             recent_chat: Vec::new(),
+            last_scene_switch_ms: None,
             next_id: 0,
             output: OutputPipeline::default(),
         };
@@ -361,6 +363,9 @@ impl StudioEngine {
     pub fn set_studio_mode(&self, enabled: bool) -> StudioModeState {
         let mut scene = lock(&self.scene);
         if scene.studio_mode != enabled {
+            if !enabled && scene.program_slide.as_ref().map(|s| &s.id) != scene.selected.as_ref() {
+                scene.note_scene_switch();
+            }
             scene.studio_mode = enabled;
             scene.program_slide = if enabled {
                 scene.selected_slide().cloned()
@@ -404,6 +409,9 @@ impl StudioEngine {
                 timing: Some(timing),
                 started: Instant::now(),
             });
+        if scene.program_slide.as_ref().is_some_and(|s| s.id != target.id) {
+            scene.note_scene_switch();
+        }
         scene.program_slide = Some(target);
         scene.mode_state()
     }
@@ -459,7 +467,7 @@ impl StudioEngine {
                     from,
                     started: Instant::now(),
                 });
-            scene.selected = Some(slide_id.into());
+            scene.select_for_output(Some(slide_id.into()));
             if scene.transition.is_none() {
                 scene.prune_media();
             }
@@ -482,7 +490,7 @@ impl StudioEngine {
         }
         let mut scene = lock(&self.scene);
         scene.project.slides = slides;
-        scene.selected = selected;
+        scene.select_for_output(selected);
         scene.transition = None;
         scene.prune_media();
         Ok(())
@@ -513,11 +521,12 @@ impl StudioEngine {
         if scene.selected.as_deref() == Some(slide_id) {
             let replacement =
                 index.saturating_sub(usize::from(index == scene.project.slides.len()));
-            scene.selected = scene
+            let selected = scene
                 .project
                 .slides
                 .get(replacement)
                 .map(|slide| slide.id.clone());
+            scene.select_for_output(selected);
             scene.transition = None;
         }
         Ok(())
@@ -993,6 +1002,7 @@ impl StudioState {
         self.keystroke = None;
         self.detector = Default::default();
         self.recent_chat.clear();
+        self.last_scene_switch_ms = None;
         self.output = OutputPipeline::default();
         self.project_epoch += 1;
         self.project = project;
@@ -1441,12 +1451,24 @@ impl StudioState {
         Ok((buses, tracks))
     }
 
+    fn note_scene_switch(&mut self) {
+        self.last_scene_switch_ms = Some(self.started.elapsed().as_millis() as u64);
+    }
+
+    fn select_for_output(&mut self, selected: Option<String>) {
+        if !self.studio_mode && self.selected != selected {
+            self.note_scene_switch();
+        }
+        self.selected = selected;
+    }
+
     pub(crate) fn detect_highlight(&mut self, peak_db: f32) {
         let now = self.started.elapsed().as_millis() as u64;
-        let Some(trigger) = self.detector.evaluate(
+        let Some(trigger) = self.detector.evaluate_composite(
             now,
             peak_db,
             &self.recent_chat,
+            self.last_scene_switch_ms,
             &self.project.auto_highlight,
         ) else {
             return;
@@ -1461,6 +1483,7 @@ impl StudioState {
         let label = match trigger {
             flat_core::HighlightTrigger::AudioPeak => "Audio peak",
             flat_core::HighlightTrigger::ChatSurge => "Chat surge",
+            flat_core::HighlightTrigger::Combined => "盛り上がり（複合検知）",
         };
         self.output.mark(&id);
         self.project.highlights.push(HighlightMarker {

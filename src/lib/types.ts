@@ -513,6 +513,18 @@ export interface SubtitleCue {
   text: string;
 }
 
+export const DIGEST_LIMIT = 32;
+
+export interface DigestExportFailure {
+  markerId: string;
+  reason: string;
+}
+
+export interface DigestExportResult {
+  exported: ExportInfo[];
+  failed: DigestExportFailure[];
+}
+
 export interface ExportInfo {
   path: string;
   orientation: "landscape" | "portrait";

@@ -17,6 +17,7 @@ import type {
   DualCanvasConfig,
   Easing,
   StudioModeState,
+  DigestExportResult,
   ExportInfo,
   HighlightMarker,
   Layer,
@@ -113,6 +114,7 @@ export interface StudioApi {
   toggleTopic(topicId: string): Promise<string | null>;
   setActiveTopic(topicId: string | null): Promise<string | null>;
   addHighlightMarker(marker: HighlightMarker): Promise<HighlightMarker>;
+  exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<DigestExportResult>;
   exportHighlightClip(path: string, vertical: boolean, markerId: string | null, includeSubtitles?: boolean): Promise<ExportInfo>;
   pushSubtitle(subtitle: SubtitleEntry): Promise<SubtitleEntry>;
   clearSubtitle(): Promise<void>;
@@ -220,6 +222,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     toggleTopic: (topicId) => invoke("toggle_topic", { topicId }),
     setActiveTopic: (topicId) => invoke("set_active_topic", { topicId }),
     addHighlightMarker: (marker) => invoke("add_highlight_marker", { marker }),
+    exportHighlightDigest: (outputDir, vertical, markerIds, includeSubtitles) =>
+      invoke("export_highlight_digest", { outputDir, vertical, markerIds, includeSubtitles }),
     exportHighlightClip: (path, vertical, markerId, includeSubtitles) =>
       invoke("export_highlight_clip", { path, vertical, markerId, includeSubtitles }),
     pushSubtitle: (subtitle) => invoke("push_subtitle", { subtitle }),

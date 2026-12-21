@@ -4,7 +4,10 @@ use crate::{
     engine::{GuestAudioStatus, GuestMixSettings},
     obs_ws::{ObsWsConfig, ObsWsManager, ObsWsStatus},
     os_hooks::{OsMonitorStatus, OsSnapshot},
-    output::{OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport, SystemCapabilities},
+    output::{
+        DigestExportResult, OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport,
+        SystemCapabilities,
+    },
     signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
     updater::{UpdateCheckResult, UpdateInstallPlan},
     whisper::{WhisperConfig, WhisperStatus},
@@ -319,6 +322,25 @@ pub fn add_highlight_marker(
     marker: HighlightMarker,
 ) -> StudioResult<HighlightMarker> {
     studio.add_highlight_marker(marker)
+}
+
+#[tauri::command]
+pub async fn export_highlight_digest(
+    studio: Studio<'_>,
+    output_dir: Option<PathBuf>,
+    vertical: bool,
+    marker_ids: Vec<String>,
+    include_subtitles: Option<bool>,
+) -> StudioResult<DigestExportResult> {
+    blocking(studio, move |engine| {
+        engine.export_highlight_digest(
+            &output_dir.unwrap_or_default(),
+            vertical,
+            &marker_ids,
+            include_subtitles.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 #[tauri::command]

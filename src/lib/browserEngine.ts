@@ -8,6 +8,7 @@ import { defaultAudioSource, presetProject } from "./presets";
 import { codecError } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
+import { DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
   OptimizeGoal, OutputConfig, OutputOptimization,
@@ -282,8 +283,14 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let selected = project.slides[0];
   let studioMode = false;
   let program: Slide | null = null;
+  let lastSceneSwitch: number | null = null;
+  const selectForOutput = (target: Slide | undefined) => {
+    if (!studioMode && selected?.id !== target?.id) lastSceneSwitch = now();
+    selected = target;
+  };
   let transitionEnd = 0;
   const snapshotProgram = (duration = 0) => {
+    if (program && program.id !== selected?.id) lastSceneSwitch = now();
     transitionEnd = duration && program ? now() + duration : 0;
     program = studioMode && selected ? clone(selected) : null;
   };
@@ -399,6 +406,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     marks.clear();
     arrivals.length = 0;
     lastTrigger = null;
+    lastSceneSwitch = null;
     bufferedMs = 0;
     targets = [];
     sinks.recording = { stats: emptyStats(), startedAt: 0 };
@@ -569,13 +577,20 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
             .map((bit) => peak((s) => routedToRecord(s, bit))))
         : peak((s) => routedToRecord(s));
     const audio = Number.isFinite(db) && db >= cfg.audio_peak_db;
-    if (!audio && arrivals.filter((t) => t <= at && at - t < 60000).length < cfg.chat_rate_per_min) return;
+    const chatThreshold = Number.isFinite(cfg.chat_rate_per_min)
+      ? Math.max(1, Math.round(cfg.chat_rate_per_min))
+      : 1;
+    const chat = arrivals.filter((t) => t <= at && at - t < 60000).length / chatThreshold;
+    const volume = Number.isFinite(db) ? clamp((db - (cfg.audio_peak_db - 6)) / 6, 0, 1) : 0;
+    const bonus = lastSceneSwitch !== null && lastSceneSwitch <= at && at - lastSceneSwitch <= 5000 ? 0.25 : 0;
+    if (!audio && chat < 1 && volume * 0.55 + chat * 0.55 + bonus < 1) return;
     lastTrigger = at;
     let id: string;
     do { id = `auto-${++nextMarker}`; } while (project.highlights.some((m) => m.id === id));
     marks.set(id, at);
     project.highlights.push({
-      id, timestamp_ms: at - started, label: audio ? "Audio peak" : "Chat surge", duration_ms: 0,
+      id, timestamp_ms: at - started, duration_ms: 0,
+      label: audio ? "Audio peak" : chat >= 1 ? "Chat surge" : "盛り上がり（複合検知）",
     });
   };
 
@@ -622,7 +637,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }
     });
 
-  return {
+  const api: StudioApi = {
     backend: "browser",
     startOsMonitor: () => call(() => {
       monitor.running = true;
@@ -701,7 +716,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (project !== owner) throw "Project changed";
         switch (step.type) {
           case "switch_slide":
-            selected = slideOf(step.slide_id);
+            selectForOutput(slideOf(step.slide_id));
             break;
           case "set_layer_visible": {
             const layer = selected?.layers.find((l) => l.id === step.layer_id);
@@ -727,8 +742,9 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     },
     selectSlide: (slideId) =>
       call(() => {
-        selected = slideOf(slideId);
-        return clone(selected);
+        const target = slideOf(slideId);
+        selectForOutput(target);
+        return clone(target);
       }),
     replaceSlides: (slides, slideId) =>
       call(() => {
@@ -736,7 +752,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const target = next.find((s) => s.id === slideId);
         if (!target && (next.length || slideId)) throw missing("slide", slideId);
         project.slides = next;
-        selected = target;
+        selectForOutput(target);
       }),
     addSlide: (slide) =>
       call(() => {
@@ -757,7 +773,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const slide = slideOf(slideId);
         const index = project.slides.indexOf(slide);
         project.slides.splice(index, 1);
-        if (selected === slide) selected = project.slides[index] ?? project.slides[index - 1];
+        if (selected === slide) selectForOutput(project.slides[index] ?? project.slides[index - 1]);
       }),
     updateTransition: (slideId, transition) =>
       call(() => {
@@ -901,6 +917,23 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         project.highlights.push(marker);
         return clone(marker);
       }),
+    exportHighlightDigest: async (_outputDir, vertical, markerIds, includeSubtitles) => {
+      // Browser downloads use the user's download directory.
+      const ids = markerIds.length ? markerIds.slice(0, DIGEST_LIMIT)
+        : project.highlights.slice(0, DIGEST_LIMIT).map((marker) => marker.id);
+      if (!project.highlights.length) throw "書き出すハイライトマーカーがありません。";
+      const result: DigestExportResult = { exported: [], failed: [] };
+      for (const [index, markerId] of ids.entries()) {
+        const safe = Array.from(markerId).slice(0, 80).join("").replace(/[^a-zA-Z0-9_-]/gu, "_");
+        const path = `highlight-${String(index + 1).padStart(2, "0")}-${safe}.mp4`;
+        try {
+          result.exported.push(await api.exportHighlightClip(path, vertical, markerId, includeSubtitles));
+        } catch (error) {
+          result.failed.push({ markerId, reason: String(error) });
+        }
+      }
+      return result;
+    },
     exportHighlightClip: async (path, vertical, markerId, includeSubtitles) => {
       if (!/\.mp4$/i.test(path)) throw "Select an output path ending in .mp4";
       if (highlightSeconds() <= 0) throw "The highlight buffer has no captured frames";
@@ -1216,4 +1249,5 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     listVideoTargets: () => call(() => clone(VIDEO_TARGETS)),
     listAudioTargets: () => call(() => clone(DEMO_TARGETS)),
   };
+  return api;
 }

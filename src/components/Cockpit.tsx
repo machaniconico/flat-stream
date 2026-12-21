@@ -4,7 +4,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent 
 import { formatClock } from "../lib/format";
 import { PrivateInput } from "./PrivateInput";
 import { translationEndpoints, validTranslationEndpoint } from "../lib/translation";
-import type { ChatPlatform, TranslationProvider, WhisperMode } from "../lib/types";
+import { DIGEST_LIMIT, type ChatPlatform, type TranslationProvider, type WhisperMode } from "../lib/types";
 import { defaultDirector } from "../lib/presets";
 import { isOnAir, makeId, useStudio } from "../store/studio";
 import { GuestList } from "./Guest";
@@ -578,6 +578,8 @@ function Highlights() {
   const [label, setLabel] = useState("");
   const [file, setFile] = useState("");
   const [includeSubtitles, setIncludeSubtitles] = useState(false);
+  const [orientation, setOrientation] = useState<"portrait" | "landscape">("portrait");
+  const digest = markers.slice(0, DIGEST_LIMIT);
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -586,6 +588,7 @@ function Highlights() {
   };
 
   const exportClip = (vertical: boolean, markerId: string | null) => {
+    setOrientation(vertical ? "portrait" : "landscape");
     const path = clipPath(vertical, file);
     void useStudio.getState().exportClip(vertical, markerId, path, includeSubtitles);
   };
@@ -653,6 +656,31 @@ function Highlights() {
         </span>
         {buttons(null, "直近の映像")}
       </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <span>一括書き出しの向き</span>
+        <Segmented
+          label="一括書き出しの向き"
+          value={orientation}
+          options={[{ value: "portrait", label: "縦型" }, { value: "landscape", label: "横型" }]}
+          disabled={exporting}
+          onChange={setOrientation}
+        />
+      </div>
+      <button
+        type="button"
+        className="btn mt-2 w-full !whitespace-normal pointer-coarse:min-h-11"
+        aria-label={`ダイジェスト一括書き出し（${digest.length} 件）`}
+        disabled={exporting || seconds <= 0 || !digest.length}
+        aria-busy={exporting}
+        onClick={() => void useStudio.getState().exportHighlightDigest(
+          null, orientation === "portrait", digest.map((marker) => marker.id), includeSubtitles,
+        )}
+      >
+        <span>ダイジェスト一括書き出し（<span className="num">{digest.length}</span> 件）</span>
+      </button>
+      {markers.length > DIGEST_LIMIT && (
+        <p className="mt-1 text-xs text-warn">先頭の <span className="num">{DIGEST_LIMIT}</span> 件を書き出します。</p>
+      )}
       {seconds <= 0 && (
         <p className="mt-1 text-[11px] text-muted">リプレイ、録画、配信のいずれかを開始すると書き出せます。</p>
       )}
