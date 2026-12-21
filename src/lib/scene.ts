@@ -7,6 +7,7 @@ import type {
   LayerKind,
   LayerFilterKind,
   LiveSubtitleState,
+  OutputConfig,
   Project,
   Rect,
   Slide,
@@ -170,6 +171,13 @@ export function sanitizeLayer(layer: Layer): Layer {
   };
 }
 
+export function withLoudnessTarget(output: OutputConfig, target: number | null): OutputConfig {
+  const next = { ...output };
+  if (target === null || !Number.isFinite(target)) delete next.loudness_target_lufs;
+  else next.loudness_target_lufs = clamp(target, -24, -9);
+  return next;
+}
+
 export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
   const { device_spec, ...rest } = source;
   rest.record_tracks = finiteOr(source.record_tracks ?? 1, 1) & 0x3f;
@@ -181,6 +189,7 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
     else delete rest[key];
   }
   for (const [key, fallback, min, max] of [
+    ["ducking_amount_db", -12, -30, 0], ["ducking_threshold_db", -32, -60, -6],
     ["pre_gain_db", 0, -30, 30], ["high_pass_hz", 0, 20, 500], ["low_pass_hz", 0, 1000, 20000],
     ["expander_threshold_db", -80, -80, 0], ["expander_ratio", 1, 1, 10], ["noise_suppression", 0, 0, 1],
   ] as const) {
@@ -189,6 +198,7 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
     if (next === fallback) delete rest[key];
     else rest[key] = next;
   }
+  if (source.ducking_enabled !== true) delete rest.ducking_enabled;
   if (source.invert_polarity !== true) delete rest.invert_polarity;
   if (source.mono_downmix !== true) delete rest.mono_downmix;
   // model.rs の sanitize と同じく、空になった指定は項目ごと落とす

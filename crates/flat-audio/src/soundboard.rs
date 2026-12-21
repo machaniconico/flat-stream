@@ -74,11 +74,14 @@ impl SoundboardPlayer {
     }
 
     pub fn mix_into(&mut self, outputs: &mut BusOutputs, frames: usize) {
-        self.mix_into_with_tracks(outputs, &mut [], frames);
+        self.sum_into(outputs, &mut [], frames);
+        for bus in AudioBus::ALL {
+            crate::mixer::finalize_bus(outputs.bus_mut(bus));
+        }
     }
 
-    // Limit once after summing all voices and mixer sources, before metering.
-    pub(crate) fn mix_into_with_tracks(
+    // Mixer applies bus processing and limiting after summing the voices.
+    pub(crate) fn sum_into(
         &mut self,
         outputs: &mut BusOutputs,
         tracks: &mut [Vec<f32>],
@@ -114,9 +117,6 @@ impl SoundboardPlayer {
             }
             voice.position < voice.pcm.len() as f64
         });
-        for bus in AudioBus::ALL {
-            crate::mixer::finalize_bus(outputs.bus_mut(bus));
-        }
         for track in tracks {
             crate::mixer::finalize_bus(track);
         }

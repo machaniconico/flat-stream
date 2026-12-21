@@ -78,6 +78,7 @@ pub fn run() {
             commands::list_video_targets,
             commands::list_audio_targets,
             commands::get_audio_state,
+            commands::set_loudness_target,
             commands::update_audio_source,
             commands::add_audio_source,
             commands::remove_audio_source,

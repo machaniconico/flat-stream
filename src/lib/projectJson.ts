@@ -280,6 +280,9 @@ export function parseOutput(raw: Json): OutputConfig {
   return {
     width,
     height,
+    ...(raw.loudness_target_lufs != null && {
+      loudness_target_lufs: clamp(num(raw.loudness_target_lufs, "output.loudness_target_lufs"), -24, -9),
+    }),
     record_audio_tracks: (finiteOr(num(raw.record_audio_tracks ?? 1, "output.record_audio_tracks"), 1) & 0x3f) || 1,
     fps: u("fps", 1, 240),
     video_bitrate_kbps: u("video_bitrate_kbps", 100, 200000),
@@ -479,6 +482,9 @@ export function parseProject(json: string): Project {
           `${where}.dsp_preset`,
           "off",
         ),
+        ducking_enabled: bool(s.ducking_enabled, `${where}.ducking_enabled`, false),
+        ducking_amount_db: num(s.ducking_amount_db, `${where}.ducking_amount_db`, -12),
+        ducking_threshold_db: num(s.ducking_threshold_db, `${where}.ducking_threshold_db`, -32),
         noise_gate_db: num(s.noise_gate_db, `${where}.noise_gate_db`, -50),
         sync_offset_ms: integer(s.sync_offset_ms, `${where}.sync_offset_ms`, 0, I32_MAX, -I32_MAX - 1),
         balance: num(s.balance, `${where}.balance`, 0),

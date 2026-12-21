@@ -1189,6 +1189,12 @@ pub struct AudioSourceConfig {
     pub buses: BusRouting,
     #[serde(default)]
     pub dsp_preset: DspPreset,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ducking_enabled: bool,
+    #[serde(default = "default_ducking_amount", skip_serializing_if = "is_default_ducking_amount")]
+    pub ducking_amount_db: f32,
+    #[serde(default = "default_ducking_threshold", skip_serializing_if = "is_default_ducking_threshold")]
+    pub ducking_threshold_db: f32,
     #[serde(default = "default_noise_gate_db")]
     pub noise_gate_db: f32,
     #[serde(default = "default_limiter_enabled")]
@@ -1249,6 +1255,22 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn default_ducking_amount() -> f32 {
+    -12.0
+}
+
+fn is_default_ducking_amount(value: &f32) -> bool {
+    *value == default_ducking_amount()
+}
+
+fn default_ducking_threshold() -> f32 {
+    -32.0
+}
+
+fn is_default_ducking_threshold(value: &f32) -> bool {
+    *value == default_ducking_threshold()
+}
+
 fn default_noise_gate_db() -> f32 {
     -50.0
 }
@@ -1270,6 +1292,9 @@ impl Default for AudioSourceConfig {
             muted: false,
             buses: BusRouting::default(),
             dsp_preset: DspPreset::Off,
+            ducking_enabled: false,
+            ducking_amount_db: default_ducking_amount(),
+            ducking_threshold_db: default_ducking_threshold(),
             noise_gate_db: default_noise_gate_db(),
             limiter_enabled: default_limiter_enabled(),
             sync_offset_ms: 0,
@@ -1317,6 +1342,8 @@ impl AudioSourceConfig {
         self.expander_threshold_db = finite_or(self.expander_threshold_db, -80.0).clamp(-80.0, 0.0);
         self.expander_ratio = finite_or(self.expander_ratio, 1.0).clamp(1.0, 10.0);
         self.noise_suppression = finite_or(self.noise_suppression, 0.0).clamp(0.0, 1.0);
+        self.ducking_amount_db = finite_or(self.ducking_amount_db, default_ducking_amount()).clamp(-30.0, 0.0);
+        self.ducking_threshold_db = finite_or(self.ducking_threshold_db, default_ducking_threshold()).clamp(-60.0, -6.0);
         self.noise_gate_db = finite_or(self.noise_gate_db, -50.0).clamp(-120.0, -1.0);
     }
 }
@@ -1510,6 +1537,8 @@ impl std::fmt::Debug for OutputConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct OutputConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_target_lufs: Option<f32>,
     #[serde(default, skip_serializing_if = "VideoCodec::is_default")]
     pub video_codec: VideoCodec,
     #[serde(default, skip_serializing_if = "AudioCodec::is_default")]
@@ -1561,6 +1590,7 @@ impl Default for OutputConfig {
         Self {
             video_codec: VideoCodec::default(),
             audio_codec: AudioCodec::default(),
+            loudness_target_lufs: None,
             record_audio_tracks: default_record_tracks(),
             width: DEFAULT_CANVAS_WIDTH,
             height: DEFAULT_CANVAS_HEIGHT,
@@ -1582,10 +1612,15 @@ impl Default for OutputConfig {
     }
 }
 
+pub fn sanitize_loudness_target(target: Option<f32>) -> Option<f32> {
+    target.filter(|v| v.is_finite()).map(|v| v.clamp(-24.0, -9.0))
+}
+
 impl OutputConfig {
     pub fn sanitize(&mut self) {
         (self.width, self.height) = clamp_canvas_size(self.width, self.height);
         self.fps = self.fps.clamp(1, 240);
+        self.loudness_target_lufs = sanitize_loudness_target(self.loudness_target_lufs);
         self.record_audio_tracks = (self.record_audio_tracks & 0x3f).max(1);
         self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
         self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);

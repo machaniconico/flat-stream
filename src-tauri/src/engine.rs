@@ -877,6 +877,13 @@ impl StudioEngine {
         }
     }
 
+    // Only change the gain target. Keep capture, DSP history and live sinks running.
+    pub fn set_loudness_target(&self, target: Option<f32>) {
+        let mut scene = lock(&self.scene);
+        scene.project.output.loudness_target_lufs = flat_core::sanitize_loudness_target(target);
+        scene.mixer.set_loudness_target(target);
+    }
+
     pub fn update_output_config(&self, mut config: OutputConfig) -> StudioResult<OutputConfig> {
         let _worker = lock(&self.worker);
         let mut scene = lock(&self.scene);
@@ -1008,6 +1015,7 @@ impl StudioState {
         preserve_guests: bool,
     ) -> StudioResult<()> {
         let mut mixer = AudioMixer::new(output.audio_sample_rate, output.audio_channels);
+        mixer.set_loudness_target(output.loudness_target_lufs);
         let mut inputs = HashMap::new();
         for source in sources {
             mixer.add_source(source.clone()).map_err(err)?;

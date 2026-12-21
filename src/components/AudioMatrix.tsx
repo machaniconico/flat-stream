@@ -209,6 +209,20 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
             onChange={(e) => patch({ mono_downmix: e.target.checked })} />
           モノラルにダウンミックス
         </label>
+        {source.kind !== "microphone" && (
+          <div className="space-y-1 border-t border-line pt-2">
+            <label className="flex min-h-8 items-center gap-2">
+              <input type="checkbox" checked={source.ducking_enabled ?? false}
+                onChange={(e) => patch({ ducking_enabled: e.target.checked })} />
+              マイク発言時に自動ダッキング
+            </label>
+            {source.ducking_enabled && (
+              <Slider label="ダッキング減衰量" min={-30} max={0} value={source.ducking_amount_db ?? -12}
+                display={`${source.ducking_amount_db ?? -12} dB`}
+                onChange={(ducking_amount_db) => patch({ ducking_amount_db })} />
+            )}
+          </div>
+        )}
         <h4 className="heading border-t border-line pt-2">入力フィルター</h4>
         <Slider label="ゲイン" min={-30} max={30} step={0.5} value={source.pre_gain_db ?? 0}
           display={`${(source.pre_gain_db ?? 0).toFixed(1)} dB`} onChange={(pre_gain_db) => patch({ pre_gain_db })} />
@@ -326,6 +340,27 @@ function Channel({ source }: { source: AudioSourceConfig }) {
   );
 }
 
+function StreamLoudness() {
+  const target = useStudio((s) => s.project.output.loudness_target_lufs);
+  const setTarget = useStudio((s) => s.setLoudnessTarget);
+  const levels = Array.from({ length: 16 }, (_, i) => -9 - i);
+  if (target != null && !levels.includes(target)) levels.push(target);
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-1 border-t border-line pt-2">
+      <label className="flex min-h-8 items-center gap-2">
+        <input type="checkbox" checked={target != null}
+          onChange={(e) => setTarget(e.target.checked ? -14 : null)} />
+        <span><span className="text-live">配信</span> 自動ラウドネス補正</span>
+      </label>
+      <select aria-label="配信の目標ラウドネス" className="field num !min-h-[32px] !w-auto text-xs"
+        disabled={target == null} value={target ?? -14}
+        onChange={(e) => setTarget(Number(e.target.value))}>
+        {levels.map((level) => <option key={level} value={level}>{level} LUFS</option>)}
+      </select>
+    </div>
+  );
+}
+
 export function AudioMatrix() {
   const sources = useStudio((s) => s.project.audio_sources);
   const meters = useStudio((s) => s.meters);
@@ -353,6 +388,7 @@ export function AudioMatrix() {
             </div>
           </div>
         ))}
+        <StreamLoudness />
         <Detection />
       </div>
       {sources.length ? (

@@ -15,6 +15,7 @@ import {
   sanitizeLayer,
   SNAP_THRESHOLD,
   sortByZ,
+  withLoudnessTarget,
   type SubtitleDisplay,
 } from "../lib/scene";
 import { createStudioApi, type StudioApi } from "../lib/studioApi";
@@ -174,6 +175,7 @@ export interface StudioState {
   moveLayer(layerId: string, direction: 1 | -1): void;
   deleteLayer(layerId: string): Promise<void>;
 
+  setLoudnessTarget(target: number | null): void;
   patchAudio(sourceId: string, patch: Partial<AudioSourceConfig>): void;
   addAudio(name: string, kind: AudioSourceKind): Promise<void>;
   removeAudio(sourceId: string): Promise<void>;
@@ -1451,6 +1453,14 @@ export const useStudio = create<StudioState>()((set, get) => {
             for (const slideId of alive) await api().addLayer(slideId, owned.get(slideId) ?? layer);
           });
         },
+      );
+    },
+
+    setLoudnessTarget(target) {
+      const output = withLoudnessTarget(get().project.output, target);
+      patchProject(() => ({ output }));
+      coalesced("loudness", "ラウドネス補正の更新に失敗しました", () =>
+        api().setLoudnessTarget(output.loudness_target_lufs ?? null),
       );
     },
 

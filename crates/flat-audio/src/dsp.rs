@@ -502,15 +502,147 @@ impl DspChain {
     }
 }
 
-fn release_coeff(time_secs: f32, sample_rate: u32) -> f32 {
+pub(crate) fn release_coeff(time_secs: f32, sample_rate: u32) -> f32 {
     let sr = sample_rate.max(1) as f32;
     (-1.0 / (time_secs.max(0.0001) * sr)).exp()
+}
+
+/// Approximate BS.1770 K weighting, with equal weights for the mixer's
+/// unlabelled channels. Sum channel energy, never downmix before measuring.
+#[derive(Debug, Clone)]
+struct LoudnessMeter {
+    shelf: Biquad,
+    high_pass: Biquad,
+    // Forty 10 ms energy blocks form a 400 ms moving window.
+    energy: [f64; 40],
+    cursor: usize,
+    filled: usize,
+    pending: f64,
+    frames: usize,
+    block: usize,
+    lufs: Option<f32>,
+}
+
+impl LoudnessMeter {
+    fn new(rate: u32) -> Self {
+        // Bilinear transform of the K shelf and RLB high pass.
+        let k = |hz: f64| (std::f64::consts::PI * hz / f64::from(rate)).tan();
+        let filter = |k: f64, q: f64, high: f64, mid: f64| {
+            let d = 1.0 + k / q + k * k;
+            Biquad {
+                b: [
+                    (high + mid * k / q + k * k) / d,
+                    2.0 * (k * k - high) / d,
+                    (high - mid * k / q + k * k) / d,
+                ],
+                a: [2.0 * (k * k - 1.0) / d, (1.0 - k / q + k * k) / d],
+                state: [[0.0; 2]; 8],
+            }
+        };
+        let gain = 10f64.powf(3.99984 / 20.0);
+        let shelf = filter(k(1681.974), 0.707175, gain, gain.sqrt());
+        let mut high_pass = filter(k(38.1355), 0.500327, 1.0, 1.0);
+        high_pass.b = [1.0, -2.0, 1.0];
+        Self {
+            shelf,
+            high_pass,
+            energy: [0.0; 40],
+            cursor: 0,
+            filled: 0,
+            pending: 0.0,
+            frames: 0,
+            block: (rate / 100) as usize,
+            lufs: None,
+        }
+    }
+
+    fn push(&mut self, frame: &[f32]) {
+        for (channel, &sample) in frame.iter().enumerate() {
+            let x = self.shelf.tick(f64::from(sanitize_sample(sample)), channel);
+            let y = self.high_pass.tick(x, channel);
+            self.pending += y * y;
+        }
+        self.frames += 1;
+        if self.frames == self.block {
+            self.energy[self.cursor] = self.pending / self.block as f64;
+            self.cursor = (self.cursor + 1) % self.energy.len();
+            self.filled = (self.filled + 1).min(self.energy.len());
+            let power = self.energy.iter().sum::<f64>() / self.filled as f64;
+            self.lufs = (power > 1e-12).then(|| (-0.691 + 10.0 * power.log10()) as f32);
+            self.pending = 0.0;
+            self.frames = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StreamLoudness {
+    input: LoudnessMeter,
+    output: LoudnessMeter,
+    target: Option<f32>,
+    gain: f64,
+    smoothing: f64,
+}
+
+impl StreamLoudness {
+    pub(crate) fn new(rate: u32) -> Self {
+        Self {
+            input: LoudnessMeter::new(rate),
+            output: LoudnessMeter::new(rate),
+            target: None,
+            gain: 1.0,
+            smoothing: 1.0 - f64::from(release_coeff(0.15, rate)),
+        }
+    }
+
+    pub(crate) fn set_target(&mut self, target: Option<f32>) {
+        self.target = flat_core::sanitize_loudness_target(target);
+    }
+
+    pub(crate) fn lufs(&self) -> Option<f32> {
+        self.output.lufs
+    }
+
+    pub(crate) fn process(&mut self, samples: &mut [f32], channels: usize) {
+        let mut desired = self.desired_gain();
+        for frame in samples.chunks_mut(channels) {
+            self.input.push(frame);
+            if self.input.frames == 0 {
+                desired = self.desired_gain();
+            }
+            // Ramp back to unity on bypass, including mid-stream changes.
+            self.gain += (desired - self.gain) * self.smoothing;
+            for sample in frame.iter_mut() {
+                *sample = soft_limit_sample(*sample * self.gain as f32);
+            }
+            self.output.push(frame);
+        }
+    }
+
+    fn desired_gain(&self) -> f64 {
+        match (self.target, self.input.lufs) {
+            (Some(target), Some(level)) if level >= -70.0 => {
+                f64::from(db_to_linear((target - level).clamp(-18.0, 12.0)))
+            }
+            _ => 1.0,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use flat_core::AudioSourceConfig;
+
+    #[test]
+    fn stream_gain_is_bounded_and_does_not_boost_silence() {
+        let mut stream = StreamLoudness::new(48_000);
+        stream.set_target(Some(-14.0));
+        for (level, gain) in [(-75.0, 0.0), (-50.0, 12.0), (10.0, -18.0)] {
+            stream.input.lufs = Some(level);
+            assert_eq!(stream.desired_gain(), f64::from(db_to_linear(gain)));
+        }
+    }
 
     fn run(config: AudioSourceConfig, mut samples: Vec<f32>) -> Vec<f32> {
         let mut chain = DspChain::default();

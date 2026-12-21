@@ -34,6 +34,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_audio_defaults_are_omitted_and_new_values_are_bounded() {
+        let mut project = Project::from_json(r#"{"audio_sources":[{"id":"a","name":"A"}]}"#).unwrap();
+        let source = &project.audio_sources[0];
+        assert!(!source.ducking_enabled);
+        assert_eq!(source.ducking_amount_db, -12.0);
+        assert_eq!(source.ducking_threshold_db, -32.0);
+        assert_eq!(project.output.loudness_target_lufs, None);
+        let saved = project.to_json().unwrap();
+        assert!(!saved.contains("ducking_"));
+        assert!(!saved.contains("loudness_target_lufs"));
+        project.audio_sources[0].ducking_amount_db = -50.0;
+        project.audio_sources[0].ducking_threshold_db = 1.0;
+        project.output.loudness_target_lufs = Some(-30.0);
+        project.sanitize();
+        assert_eq!(project.audio_sources[0].ducking_amount_db, -30.0);
+        assert_eq!(project.audio_sources[0].ducking_threshold_db, -6.0);
+        assert_eq!(project.output.loudness_target_lufs, Some(-24.0));
+    }
+
+    #[test]
     fn legacy_presets_reproduce_identical_json_bytes() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../src/test/fixtures/rust-core.json"

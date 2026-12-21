@@ -1,7 +1,8 @@
 use crate::dsp::{
-    db_to_linear, soft_limit_sample, DspChain, Meter, MeterReading, SILENCE_DB,
+    db_to_linear, linear_to_db, release_coeff, soft_limit_sample, DspChain, Meter, MeterReading,
+    StreamLoudness, SILENCE_DB,
 };
-use flat_core::{AudioSourceConfig, BusRouting, DspPreset};
+use flat_core::{AudioSourceConfig, AudioSourceKind, BusRouting, DspPreset};
 use std::collections::HashMap;
 use thiserror::Error;
 
@@ -92,6 +93,7 @@ pub struct MixerSource {
     pub config: AudioSourceConfig,
     pub bus_mutes: [bool; 3],
     pub dsp: DspChain,
+    duck_db: f64,
     pub meter: Meter,
 }
 
@@ -101,6 +103,7 @@ impl MixerSource {
             config,
             bus_mutes: [false; 3],
             dsp: DspChain::new(sample_rate),
+            duck_db: 0.0,
             meter: Meter::new(),
         }
     }
@@ -118,6 +121,7 @@ pub struct AudioMixer {
     sample_rate: u32,
     channels: u16,
     sources: Vec<MixerSource>,
+    loudness: StreamLoudness,
     bus_meters: [Meter; 3],
 }
 
@@ -133,6 +137,7 @@ impl AudioMixer {
             sample_rate,
             channels,
             sources: Vec::new(),
+            loudness: StreamLoudness::new(sample_rate),
             bus_meters: [Meter::new(); 3],
         }
     }
@@ -242,12 +247,17 @@ impl AudioMixer {
         Ok(())
     }
 
-    fn process_source_internal(&mut self, id: &str, input: &[f32]) -> Result<Vec<f32>, AudioError> {
+    fn process_source_internal(
+        &mut self,
+        id: &str,
+        input: &[f32],
+    ) -> Result<(usize, Vec<f32>), AudioError> {
         let sample_rate = self.sample_rate;
-        let source = self
+        let (index, source) = self
             .sources
             .iter_mut()
-            .find(|s| s.config.id == id)
+            .enumerate()
+            .find(|(_, s)| s.config.id == id)
             .ok_or_else(|| AudioError::SourceNotFound(id.to_string()))?;
         if source.dsp.sample_rate() != sample_rate {
             let suppression = source.dsp.noise_suppression();
@@ -258,7 +268,7 @@ impl AudioMixer {
         if source.config.muted {
             source.dsp.reset();
             source.meter.reset();
-            return Ok(vec![0.0; input.len()]);
+            return Ok((index, vec![0.0; input.len()]));
         }
         let gain = db_to_linear(source.config.gain_db);
         let mut gained: Vec<f32> = input
@@ -271,7 +281,9 @@ impl AudioMixer {
                 }
             })
             .collect();
-        source.dsp.prepare(&mut gained, &source.config, self.channels);
+        source
+            .dsp
+            .prepare(&mut gained, &source.config, self.channels);
         let mut processed = source.dsp.process(
             &gained,
             source.config.dsp_preset,
@@ -290,12 +302,104 @@ impl AudioMixer {
             }
         }
         source.meter.update(&processed);
-        Ok(processed)
+        Ok((index, processed))
     }
 
     /// Processes one source through gain, DSP and mute. Bus routing is applied by `mix`.
     pub fn process_source(&mut self, id: &str, input: &[f32]) -> Result<Vec<f32>, AudioError> {
         self.process_source_internal(id, input)
+            .map(|(_, samples)| samples)
+    }
+
+    pub fn set_loudness_target(&mut self, target: Option<f32>) {
+        self.loudness.set_target(target);
+    }
+
+    /// Post-limiter momentary Stream loudness, absent during silence or startup.
+    pub fn stream_lufs(&self) -> Option<f32> {
+        self.loudness.lufs()
+    }
+
+    fn finish_bus(&mut self, bus: AudioBus, samples: &mut [f32]) {
+        if bus == AudioBus::Stream {
+            self.loudness.process(samples, self.channels as usize);
+        } else {
+            finalize_bus(samples);
+        }
+        self.bus_meters[bus.index()].update(samples);
+    }
+
+    // Measure after source DSP and mute, before routing. Preserve input order
+    // when summing, even if the sidechain microphone arrives last.
+    fn process_inputs(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        len: usize,
+    ) -> Result<Vec<(usize, Vec<f32>)>, AudioError> {
+        let channels = self.channels as usize;
+        let mut blocks = Vec::with_capacity(inputs.len());
+        let ducking = self
+            .sources
+            .iter()
+            .any(|s| s.config.ducking_enabled || s.duck_db != 0.0);
+        let mut peaks = if ducking {
+            vec![0.0_f32; len.div_ceil(channels)]
+        } else {
+            Vec::new()
+        };
+        for &(id, samples) in inputs {
+            let (index, processed) = self.process_source_internal(id, samples)?;
+            let config = &self.sources[index].config;
+            if ducking && !config.muted && config.kind == AudioSourceKind::Microphone {
+                for (peak, frame) in peaks.iter_mut().zip(processed.chunks(channels)) {
+                    for sample in frame {
+                        *peak = peak.max(sample.abs());
+                    }
+                }
+            }
+            blocks.push((index, processed));
+        }
+        if !ducking {
+            return Ok(blocks);
+        }
+        for peak in &mut peaks {
+            *peak = linear_to_db(*peak);
+        }
+        let attack = 1.0 - f64::from(release_coeff(0.015, self.sample_rate));
+        let release = 1.0 - f64::from(release_coeff(0.250, self.sample_rate));
+        for (index, samples) in &mut blocks {
+            let source = &mut self.sources[*index];
+            let cfg = &source.config;
+            if cfg.kind == AudioSourceKind::Microphone
+                || (!cfg.ducking_enabled && source.duck_db == 0.0)
+            {
+                continue;
+            }
+            for (&peak, frame) in peaks.iter().zip(samples.chunks_mut(channels)) {
+                // Reach full attenuation 12 dB above threshold. Smooth the
+                // control signal in dB and link all channels of the frame.
+                let depth = ((peak - cfg.ducking_threshold_db) / 12.0).clamp(0.0, 1.0);
+                let target = if cfg.ducking_enabled {
+                    f64::from(depth * cfg.ducking_amount_db)
+                } else {
+                    0.0
+                };
+                let coeff = if target < source.duck_db {
+                    attack
+                } else {
+                    release
+                };
+                source.duck_db += coeff * (target - source.duck_db);
+                if source.duck_db.abs() < 0.00001 {
+                    source.duck_db = 0.0;
+                }
+                let gain = db_to_linear(source.duck_db as f32);
+                for sample in frame {
+                    *sample *= gain;
+                }
+            }
+        }
+        Ok(blocks)
     }
 
     pub fn mix_bus(
@@ -305,23 +409,15 @@ impl AudioMixer {
     ) -> Result<Vec<f32>, AudioError> {
         let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
         let mut out = vec![0.0f32; max_len];
-        for (id, samples) in inputs {
-            let processed = self.process_source_internal(id, samples)?;
-            let active = self
-                .sources
-                .iter()
-                .find(|s| s.config.id == *id)
-                .map(|s| s.is_active_on(bus))
-                .unwrap_or(false);
-            if !active {
+        for (index, processed) in self.process_inputs(inputs, max_len)? {
+            if !self.sources[index].is_active_on(bus) {
                 continue;
             }
             for (dst, src) in out.iter_mut().zip(processed.iter()) {
                 *dst += *src;
             }
         }
-        finalize_bus(&mut out);
-        self.bus_meters[bus.index()].update(&out);
+        self.finish_bus(bus, &mut out);
         Ok(out)
     }
 
@@ -371,11 +467,7 @@ impl AudioMixer {
             stream: vec![0.0; max_len],
             record: vec![0.0; max_len],
         };
-        for (id, samples) in inputs {
-            let processed = self.process_source_internal(id, samples)?;
-            let Some(index) = self.sources.iter().position(|s| s.config.id == *id) else {
-                continue;
-            };
+        for (index, processed) in self.process_inputs(inputs, max_len)? {
             let source = &self.sources[index];
             let add = |target: &mut [f32]| {
                 for (dst, src) in target.iter_mut().zip(&processed) {
@@ -401,13 +493,9 @@ impl AudioMixer {
                 add(outputs.bus_mut(bus));
             }
         }
-        if tracks.is_empty() {
-            player.mix_into(&mut outputs, frames);
-        } else {
-            player.mix_into_with_tracks(&mut outputs, &mut tracks, frames);
-        }
+        player.sum_into(&mut outputs, &mut tracks, frames);
         for bus in AudioBus::ALL {
-            self.bus_meters[bus.index()].update(outputs.bus(bus));
+            self.finish_bus(bus, outputs.bus_mut(bus));
         }
         Ok((outputs, tracks))
     }
@@ -473,6 +561,111 @@ mod tests {
             limiter_enabled: true,
             noise_gate_db: -60.0,
             ..AudioSourceConfig::default()
+        }
+    }
+
+    fn ducking_mixer() -> AudioMixer {
+        let mut mixer = AudioMixer::new(8000, 1);
+        let mut game = config("game", DspPreset::Off);
+        game.kind = AudioSourceKind::Application;
+        game.ducking_enabled = true;
+        mixer.add_source(game).unwrap();
+        let mut mic = config("mic", DspPreset::Off);
+        mic.kind = AudioSourceKind::Microphone;
+        mic.buses.stream = false;
+        mixer.add_source(mic).unwrap();
+        mixer
+    }
+
+    #[test]
+    fn ducking_attacks_and_recovers_across_blocks() {
+        let mut mixer = ducking_mixer();
+        let game = [0.4; 1600];
+        let out = mixer
+            .mix(&[("game", &game), ("mic", &[0.3; 1600])])
+            .unwrap();
+        assert!(out.stream[0] > 0.39);
+        assert!((linear_to_db(out.stream[1599] / 0.4) + 12.0).abs() < 0.1);
+        assert!((out.monitor[1599] - out.stream[1599] - 0.3).abs() < 0.001);
+        let out = mixer
+            .mix_bus(
+                AudioBus::Stream,
+                &[("mic", &[0.0; 16000]), ("game", &[0.4; 16000])],
+            )
+            .unwrap();
+        assert!(out[0] < 0.11);
+        assert!((out[15999] - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn strongest_processed_mic_drives_partial_ducking() {
+        let mut mixer = ducking_mixer();
+        let mut second = mixer.source("mic").unwrap().config.clone();
+        second.id = "second".into();
+        second.gain_db = -10.0;
+        mixer.add_source(second).unwrap();
+        mixer
+            .source_mut("game")
+            .unwrap()
+            .config
+            .ducking_threshold_db = -26.0;
+        let out = mixer
+            .mix(&[
+                ("second", &[db_to_linear(-10.0); 1600]),
+                ("game", &[0.4; 1600]),
+                ("mic", &[0.001; 1600]),
+            ])
+            .unwrap();
+        // -20 dB after gain is 6 dB over threshold, half the configured depth.
+        assert!((linear_to_db(out.stream[1599] / 0.4) + 6.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn muted_or_missing_mic_does_not_duck() {
+        let mut mixer = ducking_mixer();
+        mixer.set_muted("mic", true).unwrap();
+        let game = [0.4; 800];
+        assert_eq!(
+            mixer
+                .mix(&[("mic", &[0.8; 800]), ("game", &game)])
+                .unwrap()
+                .stream,
+            game
+        );
+        mixer.remove_source("mic");
+        assert_eq!(mixer.mix(&[("game", &game)]).unwrap().stream, game);
+    }
+
+    #[test]
+    fn stream_loudness_converges_and_bypasses_smoothly() {
+        for amplitude in [0.06, 0.85] {
+            let mut mixer = AudioMixer::new(48000, 2);
+            mixer.add_source(config("tone", DspPreset::Off)).unwrap();
+            mixer.set_loudness_target(Some(-14.0));
+            let tone: Vec<_> = (0..480)
+                .flat_map(|i| [amplitude * (std::f32::consts::TAU * i as f32 / 48.0).sin(); 2])
+                .collect();
+            for _ in 0..160 {
+                let out = mixer.mix(&[("tone", &tone)]).unwrap();
+                assert_eq!(out.record, tone);
+                assert_eq!(out.monitor, tone);
+                assert!(out.stream.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            }
+            let level = mixer.stream_lufs().unwrap();
+            assert!((level + 14.0).abs() < 0.2, "{level}");
+            let out = mixer
+                .mix_bus(
+                    AudioBus::Stream,
+                    &[("tone", &[f32::NAN, f32::INFINITY, 8.0, -8.0])],
+                )
+                .unwrap();
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            mixer.set_loudness_target(None);
+            let out = mixer
+                .mix_bus(AudioBus::Stream, &[("tone", &[0.1; 96000])])
+                .unwrap();
+            assert!((out[0] - 0.1).abs() > 0.02);
+            assert!((out[95999] - 0.1).abs() < 0.001);
         }
     }
 

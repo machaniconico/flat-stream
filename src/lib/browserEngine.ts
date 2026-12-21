@@ -7,7 +7,7 @@ import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject } from "./presets";
 import { codecError } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
-import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas } from "./scene";
+import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import type { StudioApi } from "./studioApi";
 import type {
   OptimizeGoal, OutputConfig, OutputOptimization,
@@ -805,6 +805,9 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         return { dataUrl: "", width: spec.width, height: spec.height, interpolating: false };
       }),
     getAudioState: () => call(() => clone(project.audio_sources)),
+    setLoudnessTarget: (target) => call(() => {
+      project.output = withLoudnessTarget(project.output, target);
+    }),
     updateAudioSource: (source) =>
       call(() => {
         const index = project.audio_sources.findIndex((item) => item.id === source.id);

@@ -101,6 +101,7 @@ export interface StudioApi {
   snapLayerRect(rect: Rect, vertical: boolean, threshold: number): Promise<SnapResult>;
   renderPreviewFrame(vertical: boolean, program?: boolean): Promise<PreviewFrame>;
   getAudioState(): Promise<AudioSourceConfig[]>;
+  setLoudnessTarget(target: number | null): Promise<void>;
   updateAudioSource(source: AudioSourceConfig): Promise<AudioSourceConfig>;
   addAudioSource(source: AudioSourceConfig): Promise<AudioSourceConfig>;
   removeAudioSource(sourceId: string): Promise<void>;
@@ -207,6 +208,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
       invoke("snap_layer_rect", { rect, vertical, threshold }),
     renderPreviewFrame: (vertical, program = false) => invoke("render_preview_frame", { vertical, program }),
     getAudioState: () => invoke("get_audio_state"),
+    setLoudnessTarget: (target) => invoke("set_loudness_target", { target }),
     updateAudioSource: (source) => invoke("update_audio_source", { source }),
     addAudioSource: (source) => invoke("add_audio_source", { source }),
     removeAudioSource: (sourceId) => invoke("remove_audio_source", { sourceId }),

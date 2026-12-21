@@ -210,6 +210,11 @@ pub fn get_audio_state(studio: Studio<'_>) -> Vec<AudioSourceConfig> {
 }
 
 #[tauri::command]
+pub fn set_loudness_target(studio: Studio<'_>, target: Option<f32>) {
+    studio.set_loudness_target(target);
+}
+
+#[tauri::command]
 pub fn update_audio_source(
     studio: Studio<'_>,
     source: AudioSourceConfig,

@@ -127,6 +127,9 @@ export interface AudioSourceConfig {
   muted: boolean;
   buses: BusRouting;
   dsp_preset: DspPreset;
+  ducking_enabled?: boolean;
+  ducking_amount_db?: number;
+  ducking_threshold_db?: number;
   noise_gate_db: number;
   sync_offset_ms?: number;
   balance?: number;
@@ -228,6 +231,7 @@ export interface OutputOptimization {
 export interface OutputConfig {
   video_codec?: VideoCodec;
   audio_codec?: AudioCodec;
+  loudness_target_lufs?: number;
   record_audio_tracks?: number;
   record_format: RecordFormat;
   keyframe_interval_secs: number;
