@@ -1,9 +1,9 @@
 import { GuestEditor } from "./Guest";
 import { useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, Frame, MousePointerClick, ShieldCheck } from "lucide-react";
-import { filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
+import { widgetElapsed, widgetLabels, filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
 import { colorGradePresets, type ColorGradePreset } from "../lib/types";
-import type { Layer, LayerFilter, LayerFilterKind, LayerKind, Transform } from "../lib/types";
+import type { Widget, WidgetKind, Layer, LayerFilter, LayerFilterKind, LayerKind, Transform } from "../lib/types";
 import { currentSlide, makeId, useStudio } from "../store/studio";
 import { NumberField, Slider } from "./ui";
 
@@ -17,6 +17,7 @@ const KIND_LABEL: Record<LayerKind["kind"], string> = {
   browser: "ブラウザ",
   text: "テキスト",
   color_card: "カラーカード",
+  widget: "ウィジェット",
   comment_pin: "コメントピン",
   subtitle_overlay: "字幕",
 };
@@ -111,6 +112,64 @@ function BrowserUrl({ url, onChange }: { url: string; onChange: (value: string) 
   );
 }
 
+function WidgetEditor({ widget, change }: { widget: Widget; change: (next: Widget) => void }) {
+  const reset = { running: false, started_at_ms: undefined, elapsed_ms: 0 };
+  const colors = [
+    ["accent_color", "アクセント色"], ["bg_color", "背景色"], ["text_color", "文字色"],
+  ] as const;
+  const switchType = (widget_kind: WidgetKind) => {
+    const label = widget.label === widgetLabels[widget.widget_kind] ? widgetLabels[widget_kind] : widget.label;
+    change({ ...widget, ...reset, widget_kind, label });
+  };
+  const toggle = () => {
+    const now = Date.now();
+    change(widget.running
+      ? { ...widget, ...reset, elapsed_ms: widgetElapsed(widget, now) }
+      : { ...widget, running: true, started_at_ms: now });
+  };
+  return (
+    <div className="space-y-2">
+      <label className="block">
+        <span className="label">ウィジェットの種別</span>
+        <select className="field" value={widget.widget_kind} onChange={(e) => switchType(e.target.value as WidgetKind)}>
+          <option value="countdown">カウントダウン</option>
+          <option value="stopwatch">ストップウォッチ</option>
+          <option value="chat_alert">チャットアラート</option>
+        </select>
+      </label>
+      <label className="block">
+        <span className="label">見出しラベル</span>
+        <input className="field" value={widget.label} onChange={(e) => change({ ...widget, label: e.target.value })} />
+      </label>
+      {widget.widget_kind === "countdown" && (
+        <NumberField label="カウントダウン時間（秒）" min={1} max={86400} value={widget.duration_sec}
+          onCommit={(value) => change({ ...widget, duration_sec: Math.round(value) })} />
+      )}
+      {widget.widget_kind === "chat_alert" ? (
+        <p className="text-muted">最新のコメントを表示します。受信前の見本はプレビュー専用です。</p>
+      ) : (
+        <div className="flex gap-2">
+          <button type="button" className="btn btn-primary flex-1 pointer-coarse:min-h-11" onClick={toggle}>
+            {widget.running ? "一時停止" : "開始"}
+          </button>
+          <button type="button" className="btn flex-1 pointer-coarse:min-h-11"
+            disabled={!widget.running && !widget.elapsed_ms} onClick={() => change({ ...widget, ...reset })}>
+            リセット
+          </button>
+        </div>
+      )}
+      {colors.map(([key, label]) => (
+        <ColorInput key={key} label={label}
+          value={"#" + widget[key].slice(0, 3).map((v) => v.toString(16).padStart(2, "0")).join("")}
+          onChange={(value) => {
+            const rgb = parseInt(value.slice(1), 16);
+            change({ ...widget, [key]: [rgb >> 16, (rgb >> 8) & 255, rgb & 255, widget[key][3]] });
+          }} />
+      ))}
+    </div>
+  );
+}
+
 function KindEditor({ layer }: { layer: Layer }) {
   const comments = useStudio((s) => s.project.comments);
   const backend = useStudio((s) => s.api.backend);
@@ -119,6 +178,8 @@ function KindEditor({ layer }: { layer: Layer }) {
   const { kind } = layer;
 
   switch (kind.kind) {
+    case "widget":
+      return <WidgetEditor widget={kind} change={setKind} />;
     case "guest":
       return <GuestEditor key={layer.id} guest={kind} change={setKind} />;
     case "screen":

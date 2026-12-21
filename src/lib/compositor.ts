@@ -1,5 +1,6 @@
 // Canvas 2D コンポジタ。座標変換とレイヤー順は flat-render に合わせる。
 import {
+  formatWidgetClock,
   canvasMapping,
   clamp,
   isPrivacyLayer,
@@ -11,12 +12,13 @@ import {
 } from "./scene";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
 import { filterPixels, sourceWindow } from "./filters";
-import type { Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
+import type { Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
 export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
 
 export interface ComposeInput {
+  preview?: boolean;
   monitor?: OsMonitorStatus | null;
   project: Project;
   slide: Slide;
@@ -336,6 +338,42 @@ export function blurWorkArea(r: Rect, canvas: Rect, blur: number) {
   };
 }
 
+type WidgetOverlay = {
+  type: "widget";
+  widget: Widget;
+  comment?: Pick<CommentItem, "author" | "message">;
+};
+
+function drawWidget(ctx: CanvasRenderingContext2D, { widget, comment }: WidgetOverlay, r: Rect) {
+  const chat = widget.widget_kind === "chat_alert";
+  if (chat && !comment) return;
+  const css = ([red, green, blue, alpha]: Rgba) => `rgba(${red},${green},${blue},${alpha / 255})`;
+  const unit = Math.min(r.height, r.width / 2);
+  const pad = unit / 7;
+  const width = r.width - pad * 2;
+  roundedPath(ctx, r, unit * 0.1);
+  ctx.fillStyle = css(widget.bg_color);
+  ctx.fill();
+  ctx.clip();
+  ctx.fillStyle = css(widget.accent_color);
+  ctx.fillRect(r.x, r.y + pad, unit / 24, r.height - pad * 2);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const line = (text: string, y: number, size: number, font = FONT_STACK) => {
+    ctx.font = `600 ${size}px ${font}`;
+    fillText(ctx, text.slice(0, 512), r.x + pad, r.y + r.height * y, width);
+  };
+  line(widget.label, chat ? 0.2 : 0.25, unit * 0.18);
+  ctx.fillStyle = css(widget.text_color);
+  if (chat && comment) {
+    line(comment.author, 0.45, unit * 0.19);
+    line(comment.message, 0.75, unit * 0.23);
+  } else {
+    const clock = formatWidgetClock(widget);
+    line(clock, 2 / 3, Math.min(unit * 0.52, width / (clock.length * 0.63)), MONO_STACK);
+  }
+}
+
 function drawLayer(
   ctx: CanvasRenderingContext2D,
   layer: Layer,
@@ -343,10 +381,11 @@ function drawLayer(
   scale: number,
   time: number,
   canvas: Rect,
-  overlay?: Overlay,
+  overlay?: Overlay | WidgetOverlay,
 ) {
   const paint = (target: CanvasRenderingContext2D, rect: Rect, bounds: Rect) => {
-    if (overlay) drawOverlayContent(target, overlay, rect, canvas.width, Math.max(layer.transform.corner_radius * scale, r.height * 0.12));
+    if (overlay?.type === "widget") drawWidget(target, overlay, rect);
+    else if (overlay) drawOverlayContent(target, overlay, rect, canvas.width, Math.max(layer.transform.corner_radius * scale, r.height * 0.12));
     else drawContent(target, layer, rect, scale, time, bounds);
   };
   const t = layer.transform;
@@ -634,6 +673,11 @@ function paintScene(ctx: CanvasRenderingContext2D, input: ComposeInput) {
       scale,
       time,
       { x: 0, y: 0, width: spec.width, height: spec.height },
+      layer.kind.kind === "widget" ? {
+        type: "widget", widget: layer.kind,
+        comment: project.comments.at(-1) ?? (input.preview
+          ? { author: "視聴者（見本）", message: "配信楽しみにしています！" } : undefined),
+      } : undefined,
     );
   }
 

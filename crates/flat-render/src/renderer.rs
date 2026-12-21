@@ -1,3 +1,5 @@
+use crate::WidgetSnapshot;
+use flat_core::{WidgetKind, format_widget_clock};
 use crate::font::text_width;
 use crate::frame::{canvas_size_supported, parse_color, Frame};
 use crate::{DualFrames, RenderError, RenderStyle};
@@ -118,9 +120,21 @@ impl SoftwareRenderer {
         cover: bool,
         video_frames: &HashMap<String, Frame>,
     ) -> Result<Frame, RenderError> {
+        self.render_with_widgets(slide, source_size, target_size, cover, video_frames, WidgetSnapshot::new(None))
+    }
+
+    pub fn render_with_widgets(
+        &self,
+        slide: &Slide,
+        source_size: (u32, u32),
+        target_size: (u32, u32),
+        cover: bool,
+        video_frames: &HashMap<String, Frame>,
+        widgets: WidgetSnapshot<'_>,
+    ) -> Result<Frame, RenderError> {
         let (width, height) = target_size;
         let mapping = Self::mapping(source_size.0, source_size.1, width, height, cover);
-        self.render_internal(slide, width, height, mapping, Some(video_frames))
+        self.render_internal(slide, width, height, mapping, Some(video_frames), widgets)
     }
 
     fn identity_mapping() -> Mapping {
@@ -155,6 +169,7 @@ impl SoftwareRenderer {
         target_h: u32,
         mapping: Mapping,
         video_frames: Option<&HashMap<String, Frame>>,
+        widgets: WidgetSnapshot<'_>,
     ) -> Result<Frame, RenderError> {
         // 出力キャンバスは 8K(7680x4320、縦向きは 4320x7680)まで。超える要求は確保前に拒否する
         if !canvas_size_supported(target_w, target_h) {
@@ -168,7 +183,7 @@ impl SoftwareRenderer {
 
         for layer in draw_order(slide) {
             let captured = video_frames.and_then(|frames| capture(layer, frames));
-            self.draw_layer(&mut frame, layer, mapping, captured);
+            self.draw_layer(&mut frame, layer, mapping, captured, widgets);
         }
         Ok(frame)
     }
@@ -179,6 +194,7 @@ impl SoftwareRenderer {
         layer: &Layer,
         mapping: Mapping,
         captured: Option<&Frame>,
+        widgets: WidgetSnapshot<'_>,
     ) {
         let Some(PreparedLayer {
             image: mut temp,
@@ -192,7 +208,7 @@ impl SoftwareRenderer {
             blur,
             work,
             content,
-        }) = self.prepare_layer((frame.width, frame.height), layer, mapping, captured)
+        }) = self.prepare_layer((frame.width, frame.height), layer, mapping, captured, widgets)
         else {
             return;
         };
@@ -236,6 +252,7 @@ impl SoftwareRenderer {
         layer: &'a Layer,
         mapping: Mapping,
         captured: Option<&Frame>,
+        widgets: WidgetSnapshot<'_>,
     ) -> Option<PreparedLayer<'a>> {
         let Geometry {
             t,
@@ -328,7 +345,7 @@ impl SoftwareRenderer {
                 captured.cover_resize_region(tile.full_w, tile.full_h, tile.x0, tile.y0, w, h)
             } else {
                 let mut temp = Frame::new(w, h);
-                draw_layer_content(&mut temp, layer, mapping.scale, tile);
+                draw_layer_content(&mut temp, layer, mapping.scale, tile, widgets);
                 temp
             }
         };
@@ -531,7 +548,7 @@ pub(crate) fn geometry(layer: &Layer, mapping: Mapping) -> Option<Geometry> {
 
 impl Renderer for SoftwareRenderer {
     fn render_slide(&self, slide: &Slide, width: u32, height: u32) -> Result<Frame, RenderError> {
-        self.render_internal(slide, width, height, Self::identity_mapping(), None)
+        self.render_internal(slide, width, height, Self::identity_mapping(), None, WidgetSnapshot::new(None))
     }
 
     fn render_project(&self, project: &Project, slide_index: usize) -> Result<Frame, RenderError> {
@@ -552,7 +569,7 @@ impl Renderer for SoftwareRenderer {
         } else {
             project.canvas_height
         };
-        let mut frame = self.render_internal(slide, width, height, Self::identity_mapping(), None)?;
+        let mut frame = self.render_internal(slide, width, height, Self::identity_mapping(), None, WidgetSnapshot::new(project.comments.last()))?;
         apply_smart_zoom(&mut frame, &project.smart_zoom);
         Ok(frame)
     }
@@ -592,12 +609,14 @@ impl Renderer for SoftwareRenderer {
             portrait_spec.height,
             auto_reframe,
         );
+        let widgets = WidgetSnapshot::new(project.comments.last());
         let mut landscape = self.render_internal(
             slide,
             landscape_spec.width,
             landscape_spec.height,
             landscape_map,
             None,
+            widgets,
         )?;
         let mut portrait = self.render_internal(
             slide,
@@ -605,6 +624,7 @@ impl Renderer for SoftwareRenderer {
             portrait_spec.height,
             portrait_map,
             None,
+            widgets,
         )?;
         apply_smart_zoom(&mut landscape, &project.smart_zoom);
         apply_smart_zoom(&mut portrait, &project.smart_zoom);
@@ -727,7 +747,7 @@ fn first_step_at_or_before(start: i64, origin: i64, step: i64) -> i64 {
 }
 
 /// レイヤー全体の内容のうち `region` の部分だけを `frame` に描く
-fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, region: LayerRegion) {
+fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, region: LayerRegion, widgets: WidgetSnapshot<'_>) {
     let w = region.full_w as i64;
     let h = region.full_h as i64;
     let wf = region.full_w as f32;
@@ -878,6 +898,42 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
             let my = pad + (author_scale as i64) * 10 + 2;
             region.draw_text(frame, message, tx, my, msg_scale, [245, 245, 250, 255], 1.0);
         }
+        LayerKind::Widget {
+            widget_kind, label, duration_sec, running, started_at_ms, elapsed_ms,
+            accent_color, bg_color, text_color,
+        } => {
+            if *widget_kind == WidgetKind::ChatAlert && widgets.comment.is_none() {
+                return;
+            }
+            let unit = h.min(w / 2).max(1);
+            let pad = (unit / 7).max(1);
+            frame.fill_rounded_rect(region.local_x(0) as f32, region.local_y(0) as f32,
+                wf, hf, unit as f32 * 0.1, *bg_color, 1.0);
+            region.fill_rect(frame, 0, pad, (unit / 24).max(1), h - pad * 2, *accent_color, 1.0);
+            let available = (w - 2 * pad).max(1);
+            let mut line = |text: &str, center: i64, size: i64, color| {
+                let scale = (size / 16).clamp(1, 32);
+                let mut remaining = available;
+                let chars = text.chars().take(256).take_while(|&ch| {
+                    remaining -= i64::from(subtitle_glyph(ch)[0]) * scale;
+                    remaining >= 0
+                });
+                draw_glyphs(frame, region, chars, (pad, center - 8 * scale), scale, color);
+            };
+            if *widget_kind == WidgetKind::ChatAlert {
+                if let Some(comment) = widgets.comment {
+                    line(label, h / 5, unit / 5, *accent_color);
+                    line(&comment.author, h * 9 / 20, unit / 5, *text_color);
+                    line(&comment.message, h * 3 / 4, unit / 4, *text_color);
+                }
+            } else {
+                line(label, h / 4, unit / 5, *accent_color);
+                let clock = format_widget_clock(*widget_kind, *duration_sec, *running,
+                    *started_at_ms, *elapsed_ms, widgets.now_ms);
+                let scale = (unit / 16).min(available / (clock.len() as i64 * 6 - 1)).clamp(1, 32);
+                region.draw_text(frame, &clock, pad, h * 2 / 3 - 7 * scale / 2, scale as u32, *text_color, 1.0);
+            }
+        }
         LayerKind::SubtitleOverlay { text, .. } => {
             region.fill_rect(frame, 0, 0, w, h, [12, 12, 16, 190], 1.0);
             draw_subtitle(frame, region, text);
@@ -942,25 +998,32 @@ fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str) {
         } else {
             (line, "")
         };
-        let mut x = ((width - rendered_width) / 2).max(4);
+        let x = ((width - rendered_width) / 2).max(4);
         let y = top + index as i64 * step;
-        for ch in prefix.chars().chain(suffix.chars()) {
-            if x >= i64::from(region.x0) + i64::from(frame.width) {
-                break;
-            }
-            let glyph = subtitle_glyph(ch);
-            if x + 16 * scale > i64::from(region.x0) {
-                for (row, pair) in glyph[1..].chunks_exact(2).enumerate() {
-                    let mut bits = u16::from_le_bytes([pair[0], pair[1]]);
-                    while bits != 0 {
-                        let col = i64::from(bits.trailing_zeros());
-                        region.fill_rect(frame, x + col * scale, y + row as i64 * scale, scale, scale, color, 1.0);
-                        bits &= bits - 1;
-                    }
+        draw_glyphs(frame, region, prefix.chars().chain(suffix.chars()), (x, y), scale, color);
+    }
+}
+
+fn draw_glyphs(
+    frame: &mut Frame, region: LayerRegion, chars: impl Iterator<Item = char>,
+    (mut x, y): (i64, i64), scale: i64, color: [u8; 4],
+) {
+    for ch in chars {
+        if x >= i64::from(region.x0) + i64::from(frame.width) {
+            break;
+        }
+        let glyph = subtitle_glyph(ch);
+        if x + 16 * scale > i64::from(region.x0) {
+            for (row, pair) in glyph[1..].chunks_exact(2).enumerate() {
+                let mut bits = u16::from_le_bytes([pair[0], pair[1]]);
+                while bits != 0 {
+                    let col = i64::from(bits.trailing_zeros());
+                    region.fill_rect(frame, x + col * scale, y + row as i64 * scale, scale, scale, color, 1.0);
+                    bits &= bits - 1;
                 }
             }
-            x += i64::from(glyph[0]) * scale;
         }
+        x += i64::from(glyph[0]) * scale;
     }
 }
 
@@ -1028,7 +1091,7 @@ fn bilingual_subtitles_center_two_colored_lines() {
     });
     for (full_w, full_h) in [(160, 64), (1, 1)] {
         let mut frame = Frame::new(full_w, full_h);
-        draw_layer_content(&mut frame, &layer, 1.0, LayerRegion { full_w, full_h, x0: 0, y0: 0 });
+        draw_layer_content(&mut frame, &layer, 1.0, LayerRegion { full_w, full_h, x0: 0, y0: 0 }, WidgetSnapshot::new(None));
         if full_h == 64 {
             let (top, bottom) = frame.data.split_at(frame.data.len() / 2);
             assert!(top.chunks_exact(4).any(|pixel| pixel == [255; 4]));
@@ -1311,4 +1374,37 @@ fn guest_card_and_live_frame() {
     assert_ne!(card, render("Alice", "xyz", &frames));
     frames.insert("abc".into(), Frame::filled(4, 4, [255; 4]));
     assert_eq!(render("Alice", "abc", &frames).pixel(100, 60), Some([255; 4]));
+}
+
+#[test]
+fn widget_draws_clock_and_latest_comment_on_both_canvases() {
+    let kind = LayerKind::Widget {
+        widget_kind: WidgetKind::Countdown, label: "配信開始".into(), duration_sec: 300,
+        running: false, started_at_ms: None, elapsed_ms: 0,
+        accent_color: [122, 167, 255, 255], bg_color: [15, 18, 23, 224],
+        text_color: [233, 236, 242, 255],
+    };
+    let layer = Layer::new("w", "widget", kind)
+        .with_transform(flat_core::Transform::new(214.0, 80.0, 212.0, 96.0));
+    let mut p = Project::new("widgets");
+    p.canvas_width = 640;
+    p.canvas_height = 360;
+    p.slides = vec![Slide::new("s", "slide").with_layers(vec![layer])];
+    p.dual_canvas.landscape.width = 640;
+    p.dual_canvas.landscape.height = 360;
+    p.dual_canvas.portrait.width = 360;
+    p.dual_canvas.portrait.height = 640;
+    let renderer = SoftwareRenderer::new();
+    let has_text = |f: &Frame| f.data.chunks_exact(4).any(|px| px == [233, 236, 242, 255]);
+    let clocks = renderer.render_dual(&p, 0).unwrap();
+    assert!(has_text(&clocks.landscape) && has_text(&clocks.portrait));
+    if let LayerKind::Widget { widget_kind, .. } = &mut p.slides[0].layers[0].kind {
+        *widget_kind = WidgetKind::ChatAlert;
+    }
+    assert!(!has_text(&renderer.render_project(&p, 0).unwrap()));
+    p.comments.push(flat_core::CommentItem::new("1", "A", "こんにちは"));
+    let first = renderer.render_project(&p, 0).unwrap();
+    assert!(has_text(&first));
+    p.comments.push(flat_core::CommentItem::new("2", "B", "こんばんは"));
+    assert_ne!(first.data, renderer.render_project(&p, 0).unwrap().data);
 }

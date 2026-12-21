@@ -16,6 +16,7 @@ import {
   Palette,
   ShieldCheck,
   Subtitles,
+  Timer,
   Trash2,
   Type,
   UserRoundPlus,
@@ -35,6 +36,7 @@ const ICONS: Record<LayerKindName, LucideIcon> = {
   browser: Globe,
   text: Type,
   color_card: Palette,
+  widget: Timer,
   comment_pin: MessageSquare,
   subtitle_overlay: Subtitles,
 };
@@ -48,6 +50,7 @@ const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
   { type: "browser", label: "ブラウザ", Icon: Globe },
   { type: "text", label: "テキスト", Icon: Type },
   { type: "color_card", label: "カラー", Icon: Palette },
+  { type: "widget", label: "ウィジェット", Icon: Timer },
   { type: "guest", label: "ゲスト", Icon: UserRoundPlus },
 ];
 
@@ -148,10 +151,10 @@ export function LayerPanel() {
               key={type}
               type="button"
               title={type === "guest" ? "URL コラボ" : undefined}
-              className={`btn !justify-start !px-2 pointer-coarse:min-h-11 ${type === "guest" ? "col-span-2" : ""}`}
+              className={`btn !justify-start !px-2 pointer-coarse:min-h-11 ${type === "guest" || type === "widget" ? "col-span-2" : ""}`}
               onClick={() => void useStudio.getState().addLayer(type)}
             >
-              <Icon size={14} className="text-muted" />
+              <Icon size={14} className="text-muted" aria-hidden />
               {label}{type === "guest" && <span aria-hidden className="ml-auto text-muted">URL コラボ</span>}
             </button>
           ))}

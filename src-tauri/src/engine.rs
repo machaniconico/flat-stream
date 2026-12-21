@@ -1151,7 +1151,8 @@ impl StudioState {
 
     pub(crate) fn render_program(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
         if !self.studio_mode {
-            return self.render(size);
+            let sample = self.sample_slide();
+            return self.render_transition(size, sample, true);
         }
         let sample = self.sample_program();
         self.render_transition(size, sample, true)
@@ -1160,20 +1161,19 @@ impl StudioState {
     fn render_transition(
         &mut self, size: (u32, u32), sample: (Slide, bool), program: bool,
     ) -> StudioResult<(Frame, bool)> {
-        let preview = self.studio_mode && !program;
         let target_timing = self.selected_slide().map(|slide| slide.transition);
-        let slot = if program { &mut self.program_transition } else { &mut self.transition };
+        let slot = if self.studio_mode && program { &mut self.program_transition } else { &mut self.transition };
         let Some(t) = slot.as_mut() else {
-            return self.render_sample(size, sample, preview, false);
+            return self.render_sample(size, sample, !program, false);
         };
         let timing = t.timing.or(target_timing).unwrap_or_default();
         if timing.kind.is_default() {
-            return self.render_sample(size, sample, preview, false);
+            return self.render_sample(size, sample, !program, false);
         }
         let progress = timing.progress(t.started.elapsed().as_millis() as u64);
         let from = t.from.clone();
-        let (from, _) = self.render_sample(size, (from, true), preview, true)?;
-        let (to, _) = self.render_sample(size, sample, preview, false)?;
+        let (from, _) = self.render_sample(size, (from, true), !program, true)?;
+        let (to, _) = self.render_sample(size, sample, !program, false)?;
         Ok((flat_render::composite_transition(
             &from, &to, progress, timing.kind, timing.fade_color.unwrap_or_default(),
         ), true))
@@ -1183,9 +1183,10 @@ impl StudioState {
         &mut self,
         size: (u32, u32),
         (mut slide, interpolating): (Slide, bool),
-        preview: bool,
+        monitor_preview: bool,
         outgoing: bool,
     ) -> StudioResult<(Frame, bool)> {
+        let preview = self.studio_mode && monitor_preview;
         self.add_overlays(&mut slide);
         // The outgoing scene can have different sources with identical layer IDs.
         let media = if outgoing {
@@ -1268,14 +1269,18 @@ impl StudioState {
             }
         }
         let project = &self.project;
+        let sample = (monitor_preview && project.comments.is_empty() && slide.layers.iter().any(|l|
+            matches!(l.kind, LayerKind::Widget { widget_kind: flat_core::WidgetKind::ChatAlert, .. })
+        )).then(|| CommentItem::new("", "視聴者（見本）", "配信楽しみにしています！"));
         let mut frame = self
             .renderer
-            .render_canvas(
+            .render_with_widgets(
                 &slide,
                 (project.canvas_width, project.canvas_height),
                 size,
                 project.dual_canvas.auto_reframe,
                 &frames,
+                flat_render::WidgetSnapshot::new(project.comments.last().or(sample.as_ref())),
             )
             .map_err(err)?;
         let zoom = self.os_smart_zoom_override.as_ref()
@@ -1597,4 +1602,26 @@ fn preview_and_program_composite_the_selected_transition() {
     engine.select_slide("a").unwrap();
     assert!(!engine.transition_to_program(None, None).transitioning);
     assert!(!lock(&engine.scene).render((8, 4)).unwrap().1);
+}
+
+#[test]
+fn chat_widget_sample_is_preview_only() {
+    let engine = StudioEngine::new();
+    let kind = serde_json::from_str(r#"{"kind":"widget","widget_kind":"chat_alert"}"#).unwrap();
+    let layer = Layer::new("w", "widget", kind)
+        .with_transform(Transform::new(300.0, 200.0, 1200.0, 480.0));
+    let slide = Slide::new("s", "slide").with_layers(vec![layer]);
+    engine.replace_slides(vec![slide], "s").unwrap();
+    for studio_mode in [false, true] {
+        engine.set_studio_mode(studio_mode);
+        let mut scene = lock(&engine.scene);
+        scene.project.comments.clear();
+        let preview = scene.render((320, 180)).unwrap().0;
+        let program = scene.render_program((320, 180)).unwrap().0;
+        assert!(preview.data != program.data);
+        scene.add_comment(CommentItem::new("1", "視聴者", "こんにちは")).unwrap();
+        let live = scene.render_program((320, 180)).unwrap().0;
+        assert!(live.data != program.data && live.data != preview.data);
+        assert!(live.data == scene.render((320, 180)).unwrap().0.data);
+    }
 }

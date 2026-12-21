@@ -206,12 +206,24 @@ impl WgpuRenderer {
         cover: bool,
         frames: &HashMap<String, Frame>,
     ) -> Result<Frame, RenderError> {
+        self.render_with_widgets(slide, source, target, cover, frames, WidgetSnapshot::new(None))
+    }
+
+    pub fn render_with_widgets(
+        &self,
+        slide: &Slide,
+        source: Size,
+        target: Size,
+        cover: bool,
+        frames: &HashMap<String, Frame>,
+        widgets: WidgetSnapshot<'_>,
+    ) -> Result<Frame, RenderError> {
         if plan_frame(slide, source, target, cover, frames, &self.limits())? != FramePath::Gpu {
             return self
                 .software
-                .render_canvas(slide, source, target, cover, frames);
+                .render_with_widgets(slide, source, target, cover, frames, widgets);
         }
-        self.render(slide, source, target, cover, frames, None)
+        self.render(slide, source, target, cover, frames, (None, widgets))
     }
     fn render(
         &self,
@@ -220,7 +232,7 @@ impl WgpuRenderer {
         target: Size,
         cover: bool,
         frames: &HashMap<String, Frame>,
-        zoom: Option<&SmartZoomConfig>,
+        (zoom, widgets): (Option<&SmartZoomConfig>, WidgetSnapshot<'_>),
     ) -> Result<Frame, RenderError> {
         let _guard = self
             .render_lock
@@ -253,7 +265,7 @@ impl WgpuRenderer {
             for layer in draw_order(slide) {
                 if let Some(prepared) =
                     self.software
-                        .prepare_layer(target, layer, map, capture(layer, frames))
+                        .prepare_layer(target, layer, map, capture(layer, frames), widgets)
                 {
                     self.draw(&mut canvas, &mut spare, prepared)?;
                 }
@@ -594,7 +606,7 @@ impl Renderer for WgpuRenderer {
         if plan_frame(slide, size, size, false, &frames, &self.limits())? != FramePath::Gpu {
             return self.software.render_project(p, index);
         }
-        self.render(slide, size, size, false, &frames, Some(&p.smart_zoom))
+        self.render(slide, size, size, false, &frames, (Some(&p.smart_zoom), WidgetSnapshot::new(p.comments.last())))
     }
     fn render_dual(&self, p: &Project, index: usize) -> Result<DualFrames, RenderError> {
         let slide = project_slide(p, index)?;
@@ -602,6 +614,7 @@ impl Renderer for WgpuRenderer {
             return self.software.render_dual(p, index);
         }
         let [landscape, portrait] = dual_sizes(p);
+        let widgets = WidgetSnapshot::new(p.comments.last());
         let draw = |target| {
             self.render(
                 slide,
@@ -609,7 +622,7 @@ impl Renderer for WgpuRenderer {
                 target,
                 p.dual_canvas.auto_reframe,
                 &HashMap::new(),
-                Some(&p.smart_zoom),
+                (Some(&p.smart_zoom), widgets),
             )
         };
         Ok(DualFrames {
@@ -702,4 +715,38 @@ mod tests {
             .unwrap()
             .is_valid());
     }
+}
+
+#[test]
+fn widget_dual_gpu_matches_software() {
+    let gpu = match WgpuRenderer::try_new() {
+        Ok(gpu) => gpu,
+        Err(WgpuInitError::NoAdapter | WgpuInitError::Limits(_)) => return,
+        Err(e) => panic!("{e}"),
+    };
+    eprintln!("Widget adapter: {:?}", gpu.adapter_info());
+    let mut p = Project::from_json(r#"{
+        "canvas_width":640, "canvas_height":360,
+        "slides":[{"id":"s","name":"slide","layers":[
+            {"id":"w","name":"widget","kind":{"kind":"widget","widget_kind":"stopwatch","elapsed_ms":3601000}}
+        ]}]
+    }"#).unwrap();
+    p.slides[0].layers[0].transform = flat_core::Transform::new(224., 72., 192., 80.);
+    p.dual_canvas.landscape.width = 640;
+    p.dual_canvas.landscape.height = 360;
+    p.dual_canvas.portrait.width = 360;
+    p.dual_canvas.portrait.height = 640;
+    p.comments.push(flat_core::CommentItem::new("c", "配信者", "こんにちは"));
+    for kind in [flat_core::WidgetKind::Stopwatch, flat_core::WidgetKind::ChatAlert] {
+        if let flat_core::LayerKind::Widget { widget_kind, .. } = &mut p.slides[0].layers[0].kind {
+            *widget_kind = kind;
+        }
+        let actual = gpu.render_dual(&p, 0).unwrap();
+        let expected = SoftwareRenderer::new().render_dual(&p, 0).unwrap();
+        for (a, b) in [(actual.landscape, expected.landscape), (actual.portrait, expected.portrait)] {
+            assert_eq!(a.data.len(), b.data.len());
+            assert!(a.data.iter().zip(b.data).all(|(x, y)| x.abs_diff(y) <= 2));
+        }
+    }
+    assert_eq!(gpu.gpu_frame_count(), 4);
 }

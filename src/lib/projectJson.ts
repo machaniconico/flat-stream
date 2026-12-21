@@ -2,8 +2,8 @@ import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
-import { clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
-import { TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
+import { defaultWidget, clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
+import { widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -20,6 +20,7 @@ const LAYER_KINDS: LayerKindName[] = [
   "color_card",
   "comment_pin",
   "subtitle_overlay",
+  "widget",
 ];
 
 const ENCODERS: readonly VideoEncoderKind[] = [
@@ -151,6 +152,26 @@ function parseFilter(raw: Json, where: string): LayerFilter {
   return { id: str(raw.id, `${where}.id`), enabled: bool(raw.enabled, `${where}.enabled`, true), kind: parsed };
 }
 
+function parseWidget(raw: Json, path: string) {
+  const defaults = defaultWidget();
+  const color = (key: "accent_color" | "bg_color" | "text_color"): Rgba => {
+    const channels = raw[key];
+    if (channels === undefined) return defaults[key];
+    if (!Array.isArray(channels) || channels.length !== 4) return fail(path + "." + key + " must be RGBA");
+    return channels.map((v) => integer(v, path + "." + key, undefined, 255)) as Rgba;
+  };
+  return {
+    kind: defaults.kind,
+    widget_kind: oneOf(raw.widget_kind, widgetKinds, path + ".widget_kind", defaults.widget_kind),
+    label: str(raw.label, path + ".label", defaults.label),
+    duration_sec: integer(raw.duration_sec, path + ".duration_sec", defaults.duration_sec, U32_MAX),
+    running: bool(raw.running, path + ".running", false),
+    ...(raw.started_at_ms == null ? {} : { started_at_ms: integer(raw.started_at_ms, path + ".started_at_ms") }),
+    elapsed_ms: integer(raw.elapsed_ms, path + ".elapsed_ms", 0),
+    accent_color: color("accent_color"), bg_color: color("bg_color"), text_color: color("text_color"),
+  };
+}
+
 function parseLayer(raw: Json, where: string) {
   const kindRaw = object(raw.kind, `${where}.kind`);
   const kind = oneOf(kindRaw.kind, LAYER_KINDS, `${where}.kind.kind`);
@@ -158,7 +179,7 @@ function parseLayer(raw: Json, where: string) {
   const flag = (key: string, fallback: boolean) => bool(kindRaw[key], `${where}.kind.${key}`, fallback);
   const uint = (key: string, fallback: number) => integer(kindRaw[key], `${where}.kind.${key}`, fallback, U32_MAX);
   const layerKind =
-    kind === "guest" ? {
+    kind === "widget" ? parseWidget(kindRaw, where + ".kind") : kind === "guest" ? {
       kind, room_id: str(kindRaw.room_id, where + ".kind.room_id"),
       guest_name: str(kindRaw.guest_name, where + ".kind.guest_name"),
       invite_url: s("invite_url"), audio_enabled: flag("audio_enabled", true), muted: flag("muted", false),

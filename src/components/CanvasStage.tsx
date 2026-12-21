@@ -167,6 +167,7 @@ function CanvasView({
         }
       } else {
         composeProgram(ctx, {
+          preview: !program,
           project: state.project,
           monitor: state.osMonitorStatus,
           slide: shown.slide,

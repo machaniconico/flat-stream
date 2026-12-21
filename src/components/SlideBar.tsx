@@ -22,6 +22,7 @@ function Thumbnail({ slide }: { slide: Slide }) {
     const { width, height } = project.dual_canvas.landscape;
     ctx.setTransform(224 / width, 0, 0, 126 / height, 0, 0);
     composeProgram(ctx, {
+      preview: true,
       project,
       slide,
       subtitle: { state: "slide" },

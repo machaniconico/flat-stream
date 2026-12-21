@@ -23,7 +23,24 @@ export interface Transform {
   crop: CropRect;
 }
 
+export const widgetKinds = ["countdown", "stopwatch", "chat_alert"] as const;
+export type WidgetKind = typeof widgetKinds[number];
+export type Rgba = [number, number, number, number];
+export interface Widget {
+  kind: "widget";
+  widget_kind: WidgetKind;
+  label: string;
+  duration_sec: number;
+  running: boolean;
+  started_at_ms?: number;
+  elapsed_ms: number;
+  accent_color: Rgba;
+  bg_color: Rgba;
+  text_color: Rgba;
+}
+
 export type LayerKind =
+  | Widget
   | { kind: "screen"; source_id: string }
   | { kind: "window"; source_id: string; title: string }
   | { kind: "guest"; room_id: string; guest_name: string; invite_url: string; audio_enabled: boolean; muted: boolean }

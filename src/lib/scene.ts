@@ -13,6 +13,7 @@ import type {
   Slide,
   SnapResult,
   Transform,
+  Widget,
 } from "./types";
 
 export const clamp = (value: number, min: number, max: number) =>
@@ -144,9 +145,42 @@ function sanitizeFilter(k: LayerFilterKind): LayerFilterKind {
   }
 }
 
+export const widgetLabels = {
+  countdown: "まもなく配信開始",
+  stopwatch: "経過時間",
+  chat_alert: "NEW COMMENT",
+};
+
+export const defaultWidget = (): Widget => ({
+  kind: "widget", widget_kind: "countdown", label: widgetLabels.countdown,
+  duration_sec: 300, running: false, elapsed_ms: 0,
+  accent_color: [122, 167, 255, 255], bg_color: [15, 18, 23, 224], text_color: [233, 236, 242, 255],
+});
+
+export function widgetElapsed(widget: Widget, now: number) {
+  const delta = widget.running ? Math.max(0, now - (widget.started_at_ms ?? now)) : 0;
+  return clamp(widget.elapsed_ms + delta, 0, 86_400_000);
+}
+
+export function formatWidgetClock(widget: Widget, now = Date.now()) {
+  if (widget.widget_kind === "chat_alert") return "";
+  const elapsed = Math.floor(widgetElapsed(widget, now) / 1000);
+  const seconds = widget.widget_kind === "countdown"
+    ? Math.max(0, clamp(widget.duration_sec, 1, 86400) - elapsed) : elapsed;
+  const fields = [Math.floor(seconds / 60) % 60, seconds % 60];
+  if (seconds >= 3600) fields.unshift(Math.floor(seconds / 3600));
+  return fields.map((value) => String(value).padStart(2, "0")).join(":");
+}
+
 export function sanitizeLayer(layer: Layer): Layer {
   let { kind } = layer;
-  if (kind.kind === "text") {
+  if (kind.kind === "widget") {
+    kind = {
+      ...kind,
+      duration_sec: clamp(Math.round(finiteOr(kind.duration_sec, 300)), 1, 86400),
+      elapsed_ms: clamp(Math.round(finiteOr(kind.elapsed_ms, 0)), 0, 86_400_000),
+    };
+  } else if (kind.kind === "text") {
     kind = { ...kind, font_size: clamp(finiteOr(kind.font_size, 32), 1, 1024) };
   } else if (kind.kind === "media") {
     kind = { ...kind, path: kind.path.replace(/\p{Cc}/gu, ""), volume: clamp(finiteOr(kind.volume, 1), 0, 2) };

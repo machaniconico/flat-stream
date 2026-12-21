@@ -348,6 +348,36 @@ impl Transform {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetKind {
+    #[default]
+    Countdown,
+    Stopwatch,
+    ChatAlert,
+}
+
+fn widget_duration() -> u32 { 300 }
+fn widget_label() -> String { "まもなく配信開始".into() }
+fn widget_accent() -> [u8; 4] { [122, 167, 255, 255] }
+fn widget_background() -> [u8; 4] { [15, 18, 23, 224] }
+fn widget_text() -> [u8; 4] { [233, 236, 242, 255] }
+
+pub fn format_widget_clock(
+    kind: WidgetKind, duration_sec: u32, running: bool,
+    started_at_ms: Option<u64>, elapsed_ms: u64, now_ms: u64,
+) -> String {
+    let delta = if running { now_ms.saturating_sub(started_at_ms.unwrap_or(now_ms)) } else { 0 };
+    let elapsed = elapsed_ms.saturating_add(delta).min(86_400_000) / 1000;
+    let seconds = match kind {
+        WidgetKind::Countdown => u64::from(duration_sec.clamp(1, 86400)).saturating_sub(elapsed),
+        WidgetKind::Stopwatch => elapsed,
+        WidgetKind::ChatAlert => return String::new(),
+    };
+    let mm_ss = format!("{:02}:{:02}", seconds / 60 % 60, seconds % 60);
+    if seconds >= 3600 { format!("{:02}:{mm_ss}", seconds / 3600) } else { mm_ss }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LayerKind {
@@ -414,6 +444,26 @@ pub enum LayerKind {
     ColorCard {
         #[serde(default = "default_card_color")]
         color: String,
+    },
+    Widget {
+        #[serde(default)]
+        widget_kind: WidgetKind,
+        #[serde(default = "widget_label")]
+        label: String,
+        #[serde(default = "widget_duration")]
+        duration_sec: u32,
+        #[serde(default)]
+        running: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at_ms: Option<u64>,
+        #[serde(default)]
+        elapsed_ms: u64,
+        #[serde(default = "widget_accent")]
+        accent_color: [u8; 4],
+        #[serde(default = "widget_background")]
+        bg_color: [u8; 4],
+        #[serde(default = "widget_text")]
+        text_color: [u8; 4],
     },
     CommentPin {
         #[serde(default)]
@@ -906,6 +956,10 @@ fn sanitize_http_url(url: &mut String) {
 impl LayerKind {
     pub fn sanitize(&mut self) {
         match self {
+            LayerKind::Widget { duration_sec, elapsed_ms, .. } => {
+                *duration_sec = (*duration_sec).clamp(1, 86400);
+                *elapsed_ms = (*elapsed_ms).min(86_400_000);
+            }
             LayerKind::Guest { room_id, guest_name, invite_url, .. } => {
                 room_id.retain(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
                 room_id.truncate(64);
@@ -2031,4 +2085,31 @@ fn guest_json_and_sanitization() {
     kind.sanitize();
     assert!(matches!(kind, LayerKind::Guest { room_id, guest_name, invite_url, .. }
         if room_id.len() == 64 && guest_name.chars().count() == 80 && invite_url == "https://ab"));
+}
+
+#[test]
+fn widget_contract_and_limits() {
+    for (duration, expected) in [(0, 1), (90000, 86400)] {
+        let mut kind: LayerKind = serde_json::from_value(serde_json::json!({
+            "kind": "widget", "duration_sec": duration, "elapsed_ms": 90000000
+        })).unwrap();
+        kind.sanitize();
+        let value = serde_json::to_value(&kind).unwrap();
+        assert_eq!(value["duration_sec"], expected);
+        assert_eq!(value["elapsed_ms"], 86_400_000);
+        assert_eq!(value["widget_kind"], "countdown");
+        assert!(value.get("started_at_ms").is_none());
+        assert_eq!(serde_json::from_value::<LayerKind>(value).unwrap(), kind);
+    }
+}
+
+#[test]
+fn widget_clock_boundaries() {
+    use WidgetKind::*;
+    assert_eq!(format_widget_clock(Countdown, 300, true, Some(1000), 0, 1999), "05:00");
+    assert_eq!(format_widget_clock(Countdown, 1, true, Some(1000), 0, 2500), "00:00");
+    assert_eq!(format_widget_clock(Countdown, 3601, false, None, 0, 0), "01:00:01");
+    assert_eq!(format_widget_clock(Stopwatch, 1, false, Some(0), 61000, 90000), "01:01");
+    assert_eq!(format_widget_clock(Stopwatch, 1, true, Some(2000), 1000, 0), "00:01");
+    assert_eq!(format_widget_clock(Stopwatch, 1, true, Some(0), 1000, 3600000), "01:00:01");
 }

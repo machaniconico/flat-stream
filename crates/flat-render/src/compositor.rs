@@ -41,6 +41,21 @@ pub enum FramePath {
     Software(CpuReason),
 }
 
+/// Sample dynamic layers once, including across both canvases and GPU fallback.
+#[derive(Clone, Copy)]
+pub struct WidgetSnapshot<'a> {
+    pub now_ms: u64,
+    pub comment: Option<&'a flat_core::CommentItem>,
+}
+
+impl<'a> WidgetSnapshot<'a> {
+    pub fn new(comment: Option<&'a flat_core::CommentItem>) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        Self { now_ms, comment }
+    }
+}
+
 pub trait CanvasRenderer: Renderer + Send + Sync {
     fn render_canvas(
         &self,
@@ -50,6 +65,13 @@ pub trait CanvasRenderer: Renderer + Send + Sync {
         cover: bool,
         video_frames: &HashMap<String, Frame>,
     ) -> Result<Frame, RenderError>;
+
+    fn render_with_widgets(
+        &self, slide: &Slide, source: Size, target: Size, cover: bool,
+        frames: &HashMap<String, Frame>, _widgets: WidgetSnapshot<'_>,
+    ) -> Result<Frame, RenderError> {
+        self.render_canvas(slide, source, target, cover, frames)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RendererBackendKind {
@@ -334,9 +356,21 @@ impl CompositorRenderer {
         cover: bool,
         frames: &HashMap<String, Frame>,
     ) -> Result<Frame, RenderError> {
+        self.render_with_widgets(slide, source, target, cover, frames, WidgetSnapshot::new(None))
+    }
+
+    pub fn render_with_widgets(
+        &self,
+        slide: &Slide,
+        source: Size,
+        target: Size,
+        cover: bool,
+        frames: &HashMap<String, Frame>,
+        widgets: WidgetSnapshot<'_>,
+    ) -> Result<Frame, RenderError> {
         self.dispatch(
             |l| Ok(plan_frame(slide, source, target, cover, frames, l)? == FramePath::Gpu),
-            |r| r.render_canvas(slide, source, target, cover, frames),
+            |r| r.render_with_widgets(slide, source, target, cover, frames, widgets),
             |f| valid_frame(f, target),
         )
     }
@@ -385,6 +419,12 @@ macro_rules! canvas_renderer {
                 frames: &HashMap<String, Frame>,
             ) -> Result<Frame, RenderError> {
                 <$renderer>::render_canvas(self, slide, source, target, cover, frames)
+            }
+            fn render_with_widgets(
+                &self, slide: &Slide, source: Size, target: Size, cover: bool,
+                frames: &HashMap<String, Frame>, widgets: WidgetSnapshot<'_>,
+            ) -> Result<Frame, RenderError> {
+                <$renderer>::render_with_widgets(self, slide, source, target, cover, frames, widgets)
             }
         }
     };

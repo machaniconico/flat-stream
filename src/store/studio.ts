@@ -7,6 +7,7 @@ import { parseDirector, serializeProject } from "../lib/projectJson";
 import { defaultAudioSource, emptyProject } from "../lib/presets";
 import {
   defaultTransform,
+  defaultWidget,
   initialSubtitle,
   isPrivacyLayer,
   PRIVACY_GROUP,
@@ -54,7 +55,7 @@ import { updateErrorMessage } from "../lib/updater";
 
 export type ViewMode = "landscape" | "portrait" | "dual";
 export type SidebarTab = "inspector" | "audio" | "cockpit";
-export type NewLayerType = "guest" | "window" | "image" | "media" | "browser" | "screen" | "camera" | "text" | "color_card" | "privacy";
+export type NewLayerType = "widget" | "guest" | "window" | "image" | "media" | "browser" | "screen" | "camera" | "text" | "color_card" | "privacy";
 
 export interface Toast {
   id: number;
@@ -1264,6 +1265,17 @@ export const useStudio = create<StudioState>()((set, get) => {
         transform: defaultTransform({ x: 320, y: 180, width: 1280, height: 720, z_index: z }),
       });
       const layers: Record<NewLayerType, () => Layer> = {
+        widget: () => {
+          const { canvas_width, canvas_height } = get().project;
+          const width = Math.min(canvas_width * 0.85, canvas_height * 0.48);
+          return {
+            ...base, name: "ウィジェット", kind: defaultWidget(),
+            transform: defaultTransform({
+              x: (canvas_width - width) / 2, y: canvas_height * 0.1,
+              width, height: width * 0.36, z_index: z,
+            }),
+          };
+        },
         screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
         window: () => sourceLayer("ウィンドウ", { kind: "window", source_id: "", title: "" }),
         image: () => sourceLayer("画像", { kind: "image", path: "" }),
@@ -1335,7 +1347,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const current = slide?.layers.find((layer) => layer.id === layerId);
       if (!current || !slide) return;
       const edited = patch(current);
-      const next = edited.kind.kind === "guest" || edited.kind.kind === "media" || edited.kind.kind === "browser" ? sanitizeLayer(edited) : edited;
+      const next = edited.kind.kind === "guest" || edited.kind.kind === "media" || edited.kind.kind === "browser" || edited.kind.kind === "widget" ? sanitizeLayer(edited) : edited;
       if (sameValue(current, next)) return;
       checkpoint(group);
       layerEditSeq++;
