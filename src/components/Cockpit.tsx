@@ -941,16 +941,30 @@ function Soundboard() {
   );
 }
 
+const filters = ["すべて", "配信・字幕", "演出・クリップ", "コラボ・保護"] as const;
+
 export function Cockpit() {
+  const [filter, setFilter] = useState<typeof filters[number]>("すべて");
+  const all = filter === "すべて";
+  const effects = all || filter === "演出・クリップ";
   return (
     <div>
-      <GuestList />
-      <Director />
-      <Soundboard />
-      <Comments />
-      <SubtitleForm />
-      <Topics />
-      <Highlights />
+      <div className="sticky top-0 z-10 border-b border-line bg-panel p-2 text-xs [&_.seg]:flex [&_.seg]:flex-wrap [&_.seg>button]:grow [&_.seg>button]:px-1 pointer-coarse:[&_.seg>button]:min-h-11">
+        <Segmented label="コックピットの絞り込み" value={filter}
+          options={filters.map((label) => ({ label, value: label }))} onChange={setFilter} />
+      </div>
+      {/* 入力中の字幕や開閉状態を絞り込み中も維持する。 */}
+      <div hidden={!all && filter !== "コラボ・保護"}>
+        <GuestList />
+        <Director />
+      </div>
+      <div hidden={!effects}><Soundboard /></div>
+      <div hidden={!all && filter !== "配信・字幕"}>
+        <Comments />
+        <SubtitleForm />
+        <Topics />
+      </div>
+      <div hidden={!effects}><Highlights /></div>
     </div>
   );
 }

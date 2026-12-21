@@ -15,6 +15,7 @@ import type {
   VideoCaptureTarget,
   AudioSourceConfig,
   CaptureStatus,
+  RendererStatus,
   ChatConnectConfig,
   ChatStatus, OsMonitorStatus, OsEventInput,
   CommentItem,
@@ -374,6 +375,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     return slide;
   };
 
+  const demoFallback = "ブラウザのデモでは GPU 合成を利用できません。";
+  const renderer: RendererStatus = {
+    backend: "software", adapterName: null, adapterBackend: null, deviceType: null,
+    fallbackReason: demoFallback, gpuErrorCount: 0,
+  };
   const requireIdle = () => {
     if (capturing() || virtualCameraDevice !== null) {
       throw "Stop recording, streaming, virtual camera and replay before changing the project or output format";
@@ -1067,11 +1073,25 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           capture: captureStatus(),
         };
       }),
+    selectRendererBackend: (preference) => call(() => {
+      requireIdle();
+      renderer.fallbackReason = preference === "software" ? null : demoFallback;
+      return { ...renderer };
+    }),
     getSystemCapabilities: () =>
       call(() => ({
         availableEncoders: ["x264"],
         encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
         os: "browser",
+        renderer: { ...renderer },
+        nativeCapture: {
+          backend: null, available: false, screen: false, window: false, permission: "unknown",
+          reason: "デスクトップ版で利用できます。",
+        },
+        nativeAudio: {
+          backend: null, available: false, perApp: false, exclude: false, system: false,
+          reason: "デスクトップ版で利用できます。",
+        },
         whisperCliAvailable: false,
         ffmpegAvailable: false,
         ffprobeAvailable: false,

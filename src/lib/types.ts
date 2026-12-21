@@ -438,6 +438,8 @@ export interface VirtualCameraCapability {
   setupHint: string | null;
 }
 
+export type RendererPreference = "auto" | "gpu" | "software";
+
 export interface RendererStatus {
   backend: "wgpu" | "software";
   adapterName: string | null;

@@ -71,14 +71,14 @@ export function TopBar() {
   const blockedReason = "この環境では利用できません（FFmpeg と映像エンコーダー が必要です）";
 
   return (
-    <header className="flex flex-none flex-wrap items-center gap-1.5 border-b border-line bg-panel p-2 text-xs min-[1440px]:flex-nowrap pointer-coarse:py-1 [&_.seg>button]:px-1 2xl:[&_.seg>button]:px-1.5">
+    <header className="flex flex-none flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line bg-panel p-2 text-xs pointer-coarse:py-1 [&_.seg>button]:px-1.5 pointer-coarse:[&_.btn]:min-h-11 pointer-coarse:[&_.btn-icon]:w-11 pointer-coarse:[&_.seg>button]:min-h-11">
       <div className="shrink-0 leading-tight">
         <h1 className="text-[13px] font-semibold tracking-tight" title={name}>
           flat-stream <span className="font-normal text-muted">Studio</span>
         </h1>
         {!preset && <p className="max-w-28 truncate text-xs text-muted" title={name}>{name}</p>}
       </div>
-      <div className="flex">
+      <div className="flex gap-0.5 border-l border-line-strong pl-2">
         <button className="btn btn-icon btn-quiet" aria-label="編集を元に戻す"
           title={onAir ? `${liveReason}は元に戻すを使えません` : `元に戻す ${bindings.undo}`.trim()} disabled={!canUndo || historyBlocked}
           onClick={() => void useStudio.getState().undo()}><Undo2 size={15} /></button>
@@ -95,144 +95,147 @@ export function TopBar() {
           disabled={onAir || pending.project}
         />
       </span>
-      <Segmented label="プレビュー画角" value={viewMode} options={VIEWS} onChange={setViewMode} />
-      <button
-        type="button"
-        className="btn px-1.5"
-        aria-pressed={studioMode.enabled}
-        disabled={pending.studio || pending.project}
-        title={studioMode.enabled ? "解除するとプレビューがそのまま出力されます" : "プレビューと番組出力を分けて編集"}
-        onClick={() => void useStudio.getState().toggleStudioMode()}
-      >
-        <Columns2 size={15} aria-hidden="true" className="hidden 2xl:block" />
-        スタジオモード
-      </button>
-      <button
-        type="button"
-        className="btn px-1.5"
-        aria-pressed={subtitleEnabled}
-        onClick={() => void toggleSubtitleOverlay()}
-      >
-        {subtitleEnabled ? (
-          <Captions size={15} className="hidden 2xl:block" />
-        ) : (
-          <CaptionsOff size={15} className="hidden text-faint 2xl:block" />
-        )}
-        AI字幕 {subtitleEnabled ? "ON" : "OFF"}
-      </button>
-
-      <div role="group" aria-label="プロジェクト操作" className="ml-auto flex gap-0.5">
-        {hasUpdater && (
+      <div className="flex flex-wrap items-center gap-1.5 border-l border-line-strong pl-2">
+        <Segmented label="プレビュー画角" value={viewMode} options={VIEWS} onChange={setViewMode} />
+        <button
+          type="button"
+          className="btn px-1.5"
+          aria-pressed={studioMode.enabled}
+          disabled={pending.studio || pending.project}
+          title={studioMode.enabled ? "解除するとプレビューがそのまま出力されます" : "プレビューと番組出力を分けて編集"}
+          onClick={() => void useStudio.getState().toggleStudioMode()}
+        >
+          <Columns2 size={15} aria-hidden="true" className="hidden 2xl:block" />
+          スタジオモード
+        </button>
+        <button
+          type="button"
+          className="btn px-1.5"
+          aria-pressed={subtitleEnabled}
+          onClick={() => void toggleSubtitleOverlay()}
+        >
+          {subtitleEnabled ? (
+            <Captions size={15} className="hidden 2xl:block" />
+          ) : (
+            <CaptionsOff size={15} className="hidden text-faint 2xl:block" />
+          )}
+          AI字幕 {subtitleEnabled ? "ON" : "OFF"}
+        </button>
+      </div>
+      <div className="ml-auto flex flex-wrap items-center gap-2 max-[1600px]:w-full max-[1600px]:border-t max-[1600px]:border-line max-[1600px]:pt-1.5">
+        <div role="group" aria-label="プロジェクト操作" className="flex gap-1">
+          {hasUpdater && (
+            <button
+              type="button"
+              className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11 relative"
+              aria-label="アップデートを確認"
+              title="アップデートを確認"
+              aria-haspopup="dialog"
+              aria-describedby={available ? updateDescription : undefined}
+              onClick={() => {
+                setModal("update");
+                if (!update && !pending.update) void useStudio.getState().checkForUpdates();
+              }}
+            >
+              <RefreshCw size={16} aria-hidden="true" />
+              {available && (
+                <>
+                  <span data-testid="update-badge" aria-hidden="true" className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-warn" />
+                  <span id={updateDescription} className="sr-only">新しいバージョン {update.latestVersion} があります</span>
+                </>
+              )}
+            </button>
+          )}
+          <button type="button" className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11" aria-label="配信前診断" title="配信前診断" aria-haspopup="dialog" onClick={() => setModal("preflight")}>
+            <ShieldCheck size={16} aria-hidden="true" />
+          </button>
+          <button type="button" className="btn btn-icon btn-quiet" aria-label="コレクション" title="コレクション" onClick={() => setModal("collections")}>
+            <Library size={16} />
+          </button>
+          <button type="button" className="btn btn-icon btn-quiet" aria-label="設定" title="設定" onClick={() => setModal("settings")}>
+            <Settings size={16} />
+          </button>
+          <button type="button" className="btn btn-icon btn-quiet" aria-label="保存" title="保存" onClick={() => setModal("export")}>
+            <Save size={16} />
+          </button>
+          <button type="button" className="btn btn-icon btn-quiet" aria-label="読込" title="読込" onClick={() => setModal("import")}>
+            <FolderOpen size={16} />
+          </button>
+        </div>
+        <div role="group" aria-label="出力操作" className="ml-auto flex flex-wrap items-center justify-end gap-1.5 border-l border-line-strong pl-2">
+          <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
+            aria-describedby={cameraHint ? cameraDescription : undefined}
+            className="btn px-1.5 pointer-coarse:min-h-11"
+            disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
+            onClick={() => void useStudio.getState().toggleVirtualCamera()}>
+            <Video size={15} aria-hidden className="hidden 2xl:block" />
+            VCAM{simulated && " デモ"} {pending.virtualCamera ? "…" : virtualCameraLive ? "ON" : "OFF"}
+          </button>
+          {cameraHint && <span className="sr-only" id={cameraDescription}>{cameraHint}</span>}
+          <button type="button" className="btn px-1.5" aria-pressed={replay} disabled={pending.replay}
+            onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>
+            <History size={15} />リプレイ
+          </button>
+          <button type="button" className="btn btn-icon" aria-label="リプレイを保存" title="直近リプレイを書き出し"
+            disabled={pending.exporting || !output?.highlightSeconds}
+            onClick={() => void exportClip(false, null, clipPath(false))}>
+            <Download size={15} />
+          </button>
           <button
             type="button"
-            className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11 relative"
-            aria-label="アップデートを確認"
-            title="アップデートを確認"
-            aria-haspopup="dialog"
-            aria-describedby={available ? updateDescription : undefined}
+            className={`btn ml-1 min-w-28 px-2 ${recording ? "!border-rec !bg-rec/15" : ""}`}
+            onClick={() => void toggleRecording()}
+            disabled={pending.recording || recordBlocked}
+            title={recordBlocked ? blockedReason : undefined}
+            aria-label={recording ? "録画を停止" : "録画を開始"}
+          >
+            {recording ? (
+              <Square size={12} className="fill-rec text-rec" />
+            ) : (
+              <Circle size={12} className="fill-rec text-rec" />
+            )}
+            <span className="font-semibold">REC</span>
+            <span className="num text-muted" data-testid="rec-clock">
+              {formatClock(recording ? (output?.recording.elapsed_ms ?? 0) : 0)}
+            </span>
+          </button>
+          {recording && <button type="button" className="btn btn-icon" disabled={pending.recording}
+            aria-label={paused ? "録画を再開" : "録画を一時停止"} title={paused ? "録画を再開" : "録画を一時停止"}
+            onClick={() => void (paused ? resumeRecording() : pauseRecording())}>
+            {paused ? <Play size={15} className="text-warn" /> : <Pause size={15} />}
+          </button>}
+          <button
+            type="button"
+            className={`btn min-w-28 px-2 font-semibold ${
+              streaming ? "!border-live !bg-live !text-obsidian" : "!border-live/60 !text-live"
+            }`}
+            disabled={pending.streaming || streamBlocked}
+            title={streamBlocked ? blockedReason : undefined}
             onClick={() => {
-              setModal("update");
-              if (!update && !pending.update) void useStudio.getState().checkForUpdates();
+              if (!streaming) setModal("stream");
+              else if (!confirmStop) setConfirmStop(true);
+              else {
+                setConfirmStop(false);
+                void stopStreaming();
+              }
             }}
           >
-            <RefreshCw size={16} aria-hidden="true" />
-            {available && (
+            <Radio size={15} />
+            {!streaming ? (
+              "GO LIVE"
+            ) : confirmStop ? (
+              "停止を確定"
+            ) : (
               <>
-                <span data-testid="update-badge" aria-hidden="true" className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-warn" />
-                <span id={updateDescription} className="sr-only">新しいバージョン {update.latestVersion} があります</span>
+                LIVE <span className="num">{formatClock(output?.streaming.elapsed_ms ?? 0)}</span>
               </>
             )}
           </button>
-        )}
-        <button type="button" className="btn btn-icon btn-quiet pointer-coarse:min-h-11 pointer-coarse:w-11" aria-label="配信前診断" title="配信前診断" aria-haspopup="dialog" onClick={() => setModal("preflight")}>
-          <ShieldCheck size={16} aria-hidden="true" />
-        </button>
-        <button type="button" className="btn btn-icon btn-quiet" aria-label="コレクション" title="コレクション" onClick={() => setModal("collections")}>
-          <Library size={16} />
-        </button>
-        <button type="button" className="btn btn-icon btn-quiet" aria-label="設定" title="設定" onClick={() => setModal("settings")}>
-          <Settings size={16} />
-        </button>
-        <button type="button" className="btn btn-icon btn-quiet" aria-label="保存" title="保存" onClick={() => setModal("export")}>
-          <Save size={16} />
-        </button>
-        <button type="button" className="btn btn-icon btn-quiet" aria-label="読込" title="読込" onClick={() => setModal("import")}>
-          <FolderOpen size={16} />
-        </button>
-      </div>
-      <div role="group" aria-label="出力操作" className="flex flex-wrap items-center gap-1 min-[1440px]:flex-nowrap border-l border-line-strong pl-2">
-        <button type="button" aria-label="仮想カメラ" aria-pressed={virtualCameraLive}
-          aria-describedby={cameraHint ? cameraDescription : undefined}
-          className="btn px-1.5 pointer-coarse:min-h-11"
-          disabled={pending.virtualCamera || pending.project} aria-busy={pending.virtualCamera}
-          onClick={() => void useStudio.getState().toggleVirtualCamera()}>
-          <Video size={15} aria-hidden className="hidden 2xl:block" />
-          VCAM{simulated && " デモ"} {pending.virtualCamera ? "…" : virtualCameraLive ? "ON" : "OFF"}
-        </button>
-        {cameraHint && <span className="sr-only" id={cameraDescription}>{cameraHint}</span>}
-        <button type="button" className="btn px-1.5" aria-pressed={replay} disabled={pending.replay}
-          onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>
-          <History size={15} />リプレイ
-        </button>
-        <button type="button" className="btn btn-icon" aria-label="リプレイを保存" title="直近リプレイを書き出し"
-          disabled={pending.exporting || !output?.highlightSeconds}
-          onClick={() => void exportClip(false, null, clipPath(false))}>
-          <Download size={15} />
-        </button>
-        <button
-          type="button"
-          className={`btn min-w-28 px-2 ${recording ? "!border-rec !bg-rec/15" : ""}`}
-          onClick={() => void toggleRecording()}
-          disabled={pending.recording || recordBlocked}
-          title={recordBlocked ? blockedReason : undefined}
-          aria-label={recording ? "録画を停止" : "録画を開始"}
-        >
-          {recording ? (
-            <Square size={12} className="fill-rec text-rec" />
-          ) : (
-            <Circle size={12} className="fill-rec text-rec" />
-          )}
-          <span className="font-semibold">REC</span>
-          <span className="num text-muted" data-testid="rec-clock">
-            {formatClock(recording ? (output?.recording.elapsed_ms ?? 0) : 0)}
-          </span>
-        </button>
-        {recording && <button type="button" className="btn btn-icon" disabled={pending.recording}
-          aria-label={paused ? "録画を再開" : "録画を一時停止"} title={paused ? "録画を再開" : "録画を一時停止"}
-          onClick={() => void (paused ? resumeRecording() : pauseRecording())}>
-          {paused ? <Play size={15} className="text-warn" /> : <Pause size={15} />}
-        </button>}
-        <button
-          type="button"
-          className={`btn min-w-28 px-2 font-semibold ${
-            streaming ? "!border-live !bg-live !text-obsidian" : "!border-live/60 !text-live"
-          }`}
-          disabled={pending.streaming || streamBlocked}
-          title={streamBlocked ? blockedReason : undefined}
-          onClick={() => {
-            if (!streaming) setModal("stream");
-            else if (!confirmStop) setConfirmStop(true);
-            else {
-              setConfirmStop(false);
-              void stopStreaming();
-            }
-          }}
-        >
-          <Radio size={15} />
-          {!streaming ? (
-            "GO LIVE"
-          ) : confirmStop ? (
-            "停止を確定"
-          ) : (
-            <>
-              LIVE <span className="num">{formatClock(output?.streaming.elapsed_ms ?? 0)}</span>
-            </>
-          )}
-        </button>
-        {targets.length > 0 && <button type="button" className="btn num !text-live"
-          aria-label="配信ターゲットの状態を表示" aria-haspopup="dialog" onClick={() => setModal("stream")}>
-          · {targets.filter((t) => t.live).length}/{targets.length}
-        </button>}
+          {targets.length > 0 && <button type="button" className="btn num !text-live"
+            aria-label="配信ターゲットの状態を表示" aria-haspopup="dialog" onClick={() => setModal("stream")}>
+            · {targets.filter((t) => t.live).length}/{targets.length}
+          </button>}
+        </div>
       </div>
 
       {modal === "update" && <UpdateModal onClose={() => setModal(null)} />}

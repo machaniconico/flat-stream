@@ -40,10 +40,6 @@ const TARGET_GROUPS: { kind: AudioTargetKind; label: string }[] = [
   { kind: "system_audio", label: "システム音声" },
 ];
 
-/** capture.rs は Linux の再生ストリーム指定を、PC 全体の出力モニターとして開く */
-const capturesWholeDesktop = ({ kind, device_spec }: AudioSourceConfig) =>
-  kind === "application" && /^(pulse:sink-input:|pipewire:)/.test(device_spec ?? "");
-
 function TargetOptions({ targets }: { targets: AudioCaptureTarget[] }) {
   return TARGET_GROUPS.map(({ kind, label }) => {
     const group = targets.filter((target) => target.kind === kind);
@@ -62,6 +58,10 @@ function TargetOptions({ targets }: { targets: AudioCaptureTarget[] }) {
 function InputBinding({ source }: { source: AudioSourceConfig }) {
   const targets = useStudio((s) => s.audioTargets);
   const spec = source.device_spec ?? "";
+  const nativeAudio = useStudio((s) => s.capabilities?.nativeAudio);
+  const appStream = source.kind === "application" && /^(pipewire:|wasapi:)/.test(spec);
+  const isolated = appStream && nativeAudio?.available && nativeAudio.perApp;
+  const desktopMix = appStream || (source.kind === "application" && spec.startsWith("pulse:sink-input:"));
   const missing = spec !== "" && !targets.some((target) => target.deviceSpec === spec);
   return (
     <>
@@ -88,7 +88,12 @@ function InputBinding({ source }: { source: AudioSourceConfig }) {
           <TargetOptions targets={targets} />
         </select>
       </div>
-      {capturesWholeDesktop(source) && (
+      {isolated ? (
+        <p className="-mt-1 mb-2 text-xs text-muted">
+          <span className="block text-rcd">アプリ別音声分離（ネイティブ）</span>
+          フォールバック時は PC 全体の音声をミックスします。
+        </p>
+      ) : desktopMix && (
         <p className="-mt-1 mb-2 text-[11px] text-warn">
           このアプリだけではなく、PC 全体の再生音が入ります。
         </p>
@@ -213,7 +218,7 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
               display={hz ? `${hz} Hz` : "OFF"}
               onChange={(value) => patch({ [key]: value < min ? 0 : value })} />;
           })}
-        <Slider label="ノイズ抑制" min={0} max={1} step={0.01} value={suppression}
+        <Slider label="ノイズ抑制" prefix="AI" min={0} max={1} step={0.01} value={suppression}
           display={suppression ? `${Math.round(suppression * 100)}%` : "OFF"}
           onChange={(noise_suppression) => patch({ noise_suppression })} />
         <h4 className="heading border-t border-line pt-2">エキスパンダー</h4>

@@ -3,6 +3,7 @@ import { useStudio } from "../store/studio";
 
 export function StatusBar() {
   const output = useStudio((s) => s.output);
+  const renderer = useStudio((s) => s.capabilities?.renderer);
   const config = useStudio((s) => s.project.output);
   const rec = output?.recording;
   const live = output?.streaming;
@@ -25,6 +26,12 @@ export function StatusBar() {
       <span className={output?.replayBufferActive ? "text-mon" : ""}>
         REPLAY {output?.replayBufferActive ? "ON" : "OFF"} {(output?.highlightSeconds ?? 0).toFixed(1)} / {config.replay_buffer_seconds} s
       </span>
+      {renderer && (
+        <span title={[renderer.adapterName, renderer.fallbackReason].filter(Boolean).join(" · ") || renderer.backend}
+          className={`rounded border border-line-strong px-1.5 font-semibold ${renderer.backend === "wgpu" ? "text-rcd" : renderer.fallbackReason ? "text-warn" : "text-muted"}`}>
+          {renderer.backend === "wgpu" ? "GPU" : "CPU"}
+        </span>
+      )}
       <span className="ml-auto" title="出力設定">
         出力 <span className="text-ink">{encoder}</span>{" "}
         <span>{config.fps} fps · {config.video_bitrate_kbps} kbps</span>

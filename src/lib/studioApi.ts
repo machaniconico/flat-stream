@@ -38,6 +38,8 @@ import type {
   Slide,
   SnapResult,
   SubtitleEntry,
+  RendererPreference,
+  RendererStatus,
   SystemCapabilities,
   VirtualCameraCapability,
   TopicItem,
@@ -129,6 +131,7 @@ export interface StudioApi {
   startStreaming(url: string | null): Promise<OutputStats>;
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
+  selectRendererBackend?(preference: RendererPreference): Promise<RendererStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
   runPreflightCheck(streamUrl?: string): Promise<PreflightReport>;
   connectChat(config: ChatConnectConfig): Promise<ChatStatus>;
@@ -239,6 +242,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     startStreaming: (url) => invoke("start_streaming", { url }),
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),
+    selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
     runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),
     connectChat: (config) => invoke("connect_chat", { config }),

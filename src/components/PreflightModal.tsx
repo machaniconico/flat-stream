@@ -2,6 +2,7 @@ import { CircleAlert, CircleCheck, CircleX } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import type { PreflightReport, PreflightSeverity } from "../lib/types";
 import { flushWrites, useStudio } from "../store/studio";
+import { EngineSummary } from "./EngineSummary";
 import { Modal } from "./ui";
 
 const status = {
@@ -84,6 +85,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
         ) : <span className="text-rec">診断を実行できませんでした。再診断してください。</span>}
       </div>
 
+      <EngineSummary compact />
       {report && (
         <ul aria-label="診断項目" className="mt-2 divide-y divide-line">
           {report.checks.map((check) => (

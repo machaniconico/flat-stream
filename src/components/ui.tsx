@@ -174,6 +174,7 @@ export function NumberField({
 }
 
 export function Slider({
+  prefix,
   label,
   value,
   min,
@@ -182,6 +183,7 @@ export function Slider({
   display,
   onChange,
 }: {
+  prefix?: string;
   label: string;
   value: number;
   min: number;
@@ -194,14 +196,15 @@ export function Slider({
   return (
     <div>
       <div className="flex items-baseline justify-between">
-        <label className="label" htmlFor={id}>
-          {label}
-        </label>
+        <span className="label">
+          {prefix && `${prefix} `}<label htmlFor={id}>{label}</label>
+        </span>
         <span className="num text-[11px] text-muted">{display}</span>
       </div>
       <input
         id={id}
         type="range"
+        aria-label={prefix ? `${prefix} ${label}` : undefined}
         min={min}
         max={max}
         step={step}

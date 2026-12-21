@@ -42,6 +42,7 @@ import type {
   Project,
   Rect,
   Slide,
+  RendererPreference,
   SystemCapabilities,
   VirtualCameraCapability,
   UpdateCheckResult, UpdateInstallPlan,
@@ -98,6 +99,8 @@ export interface StudioState {
   updateAutoHighlight(patch: Partial<DirectorConfig["auto_highlight"]>): void;
   output: OutputStatus | null;
   recordingPath: string | null;
+  rendererPreference: RendererPreference;
+  selectRendererBackend(preference: RendererPreference): Promise<void>;
   capabilities: SystemCapabilities | null;
   cameraCapability: VirtualCameraCapability | null;
   meters: AudioMeters | null;
@@ -119,6 +122,7 @@ export interface StudioState {
   videoTargets: VideoCaptureTarget[];
   audioTargets: AudioCaptureTarget[];
   pending: {
+    renderer: boolean;
     update: boolean;
     virtualCamera: boolean;
     studio: boolean;
@@ -287,6 +291,7 @@ const initialData = () => ({
   keystroke: null,
   output: null,
   recordingPath: null,
+  rendererPreference: "auto" as RendererPreference,
   capabilities: null,
   cameraCapability: null,
   meters: null,
@@ -302,6 +307,7 @@ const initialData = () => ({
   videoTargets: [] as VideoCaptureTarget[],
   audioTargets: [] as AudioCaptureTarget[],
   pending: {
+    renderer: false,
     update: false,
     virtualCamera: false,
     studio: false,
@@ -913,6 +919,33 @@ export const useStudio = create<StudioState>()((set, get) => {
         .catch((error) => notify("error", `環境情報の取得に失敗しました: ${String(error)}`));
       // どれも失敗は内部で処理するので、起動は止まらない
       await Promise.all([get().refreshChat(), get().refreshWhisper(), get().refreshAudioTargets(), get().refreshVideoTargets()]);
+    },
+
+    async selectRendererBackend(preference) {
+      const { pending, output, capabilities } = get();
+      const select = api().selectRendererBackend;
+      if (pending.renderer) return;
+      if (!select || !capabilities) {
+        notify("error", "レンダラーを変更できません。環境情報を確認してください。");
+        return;
+      }
+      if (isOnAir(output)) {
+        notify("error", "レンダラーを変更するには出力を停止してください。");
+        return;
+      }
+      setPending("renderer", true);
+      try {
+        const renderer = await enqueue(() => select(preference));
+        set((state) => ({
+          rendererPreference: preference,
+          capabilities: state.capabilities && { ...state.capabilities, renderer },
+        }));
+        notify("success", renderer.backend === "wgpu" ? "GPU で合成しています" : "CPU で合成しています");
+      } catch (error) {
+        notify("error", `レンダラーの変更に失敗しました: ${String(error)}`);
+      } finally {
+        setPending("renderer", false);
+      }
     },
 
     setTab: (tab) => set({ tab }),

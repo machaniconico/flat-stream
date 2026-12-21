@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { EngineSummary } from "./EngineSummary";
+import type { RendererPreference } from "../lib/types";
 import { encoderPresets } from "../lib/encoderPresets";
 import type { OptimizeGoal, OutputOptimization } from "../lib/types";
 import { localSettings } from "../lib/localSettings";
@@ -37,9 +39,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [config, setConfig] = useState(() => useStudio.getState().project.output);
   const [auto, setAuto] = useState(() => useStudio.getState().project.dual_canvas.auto_reframe);
   const [error, setError] = useState<string | null>(null);
-  const busy = useStudio((s) => s.pending.project);
+  const switching = useStudio((s) => s.pending.renderer);
+  const busy = useStudio((s) => s.pending.project || s.pending.renderer);
+  const preference = useStudio((s) => s.rendererPreference);
+  const canSelect = useStudio((s) => !!s.api.selectRendererBackend);
   const active = useStudio((s) => isOnAir(s.output));
   const capabilities = useStudio((s) => s.capabilities);
+  const renderer = capabilities?.renderer;
   const encodersFor = (codec: VideoCodec) => capabilities?.encodersByCodec?.[codec]
     ?? (codec === "h264" ? capabilities?.availableEncoders : capabilities?.availableEncoders.filter((k) => k === "x264"));
   const size = `${config.width}x${config.height}`;
@@ -182,6 +188,31 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               {Array.from(new Set([24, 30, 60, config.fps])).map((v) => <option key={v}>{v}</option>)}
             </select>
           </label>
+          <div className="col-span-2 space-y-1.5 border-t border-line pt-3 text-xs">
+            <label className="label">レンダラーバックエンド
+              <select className="field disabled:opacity-50" value={preference}
+                disabled={!canSelect || !capabilities} aria-describedby="renderer-status"
+                onChange={async (event) => {
+                  const field = event.currentTarget;
+                  await useStudio.getState().selectRendererBackend(field.value as RendererPreference);
+                  if (document.activeElement === document.body) field.focus();
+                }}>
+                <option value="auto">自動 (Auto)</option>
+                <option value="gpu">GPU (wgpu)</option>
+                <option value="software">ソフトウェア (CPU)</option>
+              </select>
+            </label>
+            <div id="renderer-status" aria-live="polite" className="wrap-anywhere text-muted">
+              {switching ? "切替中…" : renderer ? (
+                <>
+                  稼働中　<span className="font-semibold text-ink">{renderer.backend === "wgpu" ? "GPU (wgpu)" : "CPU (software)"}</span>
+                  {renderer.adapterName && <span> · {renderer.adapterName}</span>}
+                  {renderer.fallbackReason && <p className="text-warn">{renderer.fallbackReason}</p>}
+                </>
+              ) : "稼働状態は未確認です。"}
+              <p>{canSelect ? "選択するとすぐに反映されます。キャンセルしても元に戻りません。" : "この環境では切り替えられません。"}</p>
+            </div>
+          </div>
         </>}
         {tab === "リプレイ" && <>
           <NumberField label="リプレイ保存時間 (秒)" value={config.replay_buffer_seconds} min={5} max={300}
@@ -199,7 +230,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       <div className="flex justify-end gap-2 border-t border-line pt-3">
         <button className="btn" disabled={busy} onClick={onClose}>{tab === "診断・最適化" ? "閉じる" : "キャンセル"}</button>
         {tab !== "診断・最適化" && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
-          {busy ? "保存中…" : "設定を保存"}
+          {switching ? "切替中…" : busy ? "保存中…" : "設定を保存"}
         </button>}
       </div>
     </Modal>
@@ -287,6 +318,7 @@ function OptimizationPanel({ active, apply }: {
         {applied && <p role="status" className="text-select">おすすめ設定を適用しました。</p>}
       </>}
       {error && <p role="alert" className="text-rec">{error}</p>}
+      <EngineSummary />
       {active && <p className="text-warn">適用するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
     </section>
   );
