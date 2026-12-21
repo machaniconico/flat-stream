@@ -81,7 +81,7 @@ impl BackendPreference {
             .as_str()
         {
             "software" => Self::ForceSoftware,
-            "wgpu" => Self::PreferWgpu,
+            "wgpu" | "gpu" => Self::PreferWgpu,
             _ => Self::Auto,
         }
     }
@@ -92,6 +92,7 @@ impl BackendPreference {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RendererInfo {
+    pub preference: BackendPreference,
     pub kind: RendererBackendKind,
     pub adapter: Option<GpuAdapterInfo>,
     pub fallback_reason: Option<String>,
@@ -232,23 +233,24 @@ impl CompositorRenderer {
                     {
                         format!("software adapter: {}", adapter.name)
                     } else {
-                        return Self::with_gpu_backend(Box::new(gpu), adapter, style);
+                        return Self::build(style, preference, Ok((Box::new(gpu), adapter)));
                     }
                 }
                 Err(e) => e.to_string(),
             }
         };
-        Self::build(style, Err(reason))
+        Self::build(style, preference, Err(reason))
     }
     pub fn with_gpu_backend(
         gpu: Box<dyn CanvasRenderer>,
         adapter: GpuAdapterInfo,
         style: RenderStyle,
     ) -> Self {
-        Self::build(style, Ok((gpu, adapter)))
+        Self::build(style, BackendPreference::PreferWgpu, Ok((gpu, adapter)))
     }
     fn build(
         style: RenderStyle,
+        preference: BackendPreference,
         backend: Result<(Box<dyn CanvasRenderer>, GpuAdapterInfo), String>,
     ) -> Self {
         let (kind, gpu, adapter, fallback_reason) = match backend {
@@ -256,6 +258,7 @@ impl CompositorRenderer {
             Err(reason) => (RendererBackendKind::Software, None, None, Some(reason)),
         };
         let info = RendererInfo {
+            preference,
             kind,
             adapter,
             fallback_reason,

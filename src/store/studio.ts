@@ -142,7 +142,7 @@ export interface StudioState {
   notify(tone: Toast["tone"], message: string, action?: Toast["action"]): void;
   dismissToast(id: number): void;
 
-  applyPreset(preset: PresetKind): Promise<void>;
+  applyPreset(preset: PresetKind): Promise<boolean>;
   exportJson(): Promise<string | null>;
   importObsCollection(json: string, success?: Pick<Toast, "message" | "action">): Promise<ObsImportReport>;
   importJson(json: string, success?: Pick<Toast, "message" | "action">): Promise<string | null>;
@@ -915,7 +915,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       void refreshCameraCapability();
       api()
         .getSystemCapabilities()
-        .then((capabilities) => set({ capabilities }))
+        .then((capabilities) => set({ capabilities, rendererPreference: capabilities.renderer?.preference ?? "auto" }))
         .catch((error) => notify("error", `環境情報の取得に失敗しました: ${String(error)}`));
       // どれも失敗は内部で処理するので、起動は止まらない
       await Promise.all([get().refreshChat(), get().refreshWhisper(), get().refreshAudioTargets(), get().refreshVideoTargets()]);
@@ -937,10 +937,14 @@ export const useStudio = create<StudioState>()((set, get) => {
       try {
         const renderer = await enqueue(() => select(preference));
         set((state) => ({
-          rendererPreference: preference,
+          rendererPreference: renderer.preference ?? preference,
           capabilities: state.capabilities && { ...state.capabilities, renderer },
         }));
-        notify("success", renderer.backend === "wgpu" ? "GPU で合成しています" : "CPU で合成しています");
+        if (preference === "gpu" && renderer.backend === "software") {
+          notify("info", `GPU を利用できないため CPU で合成しています。理由: ${renderer.fallbackReason || "不明"}`);
+        } else {
+          notify("success", renderer.backend === "wgpu" ? "GPU で合成しています" : "CPU で合成しています");
+        }
       } catch (error) {
         notify("error", `レンダラーの変更に失敗しました: ${String(error)}`);
       } finally {
@@ -955,13 +959,13 @@ export const useStudio = create<StudioState>()((set, get) => {
     async applyPreset(preset) {
       if (isOnAir(get().output)) {
         notify("error", "録画・配信・仮想カメラ・リプレイを停止してからプリセットを切り替えてください");
-        return;
+        return false;
       }
       setPending("project", true);
       const previous = await get().exportJson();
       const project = await switchProject(() => api().applyPreset(preset), "プリセットの適用に失敗しました");
       setPending("project", false);
-      if (!project) return;
+      if (!project) return false;
       await loadProject(project);
       if (previous !== null) {
         notify("info", "プリセットを切り替えました", {
@@ -973,6 +977,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           },
         });
       }
+      return true;
     },
 
     async exportJson() {

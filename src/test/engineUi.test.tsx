@@ -13,7 +13,7 @@ import { resetStudio, useStudio } from "../store/studio";
 
 const state = useStudio.getState;
 const gpu: RendererStatus = {
-  backend: "wgpu", adapterName: "Studio GPU", adapterBackend: "vulkan",
+  preference: "gpu", backend: "wgpu", adapterName: "Studio GPU", adapterBackend: "vulkan",
   deviceType: "discrete", fallbackReason: null, gpuErrorCount: 0,
 };
 
@@ -62,8 +62,19 @@ it("出力中は映像設定とストアの両方で切替を止める", async (
   render(<SettingsModal onClose={vi.fn()} />);
   fireEvent.click(screen.getByRole("button", { name: "映像" }));
   expect(screen.getByLabelText("レンダラーバックエンド")).toBeDisabled();
+  expect(screen.getByLabelText("レンダラーバックエンド")).toHaveAccessibleDescription(/停止してください/);
   await state().selectRendererBackend("gpu");
   expect(select).not.toHaveBeenCalled();
+});
+
+it("エンジンの応答に希望がなければ送信した希望を保持する", async () => {
+  const { preference, ...renderer } = gpu;
+  const invoke = vi.fn().mockResolvedValue(renderer);
+  vi.spyOn(state().api, "selectRendererBackend")
+    .mockImplementation(createTauriApi(invoke).selectRendererBackend!);
+  await state().selectRendererBackend(preference);
+  expect(state().rendererPreference).toBe(preference);
+  expect(state().capabilities?.renderer).toEqual(renderer);
 });
 
 it("設定と配信前診断で基盤の可否を共有し、診断は6項目のまま", async () => {
@@ -77,6 +88,7 @@ it("設定と配信前診断で基盤の可否を共有し、診断は6項目の
   render(<PreflightModal onClose={vi.fn()} />);
   expect(summary().getByText("GPU 合成")).toBeVisible();
   expect(summary().getAllByText("利用不可")).toHaveLength(2);
+  expect(summary().getAllByText(/デスクトップ版/)).toHaveLength(2);
   expect(await screen.findAllByRole("listitem")).toHaveLength(6);
 });
 
@@ -88,13 +100,19 @@ it.each(["pipewire:42", "wasapi:42"])("%s の分離可否と AI ノイズ抑制�
   } });
   const view = render(<AudioMatrix />);
   expect(screen.getByText("アプリ別音声分離（ネイティブ）")).toBeVisible();
-  expect(screen.getByText(/フォールバック時/)).toBeVisible();
+  expect(screen.getByText(spec.startsWith("wasapi:")
+    ? "フォールバック時は PC 全体の再生音が入るか、利用できない環境では無音になります。"
+    : "フォールバック時は PC 全体の再生音が入ります。")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "詳細 DSP / 同期" }));
   expect(screen.getByRole("slider", { name: "AI ノイズ抑制" })).toBeVisible();
   view.unmount();
   useStudio.setState({ capabilities });
   render(<AudioMatrix />);
-  expect(screen.getByText(/このアプリだけではなく/)).toBeVisible();
+  if (spec.startsWith("wasapi:")) {
+    expect(screen.getByText("この環境ではアプリ別に分離できません。PC 全体の再生音が入るか、利用できない環境では無音になります。")).toBeVisible();
+  } else {
+    expect(screen.getByText(/このアプリだけではなく/)).toBeVisible();
+  }
 });
 
 it("コックピットを絞り込んでも字幕の下書きを保持する", async () => {
@@ -117,4 +135,30 @@ it("コックピットを絞り込んでも字幕の下書きを保持する", a
   expect(screen.getByText("解説・AI ディレクター")).toBeVisible();
   await select("すべて");
   expect(screen.getByLabelText("原文")).toHaveValue("下書き");
+});
+
+it("起動時に CPU 稼働中でも GPU の希望を反映する", async () => {
+  const api = createBrowserApi();
+  await api.selectRendererBackend!("gpu");
+  await resetStudio(api);
+  render(<SettingsModal onClose={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "映像" }));
+  expect(screen.getByLabelText("レンダラーバックエンド")).toHaveValue("gpu");
+  expect(screen.getByText("CPU (software)")).toBeVisible();
+});
+
+it("GPU を選んで CPU に切り替わった理由を info で通知する", async () => {
+  await state().selectRendererBackend("gpu");
+  expect(state().toasts.at(-1)).toMatchObject({ tone: "info", message: expect.stringMatching(/CPU.*デモ/) });
+  render(<PreflightModal onClose={vi.fn()} />);
+  expect(within(screen.getByRole("region", { name: "エンジン基盤" })).getByText(/デモ/)).toBeVisible();
+  await screen.findAllByRole("listitem");
+});
+
+it("PulseAudio のアプリ入力では PC 全体の再生音について警告する", () => {
+  const { project } = state();
+  const source = { ...project.audio_sources[0]!, kind: "application" as const, device_spec: "pulse:sink-input:42" };
+  useStudio.setState({ project: { ...project, audio_sources: [source] } });
+  render(<AudioMatrix />);
+  expect(screen.getByText(/PC 全体の再生音が入ります/)).toBeVisible();
 });

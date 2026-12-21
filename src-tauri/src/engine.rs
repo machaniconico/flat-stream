@@ -189,6 +189,7 @@ impl Default for StudioEngine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererStatus {
+    pub preference: String,
     pub backend: String,
     pub adapter_name: Option<String>,
     pub adapter_backend: Option<String>,
@@ -201,6 +202,11 @@ impl From<RendererInfo> for RendererStatus {
     fn from(info: RendererInfo) -> Self {
         let adapter = info.adapter;
         Self {
+            preference: match info.preference {
+                BackendPreference::Auto => "auto",
+                BackendPreference::PreferWgpu => "gpu",
+                BackendPreference::ForceSoftware => "software",
+            }.into(),
             backend: info.kind.as_str().into(),
             adapter_name: adapter.as_ref().map(|a| a.name.clone()),
             adapter_backend: adapter.as_ref().map(|a| a.backend.clone()),

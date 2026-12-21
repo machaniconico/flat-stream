@@ -1,22 +1,17 @@
-import { RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
+import { Sparkles, RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
 import { clipPath } from "../lib/clipBuffer";
 import { formatClock } from "../lib/format";
-import type { PresetKind } from "../lib/types";
+import { PRESETS } from "../lib/studioPresets";
+import { OnboardingModal } from "./OnboardingModal";
 import { isOnAir, useStudio, type ViewMode } from "../store/studio";
 import { ExportModal, ImportModal, StreamModal } from "./Modals";
 import { PreflightModal } from "./PreflightModal";
 import { SettingsModal } from "./SettingsModal";
 import { UpdateModal } from "./UpdateModal";
 import { Segmented } from "./ui";
-
-const PRESETS: { value: PresetKind; label: string; name: string }[] = [
-  { value: "game_stream", label: "ゲーム配信", name: "Game Stream" },
-  { value: "talk_camera", label: "雑談・カメラ", name: "Talk Camera" },
-  { value: "tech_presentation", label: "技術解説", name: "Tech Presentation" },
-];
 
 const VIEWS: { value: ViewMode; label: string }[] = [
   { value: "landscape", label: "横 16:9" },
@@ -39,7 +34,7 @@ export function TopBar() {
   const update = useStudio((s) => s.updateCheck);
   const updateDescription = useId();
   const available = update?.status === "updateAvailable";
-  const [modal, setModal] = useState<"update" | "collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
+  const [modal, setModal] = useState<"onboarding" | "update" | "collections" | "settings" | "export" | "import" | "stream" | "preflight" | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
   const recording = output?.recording.live ?? false;
   const targets = output?.streamTargets ?? [];
@@ -124,6 +119,10 @@ export function TopBar() {
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-2 max-[1600px]:w-full max-[1600px]:border-t max-[1600px]:border-line max-[1600px]:pt-1.5">
         <div role="group" aria-label="プロジェクト操作" className="flex gap-1">
+          <button type="button" className="btn btn-icon btn-quiet" aria-label="クイックセットアップ"
+            title="クイックセットアップ" aria-haspopup="dialog" onClick={() => setModal("onboarding")}>
+            <Sparkles size={15} aria-hidden="true" />
+          </button>
           {hasUpdater && (
             <button
               type="button"
@@ -238,6 +237,7 @@ export function TopBar() {
         </div>
       </div>
 
+      {modal === "onboarding" && <OnboardingModal onClose={() => setModal(null)} />}
       {modal === "update" && <UpdateModal onClose={() => setModal(null)} />}
       {modal === "collections" && <CollectionsModal onClose={() => setModal(null)} />}
       {modal === "settings" && <SettingsModal onClose={() => setModal(null)} />}

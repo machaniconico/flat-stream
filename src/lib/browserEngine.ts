@@ -377,6 +377,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   const demoFallback = "ブラウザのデモでは GPU 合成を利用できません。";
   const renderer: RendererStatus = {
+    preference: "auto",
     backend: "software", adapterName: null, adapterBackend: null, deviceType: null,
     fallbackReason: demoFallback, gpuErrorCount: 0,
   };
@@ -1075,6 +1076,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     selectRendererBackend: (preference) => call(() => {
       requireIdle();
+      renderer.preference = preference;
       renderer.fallbackReason = preference === "software" ? null : demoFallback;
       return { ...renderer };
     }),

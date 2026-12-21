@@ -61,7 +61,9 @@ function InputBinding({ source }: { source: AudioSourceConfig }) {
   const nativeAudio = useStudio((s) => s.capabilities?.nativeAudio);
   const appStream = source.kind === "application" && /^(pipewire:|wasapi:)/.test(spec);
   const isolated = appStream && nativeAudio?.available && nativeAudio.perApp;
-  const desktopMix = appStream || (source.kind === "application" && spec.startsWith("pulse:sink-input:"));
+  const wasapi = appStream && spec.startsWith("wasapi:");
+  const wasapiFallback = "PC 全体の再生音が入るか、利用できない環境では無音になります。";
+  const desktopMix = source.kind === "application" && /^(pipewire:|pulse:sink-input:)/.test(spec);
   const missing = spec !== "" && !targets.some((target) => target.deviceSpec === spec);
   return (
     <>
@@ -91,10 +93,14 @@ function InputBinding({ source }: { source: AudioSourceConfig }) {
       {isolated ? (
         <p className="-mt-1 mb-2 text-xs text-muted">
           <span className="block text-rcd">アプリ別音声分離（ネイティブ）</span>
-          フォールバック時は PC 全体の音声をミックスします。
+          {wasapi ? `フォールバック時は ${wasapiFallback}` : "フォールバック時は PC 全体の再生音が入ります。"}
+        </p>
+      ) : wasapi ? (
+        <p className="-mt-1 mb-2 text-xs text-warn">
+          この環境ではアプリ別に分離できません。{wasapiFallback}
         </p>
       ) : desktopMix && (
-        <p className="-mt-1 mb-2 text-[11px] text-warn">
+        <p className="-mt-1 mb-2 text-xs text-warn">
           このアプリだけではなく、PC 全体の再生音が入ります。
         </p>
       )}

@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { EngineSummary } from "./EngineSummary";
-import type { RendererPreference } from "../lib/types";
 import { encoderPresets } from "../lib/encoderPresets";
-import type { OptimizeGoal, OutputOptimization } from "../lib/types";
 import { localSettings } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
 import { audioLabels, codecError, videoLabels } from "../lib/codecs";
-import { VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
+import { type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
 import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
@@ -30,6 +28,17 @@ function setOutputConfig(config: OutputConfig, auto?: boolean) {
     landscape: { ...dual_canvas.landscape, ...(resized && { width, height }), fps },
     portrait: { ...dual_canvas.portrait, ...(resized && { width: height, height: width }), fps },
   });
+}
+
+async function applyRecommendation(recommended: OutputConfig, patch?: (changes: Partial<OutputConfig>) => void) {
+  const { output, project } = useStudio.getState();
+  if (isOnAir(output)) return "出力を停止してから適用してください。";
+  const { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs } = recommended;
+  const changes = { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs };
+  // 未保存の録画先などは下書きにだけ残し、診断対象の項目だけを保存する。
+  const failure = await setOutputConfig({ ...project.output, ...changes });
+  if (!failure) patch?.(changes);
+  return failure;
 }
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
@@ -56,16 +65,6 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const changeFormat = (record_format: RecordFormat) => {
     const stem = config.record_path.replace(/\.[^./\\]+$/, "");
     patch({ record_format, record_path: stem ? `${stem}.${record_format}` : "" });
-  };
-  const applyRecommendation = async (recommended: OutputConfig) => {
-    const { output, project } = useStudio.getState();
-    if (isOnAir(output)) return "出力を停止してから適用してください。";
-    const { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs } = recommended;
-    const changes = { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs };
-    // 未保存の録画先などは下書きにだけ残し、診断対象の項目だけを保存する。
-    const failure = await setOutputConfig({ ...project.output, ...changes });
-    if (!failure) patch(changes);
-    return failure;
   };
   const video = config.video_codec ?? "h264";
   const audio = config.audio_codec ?? "aac";
@@ -103,7 +102,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     <Modal title="設定" onClose={() => !busy && onClose()}>
       <div className="[&_.seg]:flex-wrap"><Segmented label="設定カテゴリ" value={tab} onChange={setTab} focusFirst
         options={sections.map((value) => ({ value, label: value }))} /></div>
-      {tab === "診断・最適化" ? <OptimizationPanel active={active} apply={applyRecommendation} />
+      {tab === "診断・最適化" ? <OptimizationPanel active={active} patch={patch} />
         : tab === "外部連携" ? <ObsWebsocketSettings /> : <>
       <fieldset disabled={active || busy} className="my-4 grid min-h-48 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
@@ -191,7 +190,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <div className="col-span-2 space-y-1.5 border-t border-line pt-3 text-xs">
             <label className="label">レンダラーバックエンド
               <select className="field disabled:opacity-50" value={preference}
-                disabled={!canSelect || !capabilities} aria-describedby="renderer-status"
+                disabled={!canSelect || !capabilities} aria-describedby={active ? "renderer-status output-lock" : "renderer-status"}
                 onChange={async (event) => {
                   const field = event.currentTarget;
                   await useStudio.getState().selectRendererBackend(field.value as RendererPreference);
@@ -207,7 +206,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 <>
                   稼働中　<span className="font-semibold text-ink">{renderer.backend === "wgpu" ? "GPU (wgpu)" : "CPU (software)"}</span>
                   {renderer.adapterName && <span> · {renderer.adapterName}</span>}
-                  {renderer.fallbackReason && <p className="text-warn">{renderer.fallbackReason}</p>}
+                  {renderer.fallbackReason && <p className="text-xs text-warn">{renderer.fallbackReason}</p>}
                 </>
               ) : "稼働状態は未確認です。"}
               <p>{canSelect ? "選択するとすぐに反映されます。キャンセルしても元に戻りません。" : "この環境では切り替えられません。"}</p>
@@ -224,7 +223,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           デュアルキャンバスの自動リフレーム
         </label>}
       </fieldset>
-      {active && <p className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
+      {active && <p id="output-lock" className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
       </>}
       {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3">
@@ -237,13 +236,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-function OptimizationPanel({ active, apply }: {
+export function OptimizationPanel({ active, patch, fixedGoal }: {
+  fixedGoal?: OptimizeGoal;
   active: boolean;
-  apply: (value: OutputConfig) => Promise<string | null>;
+  patch?: (changes: Partial<OutputConfig>) => void;
 }) {
   const api = useStudio((s) => s.api);
   const busy = useStudio((s) => s.pending.project);
-  const [goal, setGoal] = useState<OptimizeGoal>("auto");
+  const [goal, setGoal] = useState<OptimizeGoal>(fixedGoal ?? "auto");
   const [result, setResult] = useState<OutputOptimization>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -266,7 +266,7 @@ function OptimizationPanel({ active, apply }: {
   return (
     <section aria-label="診断・最適化" className="my-4 grid gap-3 text-xs leading-relaxed">
       <div className="flex flex-wrap items-end gap-2">
-        <label className="label min-w-36 flex-1">配信用途
+        {!fixedGoal && <label className="label min-w-36 flex-1">配信用途
           <select className="field" value={goal} disabled={pending || busy} onChange={(event) => {
             const next = event.target.value as OptimizeGoal;
             setGoal(next);
@@ -279,7 +279,7 @@ function OptimizationPanel({ active, apply }: {
             <option value="quality_2k">2K 高画質</option>
             <option value="quality_4k">4K 超高画質</option>
           </select>
-        </label>
+        </label>}
         <button className="btn mb-[3px]" disabled={pending || busy} onClick={() => void diagnose(goal)}>
           {pending ? "診断中…" : "PC スペックを診断"}
         </button>
@@ -304,6 +304,7 @@ function OptimizationPanel({ active, apply }: {
         <div aria-live="polite" className="grid gap-1">
           <h3 className="font-semibold">推奨設定</h3>
           <p className="num text-sm font-semibold">{result.summary}</p>
+          <p>エンコーダー　{config.encoder === "auto" ? "自動" : config.encoder}</p>
           <p>{config.encoder_preset} ・ {encoderPresets[config.encoder_preset]}</p>
           <p className="text-muted">音声 {config.audio_bitrate_kbps} kbps ・ キーフレーム間隔 {config.keyframe_interval_secs} 秒</p>
           {result.reasons.map((reason) => <p key={reason}>{reason}</p>)}
@@ -311,15 +312,15 @@ function OptimizationPanel({ active, apply }: {
         </div>
         <button className="btn btn-primary" disabled={active || busy || applied} onClick={async () => {
           setError("");
-          const failure = await apply(config);
+          const failure = await applyRecommendation(config, patch);
           if (failure) setError(failure);
           else setApplied(true);
         }}>おすすめ設定を自動適用</button>
         {applied && <p role="status" className="text-select">おすすめ設定を適用しました。</p>}
       </>}
       {error && <p role="alert" className="text-rec">{error}</p>}
-      <EngineSummary />
-      {active && <p className="text-warn">適用するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
+      {!fixedGoal && <EngineSummary />}
+      {!fixedGoal && active && <p className="text-warn">適用するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
     </section>
   );
 }

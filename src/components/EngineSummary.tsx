@@ -27,13 +27,13 @@ export function EngineSummary({ compact = false }: { compact?: boolean }) {
       <h3 className="heading mb-1">エンジン基盤</h3>
       <dl className={compact ? "flex flex-wrap gap-x-4 gap-y-1" : "grid gap-1.5"}>
         {rows.map(({ label, available, reason, status }) => (
-          <div key={label} className={compact ? "flex gap-1" : "grid grid-cols-[9rem_1fr] gap-2"}>
+          <div key={label} className={compact ? "flex min-w-0 gap-1 [&_dt]:shrink-0" : "grid grid-cols-[9rem_1fr] gap-2"}>
             <dt className="text-muted">{label}</dt>
             <dd className="wrap-anywhere" title={reason ?? undefined}>
               <span className={available ? "text-rcd" : "text-muted"}>
                 {available === undefined ? "未確認" : status ?? (available ? "利用可" : "利用不可")}
               </span>
-              {!compact && reason && <span className="ml-2 text-muted">{reason}</span>}
+              {reason && <span className={compact ? "block text-muted" : "ml-2 text-muted"}>{reason}</span>}
             </dd>
           </div>
         ))}

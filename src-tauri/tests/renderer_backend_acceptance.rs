@@ -41,6 +41,7 @@ fn system_capabilities_exposes_renderer_without_breaking_keys() {
     assert_eq!(
         keys,
         BTreeSet::from([
+            "preference",
             "backend",
             "adapterName",
             "adapterBackend",
@@ -66,4 +67,20 @@ fn select_renderer_backend_is_safe_on_any_machine() {
 
     let forced = engine.select_renderer_backend(BackendPreference::ForceSoftware);
     assert_eq!(forced.backend, "software");
+}
+
+#[test]
+fn startup_preference_survives_backend_selection_and_serialization() {
+    let engine = StudioEngine::new();
+    for (env, expected) in [
+        (None, "auto"),
+        (Some("WGPU"), "gpu"),
+        (Some("gpu"), "gpu"),
+        (Some("software"), "software"),
+    ] {
+        engine.select_renderer_backend(BackendPreference::from_env_value(env));
+        let status = engine.renderer_info();
+        assert_eq!(status.preference, expected);
+        assert_eq!(serde_json::to_value(status).unwrap()["preference"], expected);
+    }
 }
