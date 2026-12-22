@@ -10,7 +10,109 @@ use flat_core::{
 use flat_output::{FfmpegConfig, FfmpegOutput, OutputError, OutputStats, StreamUrl};
 use flat_render::Frame;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{
+    cell::Cell,
+    sync::{Arc, Once},
+    thread::{self, JoinHandle},
+    time::Instant,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectPolicy {
+    pub enabled: bool,
+    pub initial_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub max_attempts: u32,
+    pub stable_after_ms: u64,
+}
+
+impl Default for ReconnectPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ..Self::disabled()
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            initial_delay_ms: 1_000,
+            max_delay_ms: 16_000,
+            max_attempts: 5,
+            stable_after_ms: 10_000,
+        }
+    }
+
+    /// One-based, deterministic exponential backoff.
+    pub fn delay_ms(&self, attempt: u32) -> Option<u64> {
+        if !self.enabled || attempt == 0 || attempt > self.max_attempts {
+            return None;
+        }
+        let factor = 1u64.checked_shl(attempt - 1).unwrap_or(u64::MAX);
+        Some(
+            self.initial_delay_ms
+                .saturating_mul(factor)
+                .min(self.max_delay_ms),
+        )
+    }
+}
+
+/// Called under the scene lock. Implementations must never block or call the engine.
+pub trait ReconnectClock: Send + Sync + 'static {
+    fn now_ms(&self) -> u64;
+}
+
+pub struct SystemReconnectClock(Instant);
+
+impl SystemReconnectClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Default for SystemReconnectClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectClock for SystemReconnectClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+}
+
+#[derive(Clone)]
+pub struct StreamResilience {
+    pub policy: ReconnectPolicy,
+    pub clock: Arc<dyn ReconnectClock>,
+}
+
+impl Default for StreamResilience {
+    fn default() -> Self {
+        Self::new(
+            ReconnectPolicy::default(),
+            Arc::new(SystemReconnectClock::new()),
+        )
+    }
+}
+
+impl StreamResilience {
+    pub fn new(policy: ReconnectPolicy, clock: Arc<dyn ReconnectClock>) -> Self {
+        Self { policy, clock }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            policy: ReconnectPolicy::disabled(),
+            ..Self::default()
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -50,6 +152,9 @@ pub struct StreamTargetStatus {
     pub dropped_frames: u64,
     pub elapsed_ms: u64,
     pub last_error: Option<String>, // redact 済み
+    pub reconnecting: bool,
+    pub reconnect_attempts: u32,
+    pub next_retry_in_ms: Option<u64>,
 }
 
 #[doc(hidden)]
@@ -247,6 +352,9 @@ impl StreamTargetRequest {
                 dropped_frames: 0,
                 elapsed_ms: 0,
                 last_error: None,
+                reconnecting: false,
+                reconnect_attempts: 0,
+                next_retry_in_ms: None,
             },
         })
     }
@@ -272,7 +380,7 @@ pub(crate) struct StreamSink {
     pub dropped: u64,
     started: Option<Instant>,
     secrets: Vec<String>,
-    cleanup: Option<std::thread::JoinHandle<()>>,
+    cleanup: Option<JoinHandle<()>>,
 }
 impl StreamSink {
     pub fn start(
@@ -285,6 +393,9 @@ impl StreamSink {
             url.as_str().into(),
             key,
             url.path()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
                 .trim_start_matches('/')
                 .split_once('/')
                 .map_or("", |(_, tail)| tail)
@@ -303,15 +414,18 @@ impl StreamSink {
             ..Default::default()
         };
         match spawn(config, url) {
-            Ok(enc) => {
-                sink.stats = enc.stats();
-                sink.stats.live = true;
-                sink.started = Some(Instant::now());
-                sink.encoder = Some(enc);
-            }
+            Ok(enc) => sink.install(enc),
             Err(error) => sink.fail(diagnostic(error)),
         }
         sink
+    }
+    fn install(&mut self, enc: Box<dyn StreamEncoder>) {
+        self.stats = enc.stats();
+        self.stats.live = true;
+        self.started = Some(Instant::now());
+        self.encoder = Some(enc);
+        self.dropped = 0;
+        self.error = None;
     }
     pub fn contains_secret(&self, text: &str) -> bool {
         self.secrets.iter().any(|secret| text.contains(secret))
@@ -345,7 +459,7 @@ impl StreamSink {
         if let Some(enc) = self.encoder.take() {
             // Let siblings advance while a failed encoder drains. Explicit stop
             // joins this thread after releasing the scene lock.
-            self.cleanup = Some(std::thread::spawn(move || {
+            self.cleanup = Some(thread::spawn(move || {
                 let _ = enc.finish();
             }));
         }
@@ -374,15 +488,112 @@ impl StreamSink {
         self.secrets.clear();
     }
 }
+
+// The default panic hook prints the payload before join can discard it. Filter
+// only the spawner call on our dedicated thread, preserving the host hook elsewhere.
+fn respawn(
+    spawn: &StreamSpawner,
+    config: &FfmpegConfig,
+    url: &StreamUrl,
+) -> Result<Box<dyn StreamEncoder>, OutputError> {
+    thread_local! { static SPAWNING: Cell<bool> = const { Cell::new(false) }; }
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !SPAWNING.get() {
+                previous(info);
+            }
+        }));
+    });
+    SPAWNING.set(true);
+    let result = spawn(config, url);
+    SPAWNING.set(false);
+    result
+}
+
+enum RetryState {
+    Idle,
+    Waiting(u64),
+    Spawning(JoinHandle<Result<Box<dyn StreamEncoder>, OutputError>>),
+    Probation { since: u64, wrote: bool },
+}
+
+struct Retry {
+    config: FfmpegConfig,
+    url: StreamUrl,
+    spawn: Arc<StreamSpawner>,
+    resilience: StreamResilience,
+    state: RetryState,
+}
+
+impl Retry {
+    fn remaining(&self) -> Option<u64> {
+        match self.state {
+            RetryState::Waiting(deadline) => {
+                Some(deadline.saturating_sub(self.resilience.clock.now_ms()))
+            }
+            RetryState::Spawning(_) => Some(0),
+            _ => None,
+        }
+    }
+
+    fn schedule(&mut self, attempts: &mut u32) {
+        self.state = RetryState::Idle;
+        let Some(next) = attempts.checked_add(1) else {
+            return;
+        };
+        let Some(delay) = self.resilience.policy.delay_ms(next) else {
+            return;
+        };
+        *attempts = next;
+        self.state = RetryState::Waiting(self.resilience.clock.now_ms().saturating_add(delay));
+    }
+
+    fn check_stable(&mut self, attempts: &mut u32) {
+        if let RetryState::Probation { since, wrote: true } = self.state {
+            if self.resilience.clock.now_ms().saturating_sub(since)
+                >= self.resilience.policy.stable_after_ms
+            {
+                *attempts = 0;
+                self.state = RetryState::Idle;
+            }
+        }
+    }
+}
+
 pub(crate) struct Target {
     pub sink: StreamSink,
     info: StreamTargetStatus,
+    retry: Option<Retry>,
+    previous: OutputStats,
 }
+
 impl Target {
-    pub fn start(r: Resolved, spawn: &StreamSpawner) -> Self {
+    pub fn start(
+        r: Resolved,
+        spawn: &StreamSpawner,
+        retry: Option<(Arc<StreamSpawner>, StreamResilience)>,
+    ) -> Self {
+        let sink = StreamSink::start(&r.config, &r.url, r.key, spawn);
+        let retry = retry
+            .filter(|_| sink.live())
+            .map(|(spawn, resilience)| Retry {
+                config: r.config,
+                url: r.url,
+                spawn,
+                resilience,
+                state: RetryState::Idle,
+            });
+        let previous = OutputStats {
+            started_at_ms: sink.stats.started_at_ms,
+            ..OutputStats::default()
+        };
         Self {
-            sink: StreamSink::start(&r.config, &r.url, r.key, spawn),
+            sink,
             info: r.status,
+            retry,
+            previous,
         }
     }
     pub fn id(&self) -> &str {
@@ -391,33 +602,162 @@ impl Target {
     pub fn size(&self) -> (u32, u32) {
         (self.info.width, self.info.height)
     }
+    pub fn active(&self) -> bool {
+        self.sink.live()
+            || self.retry.as_ref().is_some_and(|r| {
+                matches!(r.state, RetryState::Waiting(_) | RetryState::Spawning(_))
+            })
+    }
+    pub fn write(&mut self, frame: &Frame, audio: &[f32]) {
+        self.sink.write(frame, audio);
+        if let Some(retry) = &mut self.retry {
+            if !self.sink.live() {
+                retry.schedule(&mut self.info.reconnect_attempts);
+            } else if let RetryState::Probation { wrote, .. } = &mut retry.state {
+                *wrote = true;
+                retry.check_stable(&mut self.info.reconnect_attempts);
+            }
+        }
+    }
+
+    // Render and mix failures are terminal even during probation.
+    pub fn fail(&mut self, msg: String) {
+        self.sink.fail(msg);
+        if let Some(retry) = &mut self.retry {
+            retry.state = RetryState::Idle;
+        }
+        self.info.reconnect_attempts = 0;
+    }
+
+    pub fn poll_retry(&mut self) {
+        let Some(retry) = &mut self.retry else { return };
+        let attempts = &mut self.info.reconnect_attempts;
+        match &retry.state {
+            RetryState::Idle => return,
+            RetryState::Probation { .. } => {
+                if self.sink.live() {
+                    retry.check_stable(attempts);
+                } else {
+                    retry.state = RetryState::Idle;
+                    *attempts = 0;
+                }
+                return;
+            }
+            RetryState::Waiting(deadline) => {
+                // Leave the cleanup handle with the sink until it has drained.
+                // A stop during this wait cancels the retry without spawning.
+                if retry.resilience.clock.now_ms() < *deadline
+                    || self.sink.cleanup.as_ref().is_some_and(|h| !h.is_finished())
+                {
+                    return;
+                }
+                if let Some(cleanup) = self.sink.cleanup.take() {
+                    let _ = cleanup.join();
+                }
+                let spawn = retry.spawn.clone();
+                let config = retry.config.clone();
+                let url = retry.url.clone();
+                match thread::Builder::new()
+                    .name("flat-stream-reconnect".into())
+                    .spawn(move || respawn(&*spawn, &config, &url))
+                {
+                    Ok(handle) => retry.state = RetryState::Spawning(handle),
+                    Err(source) => {
+                        self.sink.fail(diagnostic(OutputError::Io {
+                            stream: "reconnect",
+                            source,
+                        }));
+                        retry.schedule(attempts);
+                    }
+                }
+                return;
+            }
+            RetryState::Spawning(handle) if !handle.is_finished() => return,
+            RetryState::Spawning(_) => {}
+        }
+
+        let RetryState::Spawning(handle) = std::mem::replace(&mut retry.state, RetryState::Idle)
+        else {
+            unreachable!()
+        };
+        match handle.join().unwrap_or_else(|_| {
+            Err(OutputError::FfmpegFailed {
+                status: "panic".into(),
+                stderr: String::new(),
+            })
+        }) {
+            Ok(enc) => {
+                // Commit the frozen generation only once, on successful handover.
+                let frozen = self.sink.snapshot();
+                add_counts(&mut self.previous, &frozen);
+                self.previous.elapsed_ms += frozen.elapsed_ms;
+                self.sink.install(enc);
+                retry.state = RetryState::Probation {
+                    since: retry.resilience.clock.now_ms(),
+                    wrote: false,
+                };
+            }
+            Err(error) => {
+                self.sink.fail(diagnostic(error));
+                retry.schedule(attempts);
+            }
+        }
+    }
+
+    // Only after removing this target from the scene and releasing its lock.
+    pub fn finish(&mut self) {
+        if let Some(RetryState::Spawning(handle)) = self.retry.take().map(|r| r.state) {
+            if let Ok(Ok(orphan)) = handle.join() {
+                let _ = orphan.finish();
+            }
+        }
+        self.sink.finish();
+    }
+
+    fn snapshot(&self) -> OutputStats {
+        let mut stats = self.sink.snapshot();
+        add_counts(&mut stats, &self.previous);
+        stats.elapsed_ms += self.previous.elapsed_ms;
+        stats.started_at_ms = self.previous.started_at_ms;
+        stats.live = self.active();
+        stats
+    }
+
     pub fn status(&self) -> StreamTargetStatus {
-        let stats = self.sink.snapshot();
+        let stats = self.snapshot();
+        let next_retry_in_ms = self.retry.as_ref().and_then(Retry::remaining);
         StreamTargetStatus {
             live: self.sink.live(),
             frames_written: stats.video_frames,
             dropped_frames: stats.dropped_frames,
             elapsed_ms: stats.elapsed_ms,
             last_error: self.sink.error.clone(),
+            reconnecting: next_retry_in_ms.is_some(),
+            next_retry_in_ms,
             ..self.info.clone()
         }
     }
 }
+
+fn add_counts(sum: &mut OutputStats, s: &OutputStats) {
+    sum.video_frames += s.video_frames;
+    sum.dropped_frames += s.dropped_frames;
+    sum.audio_blocks += s.audio_blocks;
+    sum.video_bytes += s.video_bytes;
+    sum.audio_bytes += s.audio_bytes;
+    sum.bytes_written += s.bytes_written;
+}
+
 pub(crate) fn aggregate(targets: &[Target]) -> OutputStats {
     let mut sum = OutputStats::default();
     for (i, t) in targets.iter().enumerate() {
-        let s = t.sink.snapshot();
-        sum.live |= t.sink.live();
+        let s = t.snapshot();
+        sum.live |= s.live;
         if i == 0 || s.started_at_ms < sum.started_at_ms {
             sum.started_at_ms = s.started_at_ms;
         }
         sum.elapsed_ms = sum.elapsed_ms.max(s.elapsed_ms);
-        sum.video_frames += s.video_frames;
-        sum.dropped_frames += s.dropped_frames;
-        sum.audio_blocks += s.audio_blocks;
-        sum.video_bytes += s.video_bytes;
-        sum.audio_bytes += s.audio_bytes;
-        sum.bytes_written += s.bytes_written;
+        add_counts(&mut sum, &s);
     }
     sum
 }
@@ -425,6 +765,63 @@ pub(crate) fn aggregate(targets: &[Target]) -> OutputStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_failure_during_probation_clears_attempts() {
+        struct Encoder;
+        impl StreamEncoder for Encoder {
+            fn write(&mut self, _: &Frame, _: &[&[f32]]) -> Result<(), OutputError> {
+                Ok(())
+            }
+            fn stats(&self) -> OutputStats {
+                OutputStats::default()
+            }
+            fn finish(self: Box<Self>) -> Result<OutputStats, OutputError> {
+                Ok(self.stats())
+            }
+        }
+
+        let resolved = StreamTargetRequest {
+            id: "test".into(),
+            platform: StreamPlatform::Custom,
+            name: String::new(),
+            orientation: StreamOrientation::Landscape,
+            enabled: true,
+            url_base: None,
+            stream_key: None,
+            url: Some("rtmp://example.com/live/key".into()),
+            video_bitrate_kbps: None,
+        }
+        .resolve(&OutputConfig::default(), &DualCanvasConfig::default())
+        .unwrap();
+        let spawn: Arc<StreamSpawner> = Arc::new(|_, _| Ok(Box::new(Encoder)));
+        let mut target = Target::start(
+            resolved,
+            &*spawn,
+            Some((spawn.clone(), StreamResilience::default())),
+        );
+        let retry = target.retry.as_mut().unwrap();
+        retry.state = RetryState::Probation {
+            since: retry.resilience.clock.now_ms(),
+            wrote: false,
+        };
+        target.info.reconnect_attempts = 1;
+        assert!(target.status().live);
+
+        target.fail("render failed".into());
+
+        let status = target.status();
+        assert!(!status.live);
+        assert!(!status.reconnecting);
+        assert_eq!(status.next_retry_in_ms, None);
+        assert_eq!(status.reconnect_attempts, 0);
+        assert_eq!(status.last_error.as_deref(), Some("render failed"));
+        assert!(matches!(
+            target.retry.as_ref().unwrap().state,
+            RetryState::Idle
+        ));
+        target.finish();
+    }
 
     #[test]
     fn srt_base_with_leading_space_rejects_separate_key() {

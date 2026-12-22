@@ -2,8 +2,8 @@ use crate::engine::{
     epoch_ms, err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState,
 };
 use crate::multistream::{
-    aggregate, spawn_stream, validate_ids, StreamSink, StreamSpawner, StreamTargetRequest,
-    StreamTargetStatus, Target,
+    aggregate, spawn_stream, validate_ids, StreamResilience, StreamSink, StreamSpawner,
+    StreamTargetRequest, StreamTargetStatus, Target,
 };
 use flat_audio::BusOutputs;
 use flat_core::{
@@ -765,13 +765,39 @@ impl StudioEngine {
         &self,
         targets: Vec<StreamTargetRequest>,
     ) -> StudioResult<Vec<StreamTargetStatus>> {
-        self.start_multi_stream_with(targets, &spawn_stream)
+        self.start_multi_stream_resilient(
+            targets,
+            Arc::new(spawn_stream),
+            StreamResilience::default(),
+        )
     }
     #[doc(hidden)]
     pub fn start_multi_stream_with(
         &self,
         targets: Vec<StreamTargetRequest>,
         spawn: &StreamSpawner,
+    ) -> StudioResult<Vec<StreamTargetStatus>> {
+        self.start_targets(targets, spawn, None)
+    }
+    #[doc(hidden)]
+    pub fn start_multi_stream_resilient(
+        &self,
+        targets: Vec<StreamTargetRequest>,
+        spawn: Arc<StreamSpawner>,
+        resilience: StreamResilience,
+    ) -> StudioResult<Vec<StreamTargetStatus>> {
+        let retry = resilience
+            .policy
+            .delay_ms(1)
+            .map(|_| (spawn.clone(), resilience));
+        self.start_targets(targets, &*spawn, retry)
+    }
+
+    fn start_targets(
+        &self,
+        targets: Vec<StreamTargetRequest>,
+        spawn: &StreamSpawner,
+        retry: Option<(Arc<StreamSpawner>, StreamResilience)>,
     ) -> StudioResult<Vec<StreamTargetStatus>> {
         if targets.is_empty() {
             return Err("At least one stream target is required".into());
@@ -793,9 +819,9 @@ impl StudioEngine {
             .filter(|t| t.enabled)
             .map(|t| t.resolve(&settings, &dual))
             .collect::<StudioResult<Vec<_>>>()?;
-        let targets: Vec<_> = resolved
+        let mut targets: Vec<_> = resolved
             .into_iter()
-            .map(|r| Target::start(r, spawn))
+            .map(|r| Target::start(r, spawn, retry.clone()))
             .collect();
         let live = targets.iter().any(|t| t.sink.live());
         if live {
@@ -807,7 +833,13 @@ impl StudioEngine {
         if !live {
             return Err("No stream target could be started".into());
         }
-        self.ensure_worker(&mut worker)?;
+        if let Err(error) = self.ensure_worker(&mut worker) {
+            drop(scene);
+            for target in &mut targets {
+                target.finish();
+            }
+            return Err(error);
+        }
         if !scene.output.active() {
             scene.output.audio_remainder = 0;
         }
@@ -849,7 +881,7 @@ impl StudioEngine {
         } else {
             worker.take().map_or(Ok(()), Worker::stop)
         };
-        target.sink.finish();
+        target.finish();
         joined.map(|()| target.status())
     }
     pub fn stop_streaming(&self) -> StudioResult<OutputStats> {
@@ -871,7 +903,7 @@ impl StudioEngine {
         if !targets.is_empty() {
             thread::scope(|scope| {
                 for target in &mut targets {
-                    scope.spawn(|| target.sink.finish());
+                    scope.spawn(|| target.finish());
                 }
             });
             return Ok(aggregate(&targets));
@@ -1272,7 +1304,7 @@ impl OutputPipeline {
     }
 
     fn stream_live(&self) -> bool {
-        self.streaming.live() || self.targets.iter().any(|t| t.sink.live())
+        self.streaming.live() || self.targets.iter().any(Target::active)
     }
     fn send(&mut self, frame: Frame, audio: BusOutputs, tracks: &[Vec<f32>]) -> StudioResult<()> {
         let captured_at_ms = epoch_ms();
@@ -1346,6 +1378,9 @@ impl StudioState {
         if !self.output.active() {
             return;
         }
+        for target in &mut self.output.targets {
+            target.poll_retry();
+        }
         let config = &self.project.output;
         let size = (config.width, config.height);
         let samples = config.audio_sample_rate + self.output.audio_remainder;
@@ -1356,7 +1391,7 @@ impl StudioState {
             self.fail_program(error.clone());
             for target in &mut self.output.targets {
                 if target.sink.live() {
-                    target.sink.fail(error.clone());
+                    target.fail(error.clone());
                 }
             }
         }
@@ -1409,7 +1444,7 @@ impl StudioState {
                     if let Some((bus, _)) = &audio {
                         for target in &mut self.output.targets {
                             if target.sink.live() && target.size() == dims {
-                                target.sink.write(&frame, &bus.stream);
+                                target.write(&frame, &bus.stream);
                             }
                         }
                     }
@@ -1429,7 +1464,7 @@ impl StudioState {
                 Err(error) => {
                     for target in &mut self.output.targets {
                         if target.sink.live() && target.size() == dims {
-                            target.sink.fail(error.clone());
+                            target.fail(error.clone());
                         }
                     }
                     if dims == size {

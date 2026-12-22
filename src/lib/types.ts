@@ -400,6 +400,9 @@ export interface StreamTargetStatus {
   endpoint: string; width: number; height: number; video_bitrate_kbps: number;
   live: boolean; frames_written: number; dropped_frames: number; elapsed_ms: number;
   last_error: string | null;
+  reconnecting?: boolean;
+  reconnect_attempts?: number;
+  next_retry_in_ms?: number | null;
 }
 
 export interface OutputStats {

@@ -45,6 +45,31 @@ pub struct GpuAdapterInfo {
 type Size = (u32, u32);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+#[derive(Default)]
+struct StagingCache {
+    allocations: u64,
+    // Oldest first. A checked-out buffer is absent until all GPU checks pass.
+    buffers: Vec<(Size, wgpu::Buffer)>,
+}
+
+impl StagingCache {
+    fn bytes(&self) -> u64 {
+        self.buffers.iter().map(|(_, buffer)| buffer.size()).sum()
+    }
+
+    fn put(&mut self, size: Size, buffer: wgpu::Buffer) {
+        if buffer.size() > WgpuRenderer::STAGING_BUFFER_CACHE_MAX_BYTES {
+            return;
+        }
+        self.buffers.push((size, buffer));
+        while self.buffers.len() > WgpuRenderer::STAGING_BUFFER_CACHE_CAPACITY
+            || self.bytes() > WgpuRenderer::STAGING_BUFFER_CACHE_MAX_BYTES
+        {
+            self.buffers.remove(0);
+        }
+    }
+}
+
 pub struct WgpuRenderer {
     software: SoftwareRenderer,
     adapter: GpuAdapterInfo,
@@ -55,7 +80,7 @@ pub struct WgpuRenderer {
     present: wgpu::RenderPipeline,
     frames: AtomicU64,
     // Device error scopes are a stack shared across threads.
-    render_lock: Mutex<()>,
+    render_lock: Mutex<StagingCache>,
     failure: Arc<Mutex<Option<String>>>,
 }
 impl fmt::Debug for WgpuRenderer {
@@ -113,6 +138,41 @@ fn pipeline(device: &wgpu::Device, shader: &ShaderSource) -> wgpu::RenderPipelin
     })
 }
 impl WgpuRenderer {
+    pub const STAGING_BUFFER_CACHE_CAPACITY: usize = 4;
+    pub const STAGING_BUFFER_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+    fn check_device(&self, cache: &mut StagingCache) -> Result<(), RenderError> {
+        let failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(error) = failure {
+            cache.buffers.clear();
+            return Err(RenderError::Gpu(error));
+        }
+        Ok(())
+    }
+
+    fn staging_cache(&self) -> std::sync::MutexGuard<'_, StagingCache> {
+        let mut cache = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Metrics remain available after device loss, with no retained buffers.
+        let _ = self.check_device(&mut cache);
+        cache
+    }
+
+    pub fn staging_buffer_allocations(&self) -> u64 {
+        self.staging_cache().allocations
+    }
+
+    pub fn staging_buffers_cached(&self) -> usize {
+        self.staging_cache().buffers.len()
+    }
+
+    pub fn staging_buffer_bytes_cached(&self) -> u64 {
+        self.staging_cache().bytes()
+    }
+
     pub fn try_new() -> Result<Self, WgpuInitError> {
         Self::try_with_style(RenderStyle::default())
     }
@@ -180,7 +240,7 @@ impl WgpuRenderer {
             present,
             failure,
             frames: AtomicU64::new(0),
-            render_lock: Mutex::new(()),
+            render_lock: Mutex::default(),
             software: SoftwareRenderer::with_style(style),
         })
     }
@@ -234,23 +294,12 @@ impl WgpuRenderer {
         frames: &HashMap<String, Frame>,
         (zoom, widgets): (Option<&SmartZoomConfig>, WidgetSnapshot<'_>),
     ) -> Result<Frame, RenderError> {
-        let _guard = self
+        let mut cache = self
             .render_lock
             .lock()
             .map_err(|_| RenderError::Gpu("renderer panicked".into()))?;
-        let check = || {
-            if let Some(e) = self
-                .failure
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                return Err(RenderError::Gpu(e));
-            }
-            Ok(())
-        };
-        check()?;
-        let frame = scoped(&self.device, || {
+        self.check_device(&mut cache)?;
+        let result = scoped(&self.device, || {
             let mut canvas = self.texture(target);
             let mut spare = self.texture(target);
             let [r, g, b, a] = parse_color(&slide.background).map(|c| f64::from(c) / 255.);
@@ -279,10 +328,11 @@ impl WgpuRenderer {
                 self.queue.submit([encoder.finish()]);
                 canvas = spare;
             }
-            self.readback(&canvas)
-        })
-        .map_err(RenderError::Gpu)??;
-        check()?;
+            self.readback(&canvas, &mut cache)
+        });
+        self.check_device(&mut cache)?;
+        let (frame, buffer) = result.map_err(RenderError::Gpu)??;
+        cache.put(target, buffer);
         self.frames.fetch_add(1, Ordering::Relaxed);
         Ok(frame)
     }
@@ -363,16 +413,27 @@ impl WgpuRenderer {
             .map_err(|e| RenderError::Gpu(e.to_string()))?;
         Ok(())
     }
-    fn readback(&self, texture: &wgpu::Texture) -> Result<Frame, RenderError> {
+    fn readback(
+        &self,
+        texture: &wgpu::Texture,
+        cache: &mut StagingCache,
+    ) -> Result<(Frame, wgpu::Buffer), RenderError> {
         let row = texture.width() * 4;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let stride = row.div_ceil(alignment) * alignment;
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(stride) * u64::from(texture.height()),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let size = (texture.width(), texture.height());
+        let buffer = if let Some(i) = cache.buffers.iter().position(|(dims, _)| *dims == size) {
+            cache.buffers.remove(i).1
+        } else {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(stride) * u64::from(texture.height()),
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            cache.allocations = cache.allocations.saturating_add(1);
+            buffer
+        };
         let mut encoder = self.encoder();
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
@@ -401,6 +462,7 @@ impl WgpuRenderer {
         }
         buffer.unmap();
         Frame::from_rgba(texture.width(), texture.height(), data)
+            .map(|frame| (frame, buffer))
             .map_err(|e| RenderError::Gpu(e.to_string()))
     }
     fn draw(
