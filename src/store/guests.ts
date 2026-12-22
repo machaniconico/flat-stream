@@ -1,13 +1,28 @@
 import { create } from "zustand";
 import {
   buildSignalInviteUrl, createGuestAudioBridge, defaultInvite, drawGuestVideo, GuestPeerSession,
-  guestVideoAvailable, registerGuestVideo, SIGNAL_POLL_MS,
+  GUEST_FRAME_MAX_BASE64, GUEST_QUALITY, guestVideoAvailable, registerGuestVideo, SIGNAL_POLL_MS,
 } from "../lib/webrtcGuest";
-import type { GuestMixSettings, LayerKind } from "../lib/types";
+import { parseIceServers } from "../lib/iceServers";
+import type { GuestInviteOptions, GuestMixSettings, IceServerConfig, LayerKind } from "../lib/types";
 import { currentSlide, useStudio } from "./studio";
 
 export type Guest = Extract<LayerKind, { kind: "guest" }>;
+const ice = create<IceServerConfig[]>(() => []);
+export function useIceServers() { return ice(); }
+export function setIceServers(servers: unknown) { ice.setState(parseIceServers(servers), true); }
+export function clearIceServers() { ice.setState([], true); }
+
+const options = create<Map<string, GuestInviteOptions>>(() => new Map());
+const defaults: GuestInviteOptions = {};
+export const useGuestOptions = (id: string) => options((map) => map.get(id) ?? defaults);
+export function setGuestOptions(id: string, patch: GuestInviteOptions) {
+  const map = new Map(options.getState());
+  options.setState(map.set(id, { ...map.get(id), ...patch }), true);
+}
+
 type Call = {
+  options?: GuestInviteOptions;
   peer: GuestPeerSession;
   status: string;
   offer?: string;
@@ -17,7 +32,7 @@ type Call = {
   applied?: boolean;
   video?: HTMLVideoElement;
   stopUpload?: () => void;
-  signal?: { token: string; signalUrl: string; inviteUrl: string; transport: "local" | "relay"; expiresAtMs: number; phase: string };
+  signal?: { hostOnly: boolean; token: string; signalUrl: string; inviteUrl: string; transport: "local" | "relay"; expiresAtMs: number; phase: string };
   stopSignal?: () => void;
   stopAudio?: () => void;
   muteAudio?: (muted: boolean) => void;
@@ -52,9 +67,18 @@ function update(id: string, call: Call | undefined) {
 }
 
 // A delayed close must finish before the same id is allocated a new token.
+const writing = new Map<string, Promise<unknown>>();
+async function writeRoom<T>(id: string, request: Promise<T>) {
+  writing.set(id, request);
+  try { return await request; }
+  finally { if (writing.get(id) === request) writing.delete(id); }
+}
+
 const closing = new Map<string, Promise<void>>();
 function closeRoom(id: string) {
-  const request = useStudio.getState().api.closeSignalRoom?.(id);
+  const api = useStudio.getState().api;
+  const close = () => api.closeSignalRoom?.(id);
+  const request = writing.get(id)?.then(close, close) ?? close();
   if (!request) return;
   const pending = request.then(() => {}, () => {}).finally(() => {
     if (closing.get(id) === pending) closing.delete(id);
@@ -67,7 +91,7 @@ export function disconnectGuest(id: string) {
   if (!call) return;
   update(id, undefined);
   call.stopSignal?.();
-  if (call.signal) closeRoom(id);
+  if (call.signal || (writing.has(id) && !closing.has(id))) closeRoom(id);
   detachVideo(id, call);
   call.peer.disconnect();
 }
@@ -84,36 +108,50 @@ export function disconnectGuests() {
   for (const id of calls.getState().rooms.keys()) disconnectGuest(id);
 }
 
+// Do not let the last clear from an old peer erase the first frame from its replacement.
+const clearing = new Map<string, Promise<void>>();
+
 // Keep only one frame in flight. Clear after any outstanding upload finishes.
-function upload(id: string, video: HTMLVideoElement) {
+function upload(id: string, video: HTMLVideoElement, { quality = "standard" }: GuestInviteOptions) {
+  const profile = GUEST_QUALITY[quality];
   const send = useStudio.getState().api.setGuestFrame;
   if (!send) return;
   const canvas = document.createElement("canvas");
-  canvas.width = 640;
-  canvas.height = 360;
+  canvas.width = profile.width;
+  canvas.height = profile.height;
   const ctx = canvas.getContext("2d");
   let pending: Promise<void> | undefined;
   let waiting = false;
+  let stopped = false;
   const timer = setInterval(() => {
-    if (pending) return;
+    if (pending || stopped || clearing.has(id)) return;
     const available = guestVideoAvailable(video);
     if (!available && waiting) return;
     let jpeg: string | null = null;
     if (available) {
       if (!ctx || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
       drawGuestVideo(ctx, video, 0, 0, canvas.width, canvas.height);
-      jpeg = canvas.toDataURL("image/jpeg", 0.82).split(",")[1]!;
+      const encode = (q: number) => canvas.toDataURL("image/jpeg", q).split(",")[1] ?? "";
+      jpeg = encode(profile.jpeg);
+      if (jpeg.length > GUEST_FRAME_MAX_BASE64) jpeg = encode(0.6);
+      if (!jpeg || jpeg.length > GUEST_FRAME_MAX_BASE64) return;
     }
     waiting = !available;
     pending = send(id, jpeg)
       .catch(() => {
+        if (stopped) return;
         clearInterval(timer);
         useStudio.getState().notify("error", "ゲスト映像を出力できません。切断して再接続してください。");
       }).finally(() => { pending = undefined; });
-  }, 66);
+  }, profile.interval);
   return () => {
+    if (stopped) return;
+    stopped = true;
     clearInterval(timer);
-    void Promise.resolve(pending).then(() => send(id, null)).catch(() => {});
+    const clear = Promise.resolve(pending ?? clearing.get(id)).then(() => send(id, null)).catch(() => {}).finally(() => {
+      if (clearing.get(id) === clear) clearing.delete(id);
+    });
+    clearing.set(id, clear);
   };
 }
 
@@ -143,6 +181,9 @@ useStudio.subscribe((state, prev) => {
   const map = new Map(mixes.getState());
   for (const id of map.keys()) if (!guestSettings(id)) map.delete(id);
   if (map.size !== mixes.getState().size) mixes.setState(map, true);
+  const settings = new Map(options.getState());
+  for (const id of settings.keys()) if (!guestSettings(id)) settings.delete(id);
+  if (settings.size !== options.getState().size) options.setState(settings, true);
   for (const [id, call] of calls.getState().rooms) {
     const guest = guestSettings(id);
     if (!guest) disconnectGuest(id);
@@ -188,7 +229,7 @@ function beginCall(id: string) {
       const connected = { ...call, video, stopAudio, muteAudio: bridge?.setMuted };
       syncAudio(connected, guest);
       registerGuestVideo(id, video);
-      update(id, { ...connected, stopUpload: upload(id, video), status: "接続中" });
+      update(id, { ...connected, stopUpload: upload(id, video, call.options ?? defaults), status: "接続中" });
       void video.play().catch(() => {
         const next = current(id);
         if (next?.video === video) update(id, { ...next, error: "再生ボタンを押してください。" });
@@ -207,13 +248,13 @@ function beginCall(id: string) {
 export async function startGuest(id: string) {
   const peer = beginCall(id);
   if (!peer) return;
-  await createOffer(id, peer);
+  await createOffer(id, peer, ice.getState(), options.getState().get(id) ?? defaults);
 }
 
-async function createOffer(id: string, peer: GuestPeerSession) {
-  update(id, { ...current(id), peer, busy: true, status: "Offer 作成中…" });
+async function createOffer(id: string, peer: GuestPeerSession, servers: IceServerConfig[], snapshot: GuestInviteOptions) {
+  update(id, { ...current(id), peer, options: snapshot, busy: true, status: "Offer 作成中…" });
   try {
-    const offer = await peer.createOfferSdp();
+    const offer = await peer.createOfferSdp(servers);
     if (current(id)?.peer === peer) update(id, { ...current(id), peer, offer, busy: false, status: "Answer 待ち" });
   } catch {
     peer.disconnect();
@@ -249,7 +290,9 @@ async function ensureLocalServer() {
   if (!(await api.getSignalingStatus?.())?.running) await api.startSignaling!(0, false);
 }
 
-export async function startSignalRoom(id: string, relayUrl?: string) {
+export async function startSignalRoom(id: string, relayUrl?: string, allowIceRelay = false) {
+  const servers = ice.getState();
+  const snapshot = options.getState().get(id) ?? defaults;
   const api = useStudio.getState().api;
   const peer = beginCall(id);
   if (!peer) return;
@@ -268,25 +311,28 @@ export async function startSignalRoom(id: string, relayUrl?: string) {
     update(id, { peer, status: "作成失敗", error: "ゲスト参加ページの URL を設定してから再試行してください。" });
     return;
   }
-  update(id, { peer, busy: true, status: "ルーム作成中…" });
+  update(id, { peer, options: snapshot, busy: true, status: "ルーム作成中…" });
   const active = () => current(id)?.peer === peer;
   try {
     if (!relayUrl) {
       starting ??= ensureLocalServer().finally(() => { starting = undefined; });
       await starting;
+      if (!active()) return;
     }
     if (closing.has(id)) await closing.get(id);
     if (!active()) return;
-    const room = await api.createSignalRoom(id, relayUrl ?? null);
-    if (!active()) {
-      if (!current(id)) closeRoom(id);
-      return;
-    }
-    const signal = { token: room.roomToken, signalUrl: room.signalUrl, transport: room.transport,
+    const room = await writeRoom(id, api.createSignalRoom(id, relayUrl ?? null));
+    if (!active()) return;
+    const hostOnly = servers.length > 0 && room.transport === "relay" && !allowIceRelay;
+    const signal = { token: room.roomToken, signalUrl: room.signalUrl, transport: room.transport, hostOnly,
       expiresAtMs: room.expiresAtMs, phase: "作成中", inviteUrl: "" };
-    update(id, { ...current(id)!, signal });
-    const inviteUrl = buildSignalInviteUrl(id, name, base, room.signalUrl, room.roomToken);
-    await createOffer(id, peer);
+    update(id, { ...current(id)!, signal, options: snapshot });
+    if (servers.length && !hostOnly) {
+      await writeRoom(id, api.setSignalRoomIce!(id, servers, allowIceRelay));
+      if (!active()) return;
+    }
+    const inviteUrl = buildSignalInviteUrl(id, name, base, room.signalUrl, room.roomToken, snapshot);
+    await createOffer(id, peer, servers, snapshot);
     if (!active()) return;
     const offer = current(id)?.offer;
     if (!offer) {
@@ -295,7 +341,7 @@ export async function startSignalRoom(id: string, relayUrl?: string) {
       return;
     }
     update(id, { ...current(id)!, busy: true, status: "Offer 公開中…" });
-    await api.publishSignalOffer!(id, offer);
+    await writeRoom(id, api.publishSignalOffer!(id, offer));
     if (!active()) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -324,6 +370,7 @@ export async function startSignalRoom(id: string, relayUrl?: string) {
       signal: { ...signal, inviteUrl, phase: "Answer 待ち" }, stopSignal });
   } catch {
     if (!active()) return;
+    peer.disconnect();
     if (current(id)?.signal) closeRoom(id);
     update(id, { ...current(id)!, signal: undefined, busy: false, status: "作成失敗",
       error: "ルームを作成できません。参加ページとリレー URL を確認してください。" });

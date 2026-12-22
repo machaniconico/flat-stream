@@ -615,3 +615,74 @@ fn simulated_monitor_masks_program_and_stop_restores_pixels() {
     assert!(!monitor.stop().running);
     assert_eq!(render(), original);
 }
+
+fn guest_engine() -> StudioEngine {
+    let engine = StudioEngine::new();
+    small_preview(&engine);
+    let layers = ["a", "b", "c", "d", "e"].into_iter().map(|id|
+        Layer::new(id, id, LayerKind::Guest {
+            room_id: id.into(), guest_name: id.into(), invite_url: String::new(),
+            audio_enabled: true, muted: false,
+        }).with_transform(Transform::new(0., 0., 1920., 1080.))
+    ).collect();
+    engine.replace_slides(vec![Slide::new("s", "s").with_layers(layers)], "s").unwrap();
+    engine
+}
+
+#[test]
+fn fullhd_guest_frame_reaches_preview() {
+    let engine = guest_engine();
+    let jpeg = Frame::filled(1920, 1080, [255, 0, 0, 255]).encode_jpeg(80).unwrap();
+    engine.set_guest_frame("e".into(), Some(STANDARD.encode(jpeg))).unwrap();
+    let rgb = decode_preview(&engine.render_preview_frame(false).unwrap()).to_rgb8();
+    let pixel = rgb.get_pixel(100, 100);
+    assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15);
+}
+
+#[test]
+fn guest_frame_base64_limit_is_exact() {
+    let engine = guest_engine();
+    let mut jpeg = Frame::filled(8, 8, [255; 4]).encode_jpeg(80).unwrap();
+    jpeg.resize(3_000_000, 0);
+    let mut data = STANDARD.encode(jpeg);
+    assert_eq!(data.len(), 4_000_000);
+    engine.set_guest_frame("a".into(), Some(data.clone())).unwrap();
+    assert!(lock(&engine.scene).guest_frames.contains_key("a"));
+    data.push('a');
+    assert_eq!(engine.set_guest_frame("a".into(), Some(data)).unwrap_err(),
+        "Guest frame too large");
+}
+
+#[test]
+fn unknown_guest_room_skips_decode() {
+    let engine = StudioEngine::new();
+    engine.set_guest_frame("missing".into(), Some("!".into())).unwrap();
+    assert!(lock(&engine.scene).guest_frames.is_empty());
+}
+
+#[test]
+fn stale_guest_frame_is_not_committed() {
+    let engine = guest_engine();
+    let mut scene = lock(&engine.scene);
+    let epoch = scene.project_epoch;
+    scene.project_epoch += 1;
+    scene.commit_guest_frame("a".into(), epoch, Frame::filled(1, 1, [255; 4])).unwrap();
+    assert!(scene.guest_frames.is_empty());
+    scene.project.slides[0].layers.clear();
+    scene.commit_guest_frame("a".into(), epoch + 1, Frame::filled(1, 1, [255; 4])).unwrap();
+    assert!(scene.guest_frames.is_empty());
+}
+
+#[test]
+fn guest_frame_storage_is_bounded() {
+    let engine = guest_engine();
+    let jpeg = STANDARD.encode(Frame::filled(8, 8, [255; 4]).encode_jpeg(80).unwrap());
+    let push = |id: &str| engine.set_guest_frame(id.into(), Some(jpeg.clone()));
+    for id in ["a", "b", "c", "d", "a"] { push(id).unwrap(); }
+    assert_eq!(push("e").unwrap_err(), "Guest frame limit reached");
+    lock(&engine.scene).guest_frames.get_mut("a").unwrap().0 -= std::time::Duration::from_secs(4);
+    push("e").unwrap();
+    let scene = lock(&engine.scene);
+    assert_eq!(scene.guest_frames.len(), 4);
+    assert!(!scene.guest_frames.contains_key("a"));
+}

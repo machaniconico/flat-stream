@@ -335,17 +335,18 @@ impl StudioEngine {
             lock(&self.scene).guest_frames.remove(&room_id);
             return Ok(());
         };
-        if data.len() > 2_000_000 {
+        if data.len() > MAX_GUEST_FRAME_BASE64 {
             return Err("Guest frame too large".into());
         }
+        let epoch = {
+            let scene = lock(&self.scene);
+            if guest::guest_name(&scene.project, &room_id).is_none() {
+                return Ok(());
+            }
+            scene.project_epoch
+        };
         let frame = Frame::decode_guest_jpeg(&STANDARD.decode(data).map_err(err)?).map_err(err)?;
-        let mut scene = lock(&self.scene);
-        if scene.project.slides.iter().flat_map(|s| &s.layers).any(|l|
-            matches!(&l.kind, LayerKind::Guest { room_id: id, .. } if id == &room_id)
-        ) {
-            scene.guest_frames.insert(room_id, (Instant::now(), frame));
-        }
-        Ok(())
+        lock(&self.scene).commit_guest_frame(room_id, epoch, frame)
     }
 
     pub fn get_project(&self) -> Project {
@@ -1205,7 +1206,7 @@ impl StudioState {
         // During a transition the sampled slide can still contain outgoing media.
         Self::retain_media(media, Some(&slide));
         let mut frames = HashMap::new();
-        self.guest_frames.retain(|_, (at, _)| at.elapsed().as_secs() < 3);
+        self.guest_frames.retain(|_, (at, _)| at.elapsed() <= guest::GUEST_FRAME_STALE);
         let mut bindings = Vec::new();
         for layer in slide.layers.iter_mut().filter(|layer| layer.transform.visible) {
             let (kind, source_id) = match &mut layer.kind {

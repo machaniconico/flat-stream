@@ -1,16 +1,40 @@
 import { cleanGuestName, cleanRoomId, validBrowserUrl } from "./scene";
+import type { GuestInviteOptions, GuestQuality, IceServerConfig } from "./types";
+import { parseIceServers } from "./iceServers";
+
+interface GuestQualityProfile {
+  width: number; height: number; interval: number; jpeg: number; maxBitrate?: number;
+}
+export const GUEST_QUALITY: Record<GuestQuality, GuestQualityProfile> = {
+  standard: { width: 640, height: 360, interval: 66, jpeg: 0.82 },
+  hd: { width: 1280, height: 720, interval: 33, jpeg: 0.82, maxBitrate: 4_000_000 },
+  fullhd: { width: 1920, height: 1080, interval: 33, jpeg: 0.80, maxBitrate: 8_000_000 },
+};
+export const GUEST_FRAME_MAX_BASE64 = 4_000_000;
+
+export function guestMediaConstraints({ quality = "standard", cameraOnly }: GuestInviteOptions,
+  facing = "environment", microphone = false): MediaStreamConstraints {
+  const { width, height } = GUEST_QUALITY[quality];
+  const video: MediaTrackConstraints = quality === "standard" ? {} :
+    { width: { ideal: width }, height: { ideal: height }, frameRate: { ideal: 30 } };
+  if (cameraOnly) video.facingMode = { ideal: facing };
+  return { video: cameraOnly || quality !== "standard" ? video : true, audio: !cameraOnly || microphone };
+}
+
 
 export function createRoomId() {
   return "room-" + Array.from(crypto.getRandomValues(new Uint8Array(12)),
     (n) => n.toString(16).padStart(2, "0")).join("");
 }
 
-export function buildGuestInviteUrl(roomId: string, guestName: string, baseUrl = globalThis.location?.href) {
+export function buildGuestInviteUrl(roomId: string, guestName: string, baseUrl = globalThis.location?.href, options?: GuestInviteOptions) {
   if (!roomId || roomId !== cleanRoomId(roomId)) throw Error("ルーム ID が無効です。");
   if (!baseUrl || !validBrowserUrl(baseUrl)) throw Error("参加ページの HTTP(S) URL を指定してください。");
   const url = new URL(baseUrl);
   if (url.username || url.password) throw Error("認証情報を含む URL は使えません。");
   url.search = new URLSearchParams({ guest: roomId, name: cleanGuestName(guestName) }).toString();
+  if (options?.quality === "hd" || options?.quality === "fullhd") url.searchParams.set("quality", options.quality);
+  if (options?.cameraOnly) url.searchParams.set("mode", "camera");
   url.hash = "";
   return url.href;
 }
@@ -19,7 +43,11 @@ export function parseGuestJoinParams(search: string) {
   const params = new URLSearchParams(search);
   const roomId = params.get("guest");
   if (!roomId || roomId !== cleanRoomId(roomId) || params.getAll("guest").length !== 1) return null;
-  return { roomId, guestName: cleanGuestName(params.get("name") ?? "") };
+  const options: GuestInviteOptions = {};
+  const quality = params.get("quality");
+  if (params.getAll("quality").length === 1 && (quality === "hd" || quality === "fullhd")) options.quality = quality;
+  if (params.getAll("mode").length === 1 && params.get("mode") === "camera") options.cameraOnly = true;
+  return { roomId, guestName: cleanGuestName(params.get("name") ?? ""), ...options };
 }
 
 const videos = new Map<string, HTMLVideoElement>();
@@ -54,6 +82,7 @@ function pastedSdp(value: string) {
 // Manual signalling exchanges a single SDP per side, including gathered ICE candidates.
 export class GuestPeerSession {
   private peer?: RTCPeerConnection;
+  private sender?: RTCRtpSender;
   private remote: MediaStream | null = null;
   private cancelGather?: () => void;
   private closed = false;
@@ -63,10 +92,10 @@ export class GuestPeerSession {
   getState() { return this.peer?.connectionState ?? (this.closed ? "closed" : "new"); }
   getRemoteStream() { return this.remote; }
 
-  private open() {
+  private open(iceServers: IceServerConfig[]) {
     if (typeof RTCPeerConnection === "undefined") throw Error("この環境では WebRTC (RTCPeerConnection) を利用できません。");
     if (this.peer || this.closed) throw Error("新しいセッションで再試行してください。");
-    const pc = new RTCPeerConnection();
+    const pc = iceServers.length ? new RTCPeerConnection({ iceServers }) : new RTCPeerConnection();
     this.peer = pc;
     pc.onconnectionstatechange = () => this.changed?.();
     pc.ontrack = ({ track, streams }) => {
@@ -75,11 +104,15 @@ export class GuestPeerSession {
       if (!this.remote.getTracks().includes(track)) this.remote.addTrack(track);
       this.changed?.();
     };
-    if (this.local) for (const track of this.local.getTracks()) pc.addTrack(track, this.local);
+    if (this.local) for (const track of this.local.getTracks()) {
+      const sender = pc.addTrack(track, this.local);
+      if (track.kind === "video") this.sender = sender;
+    }
     return pc;
   }
 
-  private async describe(pc: RTCPeerConnection, description: RTCSessionDescriptionInit) {
+  private async describe(pc: RTCPeerConnection, description: RTCSessionDescriptionInit, hasIce: boolean) {
+    if (this.closed) throw Error("切断しました。");
     await pc.setLocalDescription(description);
     if (!this.closed && pc.iceGatheringState && pc.iceGatheringState !== "complete") {
       await new Promise<void>((resolve, reject) => {
@@ -90,7 +123,8 @@ export class GuestPeerSession {
           if (message) reject(Error(message));
           else resolve();
         };
-        const timer = setTimeout(() => finish("接続情報の取得がタイムアウトしました。再試行してください。"), 15000);
+        const timer = setTimeout(() => finish(hasIce && /^a=candidate:/m.test(pc.localDescription?.sdp ?? "")
+          ? undefined : "接続情報の取得がタイムアウトしました。再試行してください。"), 15000);
         this.cancelGather = () => finish("切断しました。");
         pc.onicegatheringstatechange = () => {
           if (pc.iceGatheringState === "complete") finish();
@@ -102,13 +136,13 @@ export class GuestPeerSession {
     return sdp;
   }
 
-  async createOfferSdp() {
-    const pc = this.open();
+  async createOfferSdp(iceServers: IceServerConfig[] = []) {
+    const pc = this.open(iceServers);
     if (!this.local) {
       pc.addTransceiver("video", { direction: "recvonly" });
       pc.addTransceiver("audio", { direction: "recvonly" });
     }
-    return this.describe(pc, await pc.createOffer());
+    return this.describe(pc, await pc.createOffer(), !!iceServers.length);
   }
 
   async acceptAnswerSdp(sdp: string) {
@@ -116,11 +150,38 @@ export class GuestPeerSession {
     await this.peer.setRemoteDescription({ type: "answer", sdp: pastedSdp(sdp) });
   }
 
-  async acceptOfferAndCreateAnswer(sdp: string) {
+  async acceptOfferAndCreateAnswer(sdp: string, iceServers: IceServerConfig[] = []) {
     if (!sdp.trim()) throw Error("Offer を入力してください。");
-    const pc = this.open();
+    const pc = this.open(iceServers);
     await pc.setRemoteDescription({ type: "offer", sdp: pastedSdp(sdp) });
-    return this.describe(pc, await pc.createAnswer());
+    if (this.closed) throw Error("切断しました。");
+    return this.describe(pc, await pc.createAnswer(), !!iceServers.length);
+  }
+
+  private videoSender() {
+    return this.sender ?? this.peer?.getSenders?.().find((s) => s.track?.kind === "video");
+  }
+
+  async setVideoQuality(quality: GuestQuality) {
+    const { maxBitrate } = GUEST_QUALITY[quality];
+    if (!maxBitrate) return;
+    try {
+      const sender = this.videoSender();
+      if (!sender?.getParameters || !sender.setParameters) return;
+      const params = sender.getParameters();
+      if (!params.encodings?.length) params.encodings = [{}];
+      params.encodings[0]!.maxBitrate = maxBitrate;
+      await sender.setParameters(params);
+    } catch { /* Bitrate control is optional in some WebViews. */ }
+  }
+
+  async replaceVideoTrack(track: MediaStreamTrack) {
+    const sender = this.videoSender();
+    if (!sender?.replaceTrack) throw Error("カメラを切り替えられません。");
+    await sender.replaceTrack(track);
+    if (this.closed) throw Error("切断しました。");
+    for (const old of this.local?.getVideoTracks() ?? []) this.local?.removeTrack(old);
+    this.local?.addTrack(track);
   }
 
   disconnect() {
@@ -135,6 +196,7 @@ export class GuestPeerSession {
     }
     tracks.forEach((track) => track.stop());
     pc?.close();
+    this.sender = undefined;
     this.peer = undefined;
     this.local = undefined;
     this.remote = null;
@@ -165,8 +227,8 @@ export const GUEST_AUDIO_MAX_QUEUE = 8;
 export const SIGNAL_POLL_MS = 1000;
 export const SIGNAL_JOIN_TIMEOUT_MS = 60_000;
 
-export function buildSignalInviteUrl(roomId: string, guestName: string, baseUrl: string, signalUrl: string, token: string) {
-  return buildGuestInviteUrl(roomId, guestName, baseUrl) + "#signal=" + encodeURIComponent(signalUrl) + "&token=" + token;
+export function buildSignalInviteUrl(roomId: string, guestName: string, baseUrl: string, signalUrl: string, token: string, options?: GuestInviteOptions) {
+  return buildGuestInviteUrl(roomId, guestName, baseUrl, options) + "#signal=" + encodeURIComponent(signalUrl) + "&token=" + token;
 }
 
 export function parseSignalParams(hash: string) {
@@ -186,6 +248,19 @@ export function parseSignalParams(hash: string) {
 
 export async function fetchSignal(signalUrl: string, roomId: string, token: string, kind: "offer" | "answer",
   sdp?: string): Promise<string | null> {
+  return (await requestSignal(signalUrl, roomId, token, kind, sdp))?.sdp ?? null;
+}
+
+export async function fetchSignalOffer(signalUrl: string, roomId: string, token: string) {
+  const body = await requestSignal(signalUrl, roomId, token, "offer");
+  if (!body) return null;
+  try {
+    return { sdp: body.sdp, iceServers: parseIceServers("iceServers" in body ? body.iceServers : []) };
+  } catch { throw Error("signal:ice"); }
+}
+
+async function requestSignal(signalUrl: string, roomId: string, token: string, kind: "offer" | "answer",
+  sdp?: string): Promise<{ sdp: string; iceServers?: unknown } | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   let failure = "signal:network";
@@ -200,7 +275,7 @@ export async function fetchSignal(signalUrl: string, roomId: string, token: stri
     if (response.status === 200) {
       if (sdp !== undefined) return null;
       const body = await response.json();
-      if (typeof body?.sdp === "string") return body.sdp;
+      if (typeof body?.sdp === "string") return body;
     } else failure = "signal:" + response.status;
   } catch { /* Never propagate response text or transport diagnostics. */ }
   finally { clearTimeout(timer); }

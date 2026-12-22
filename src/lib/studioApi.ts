@@ -3,7 +3,7 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { createBrowserApi, type BrowserEngineOptions } from "./browserEngine";
 import type {
-  GuestAudioStatus, GuestMixSettings, SignalRoom, SignalingStatus,
+  GuestAudioStatus, GuestMixSettings, IceServerConfig, SignalRoom, SignalingStatus,
   SoundPad,
   StudioMacro,
   AudioCaptureTarget,
@@ -64,6 +64,7 @@ export interface StudioApi {
   stopSignaling?(): Promise<SignalingStatus>;
   getSignalingStatus?(): Promise<SignalingStatus>;
   createSignalRoom?(roomId: string, relayUrl: string | null): Promise<SignalRoom>;
+  setSignalRoomIce?(roomId: string, iceServers: IceServerConfig[], allowRelay: boolean): Promise<null>;
   closeSignalRoom?(roomId: string): Promise<boolean>;
   publishSignalOffer?(roomId: string, sdp: string): Promise<null>;
   pollSignalAnswer?(roomId: string): Promise<string | null>;
@@ -175,6 +176,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     stopSignaling: () => invoke("stop_signaling"),
     getSignalingStatus: () => invoke("get_signaling_status"),
     createSignalRoom: (roomId, relayUrl) => invoke("create_signal_room", { roomId, relayUrl }),
+    setSignalRoomIce: (roomId, iceServers, allowRelay) => invoke("set_signal_room_ice", { roomId, iceServers, allowRelay }),
     closeSignalRoom: (roomId) => invoke("close_signal_room", { roomId }),
     publishSignalOffer: (roomId, sdp) => invoke("publish_signal_offer", { roomId, sdp }),
     pollSignalAnswer: (roomId) => invoke("poll_signal_answer", { roomId }),

@@ -6,6 +6,8 @@ use flat_audio::{
 use flat_core::BusRouting;
 use std::time::Duration;
 
+pub(super) const GUEST_FRAME_STALE: Duration = Duration::from_secs(3);
+pub const MAX_GUEST_FRAME_BASE64: usize = 4_000_000;
 pub const MAX_GUESTS: usize = 4;
 pub const GUEST_AUDIO_STALE: Duration = Duration::from_secs(5);
 pub const GUEST_AUDIO_MAX_B64_LEN: usize = 102_400;
@@ -55,7 +57,7 @@ fn source_id(room: &str) -> String {
     format!("{GUEST_SOURCE_PREFIX}{room}")
 }
 
-fn guest_name<'a>(project: &'a Project, room: &str) -> Option<&'a str> {
+pub(super) fn guest_name<'a>(project: &'a Project, room: &str) -> Option<&'a str> {
     project
         .slides
         .iter()
@@ -75,6 +77,24 @@ fn guest_name<'a>(project: &'a Project, room: &str) -> Option<&'a str> {
 }
 
 impl StudioState {
+    pub(super) fn commit_guest_frame(
+        &mut self,
+        id: String,
+        epoch: u64,
+        frame: Frame,
+    ) -> StudioResult<()> {
+        if self.project_epoch != epoch || guest_name(&self.project, &id).is_none() {
+            return Ok(());
+        }
+        self.guest_frames
+            .retain(|_, (at, _)| at.elapsed() <= GUEST_FRAME_STALE);
+        if self.guest_frames.len() >= MAX_GUESTS && !self.guest_frames.contains_key(&id) {
+            return Err("Guest frame limit reached".into());
+        }
+        self.guest_frames.insert(id, (Instant::now(), frame));
+        Ok(())
+    }
+
     fn register_guest(
         project: &Project,
         mixes: &HashMap<String, GuestMixSettings>,

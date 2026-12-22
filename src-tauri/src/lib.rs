@@ -68,6 +68,7 @@ pub fn run() {
             commands::stop_signaling,
             commands::get_signaling_status,
             commands::create_signal_room,
+            commands::set_signal_room_ice,
             commands::close_signal_room,
             commands::publish_signal_offer,
             commands::poll_signal_answer,

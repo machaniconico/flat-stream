@@ -2,6 +2,9 @@ use crate::font::{glyph_rows, text_height, text_width};
 use crate::RenderError;
 use image::ExtendedColorType;
 
+pub const GUEST_FRAME_MAX_WIDTH: u32 = 1920;
+pub const GUEST_FRAME_MAX_HEIGHT: u32 = 1080;
+
 // 出力キャンバスの上限と判定、色の解析は flat-core が唯一の基準(録画/配信設定の検証・Magic Move と同じ値を使う)
 pub use flat_core::{
     canvas_size_supported, parse_color, MAX_CANVAS_LONG_SIDE, MAX_CANVAS_SHORT_SIDE,
@@ -454,8 +457,8 @@ impl Frame {
             std::io::Cursor::new(bytes), image::ImageFormat::Jpeg,
         );
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(1280);
-        limits.max_image_height = Some(720);
+        limits.max_image_width = Some(GUEST_FRAME_MAX_WIDTH);
+        limits.max_image_height = Some(GUEST_FRAME_MAX_HEIGHT);
         limits.max_alloc = Some(32 * 1024 * 1024);
         reader.limits(limits);
         let rgba = reader.decode()?.into_rgba8();
@@ -698,5 +701,39 @@ mod tests {
         assert!(!canvas_size_supported(100, 7681));
         assert!(!canvas_size_supported(4321, 4321));
         assert!(!canvas_size_supported(16_384, 16_384));
+    }
+    #[test]
+    fn guest_jpeg_accepts_all_profiles() {
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080)] {
+            let jpeg = Frame::filled(w, h, [255; 4]).encode_jpeg(80).unwrap();
+            let frame = Frame::decode_guest_jpeg(&jpeg).unwrap();
+            assert_eq!((frame.width, frame.height), (w, h));
+        }
+    }
+
+    fn guest_header(w: u16, h: u16) -> Vec<u8> {
+        let mut jpeg = Frame::filled(8, 8, [255; 4]).encode_jpeg(80).unwrap();
+        let pos = jpeg.windows(2).position(|v| v == [0xff, 0xc0]).unwrap();
+        jpeg[pos + 5..pos + 7].copy_from_slice(&h.to_be_bytes());
+        jpeg[pos + 7..pos + 9].copy_from_slice(&w.to_be_bytes());
+        jpeg
+    }
+
+    #[test]
+    fn guest_jpeg_rejects_one_pixel_over_limit() {
+        for (w, h) in [(1921, 1080), (1920, 1081), (1080, 1920)] {
+            assert!(matches!(
+                Frame::decode_guest_jpeg(&guest_header(w, h)),
+                Err(image::ImageError::Limits(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn guest_jpeg_rejects_non_jpeg_and_huge_header() {
+        let png = Frame::filled(8, 8, [255; 4]).encode_png().unwrap();
+        for data in [png, vec![], guest_header(65535, 65535)] {
+            assert!(Frame::decode_guest_jpeg(&data).is_err());
+        }
     }
 }

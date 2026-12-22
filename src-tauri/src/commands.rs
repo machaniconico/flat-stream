@@ -748,3 +748,15 @@ mod renderer_tests {
         assert_eq!(engine.renderer_info(), selected);
     }
 }
+
+#[tauri::command]
+pub async fn set_signal_room_ice(
+    studio: Signaling<'_>,
+    room_id: String,
+    ice_servers: serde_json::Value,
+    allow_relay: bool,
+) -> StudioResult<()> {
+    signal_task(studio, move |m| {
+        m.set_room_ice(&room_id, crate::signaling::parse_ice_servers(&ice_servers)?, allow_relay)
+    }).await
+}

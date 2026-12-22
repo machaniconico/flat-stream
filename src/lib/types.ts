@@ -724,3 +724,7 @@ export interface GuestMixSettings {
   buses: BusRouting;
   recordTracks: number;
 }
+
+export interface IceServerConfig { urls: string[]; username?: string; credential?: string }
+export type GuestQuality = "standard" | "hd" | "fullhd";
+export interface GuestInviteOptions { quality?: GuestQuality; cameraOnly?: boolean }

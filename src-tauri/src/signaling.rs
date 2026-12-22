@@ -152,7 +152,142 @@ fn token() -> StudioResult<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
+pub const MAX_ICE_SERVERS: usize = 4;
+pub const MAX_ICE_URLS_PER_SERVER: usize = 4;
+pub const MAX_ICE_URLS: usize = 8;
+pub const MAX_ICE_URL_BYTES: usize = 256;
+pub const MAX_ICE_USERNAME_BYTES: usize = 256;
+pub const MAX_ICE_CREDENTIAL_BYTES: usize = 512;
+const INVALID_ICE: &str = "Invalid ICE server configuration";
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct IceServer {
+    urls: Vec<String>,
+    username: Option<String>,
+    credential: Option<String>,
+}
+
+impl fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceServer")
+            .field("url_count", &self.urls.len())
+            .finish()
+    }
+}
+
+fn valid_ice_url(url: &str) -> bool {
+    if url.len() > MAX_ICE_URL_BYTES || !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    let turn = matches!(scheme, "turn" | "turns");
+    if !turn && !matches!(scheme, "stun" | "stuns") {
+        return false;
+    }
+    let authority = match rest.split_once('?') {
+        None => rest,
+        Some((a, "transport=udp" | "transport=tcp")) if turn => a,
+        _ => return false,
+    };
+    let suffix = if let Some(ip) = authority.strip_prefix('[') {
+        let Some((ip, suffix)) = ip.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        suffix
+    } else {
+        let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+        if !crate::updater::valid_host(host) {
+            return false;
+        }
+        suffix
+    };
+    suffix.is_empty()
+        || suffix.strip_prefix(':').is_some_and(|p| {
+            !p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        })
+}
+
+fn check_ice_limits(servers: &[IceServer]) -> StudioResult<()> {
+    if servers.len() > MAX_ICE_SERVERS
+        || servers.iter().map(|s| s.urls.len()).sum::<usize>() > MAX_ICE_URLS
+    {
+        return Err(INVALID_ICE.into());
+    }
+    Ok(())
+}
+
+pub fn parse_ice_servers(value: &Value) -> StudioResult<Vec<IceServer>> {
+    let entries = value
+        .as_array()
+        .filter(|a| a.len() <= MAX_ICE_SERVERS)
+        .ok_or(INVALID_ICE)?;
+    let mut servers = Vec::new();
+    for entry in entries {
+        let urls = entry["urls"]
+            .as_array()
+            .filter(|a| (1..=MAX_ICE_URLS_PER_SERVER).contains(&a.len()))
+            .ok_or(INVALID_ICE)?;
+        let urls = urls
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|u| valid_ice_url(u))
+                    .map(str::to_owned)
+                    .ok_or(INVALID_ICE)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let turn = urls.iter().any(|u| u.starts_with("turn"));
+        let fields = entry.as_object().ok_or(INVALID_ICE)?;
+        if fields.keys().any(|key| {
+            key != "urls" && !(turn && matches!(key.as_str(), "username" | "credential"))
+        }) {
+            return Err(INVALID_ICE.into());
+        }
+        let auth = |key: &str, limit| -> StudioResult<Option<String>> {
+            if !turn {
+                return Ok(None);
+            }
+            let text = entry[key]
+                .as_str()
+                .filter(|s| (1..=limit).contains(&s.len()) && !s.contains(char::is_control))
+                .ok_or(INVALID_ICE)?;
+            Ok(Some(text.into()))
+        };
+        servers.push(IceServer {
+            urls,
+            username: auth("username", MAX_ICE_USERNAME_BYTES)?,
+            credential: auth("credential", MAX_ICE_CREDENTIAL_BYTES)?,
+        });
+    }
+    check_ice_limits(&servers)?;
+    Ok(servers)
+}
+
+pub(crate) fn attach_ice(body: &mut Value, servers: &[IceServer]) {
+    if !servers.is_empty() {
+        body["iceServers"] = Value::Array(
+            servers
+                .iter()
+                .map(|s| {
+                    let mut entry = json!({"urls":s.urls});
+                    if let Some(user) = &s.username {
+                        entry["username"] = json!(user);
+                        entry["credential"] = json!(s.credential);
+                    }
+                    entry
+                })
+                .collect(),
+        );
+    }
+}
+
 struct Room {
+    ice: Vec<IceServer>,
     info: SignalRoom,
     created: Instant,
     ttl: Duration,
@@ -301,11 +436,32 @@ impl SignalingManager {
                 created: Instant::now(),
                 ttl,
                 revision: 0,
+                ice: Vec::new(),
                 offer: None,
                 answer: None,
             },
         );
         Ok(info)
+    }
+
+    pub fn set_room_ice(
+        &self,
+        id: &str,
+        servers: Vec<IceServer>,
+        allow_relay: bool,
+    ) -> StudioResult<()> {
+        validate_room_id(id)?;
+        check_ice_limits(&servers)?;
+        let mut rooms = live(&self.rooms);
+        let room = rooms.get_mut(id).ok_or(MISSING)?;
+        if room.revision != 0 {
+            return Err("Signal offer already published".into());
+        }
+        if room.info.transport == SignalTransport::Relay && !allow_relay && !servers.is_empty() {
+            return Err("ICE relay consent required".into());
+        }
+        room.ice = servers;
+        Ok(())
     }
 
     pub fn close_room(&self, id: &str) -> bool {
@@ -319,11 +475,17 @@ impl SignalingManager {
         validate_sdp(sdp)?;
         if room.info.transport == SignalTransport::Local {
             room.publish(sdp);
+            drop(rooms);
+            if let Some(server) = lock(&self.server).as_ref() {
+                server.handle.thread().unpark();
+            }
             return Ok(());
         }
         let info = room.info.clone();
+        room.revision += 1;
+        let ice = std::mem::take(&mut room.ice);
         drop(rooms);
-        relay_request(&info, Some(sdp))?;
+        relay_request(&info, Some((sdp, &ice)))?;
         Ok(())
     }
 
@@ -358,7 +520,10 @@ fn matches_token(expected: &str, provided: &str) -> bool {
     constant_time_eq(&sha256(expected.as_bytes()), &sha256(provided.as_bytes()))
 }
 
-fn relay_request(info: &SignalRoom, offer: Option<&str>) -> StudioResult<Option<String>> {
+fn relay_request(
+    info: &SignalRoom,
+    offer: Option<(&str, &[IceServer])>,
+) -> StudioResult<Option<String>> {
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .timeout_connect(Duration::from_secs(3))
@@ -374,8 +539,10 @@ fn relay_request(info: &SignalRoom, offer: Option<&str>) -> StudioResult<Option<
         .request(method, &url)
         .set(TOKEN_HEADER, &info.room_token)
         .set("Content-Type", "application/json");
-    let result = if let Some(sdp) = offer {
-        req.send_json(json!({"sdp":sdp}))
+    let result = if let Some((sdp, ice)) = offer {
+        let mut body = json!({"sdp":sdp});
+        attach_ice(&mut body, ice);
+        req.send_json(body)
     } else {
         req.call()
     };
@@ -408,7 +575,13 @@ fn relay_request(info: &SignalRoom, offer: Option<&str>) -> StudioResult<Option<
 
 fn serve(listener: TcpListener, config: SignalingConfig, state: Arc<Runtime>, rooms: Rooms) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut purge = Instant::now();
+    let mut last_request = Instant::now();
     while !state.stop.load(Ordering::Acquire) {
+        if purge.elapsed() >= config.room_ttl.min(Duration::from_millis(250)) {
+            drop(live(&rooms));
+            purge = Instant::now();
+        }
         let mut index = 0;
         while index < workers.len() {
             if workers[index].is_finished() {
@@ -418,9 +591,16 @@ fn serve(listener: TcpListener, config: SignalingConfig, state: Arc<Runtime>, ro
             }
         }
         let Ok((mut socket, _)) = listener.accept() else {
-            thread::park_timeout(Duration::from_millis(5));
+            // Keep idle wakeups low, but accept bursts without delaying token exchanges.
+            let delay = if last_request.elapsed() < Duration::from_millis(100) {
+                1
+            } else {
+                5
+            };
+            thread::park_timeout(Duration::from_millis(delay));
             continue;
         };
+        last_request = Instant::now();
         let _ = socket.set_nonblocking(false);
         let _ = socket.set_write_timeout(Some(Duration::from_millis(250)));
         if state.connections.load(Ordering::Acquire) >= MAX_CONNECTIONS {
@@ -641,7 +821,17 @@ fn handle_request(mut reader: impl Read, rooms: &Rooms) -> Reply {
             return Err(413);
         }
         validate_sdp(sdp).map_err(|_| 400u16)?;
-        Some(sdp.to_owned())
+        let ice = if kind == "offer" {
+            value
+                .get("iceServers")
+                .map(parse_ice_servers)
+                .transpose()
+                .map_err(|_| 400u16)?
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Some((sdp.to_owned(), ice))
     } else {
         if !authenticated {
             return Err(401);
@@ -654,12 +844,14 @@ fn handle_request(mut reader: impl Read, rooms: &Rooms) -> Reply {
     if !matches_token(&room.info.room_token, &expected) {
         return Err(401);
     }
-    if let Some(sdp) = payload {
+    if let Some((sdp, ice)) = payload {
         if kind == "offer" {
+            room.ice = ice;
             room.publish(&sdp);
         } else if room.offer.is_none() || room.answer.is_some() {
             return Err(409);
         } else {
+            room.ice.clear();
             room.answer = Some(sdp);
         }
         Ok(Some(json!({"ok":true,"revision":room.revision})))
@@ -669,15 +861,64 @@ fn handle_request(mut reader: impl Read, rooms: &Rooms) -> Reply {
         } else {
             &room.answer
         };
-        Ok(data
-            .as_ref()
-            .map(|sdp| json!({"sdp":sdp,"revision":room.revision})))
+        Ok(data.as_ref().map(|sdp| {
+            let mut body = json!({"sdp":sdp,"revision":room.revision});
+            if kind == "offer" {
+                attach_ice(&mut body, &room.ice);
+            }
+            body
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_local_room_is_purged_without_access() {
+        let m = SignalingManager::default();
+        let mut config = SignalingConfig::ephemeral();
+        config.room_ttl = Duration::from_millis(20);
+        m.start(config).unwrap();
+        m.create_room("demo", None).unwrap();
+        let start = Instant::now();
+        while !lock(&m.rooms).is_empty() {
+            assert!(start.elapsed() < config.room_ttl + Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn stop_during_purge_completes() {
+        for _ in 0..50 {
+            let m = SignalingManager::default();
+            let mut config = SignalingConfig::ephemeral();
+            config.room_ttl = Duration::ZERO;
+            m.start(config).unwrap();
+            m.create_room("demo", None).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                m.stop();
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+    }
+
+    #[test]
+    fn relay_publish_takes_ice_from_room() {
+        let m = SignalingManager::default();
+        m.create_room("demo", Some("http://127.0.0.1:1")).unwrap();
+        m.set_room_ice(
+            "demo",
+            parse_ice_servers(&json!([{"urls":["stun:example.com"]}])).unwrap(),
+            true,
+        )
+        .unwrap();
+        assert!(m.publish_offer("demo", "v=0").is_err());
+        assert!(lock(&m.rooms)["demo"].ice.is_empty());
+    }
 
     #[test]
     fn local_exchange_rejects_replay_and_expires_without_network() {

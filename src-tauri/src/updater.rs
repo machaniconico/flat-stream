@@ -194,7 +194,7 @@ impl FromStr for SemVer {
     }
 }
 
-fn valid_host(host: &str) -> bool {
+pub(crate) fn valid_host(host: &str) -> bool {
     if host == "[::1]" {
         return true;
     }
