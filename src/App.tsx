@@ -197,6 +197,11 @@ function Studio() {
   usePolling(pollMonitor, previewZoom ? 32 : 200, ready && monitoring);
   usePolling(pollMeters, 100, ready && metering);
   usePolling(pollOutput, 500, ready);
+  const syncDeck = useStudio((s) => s.syncCompanionDeck);
+  const pollDeck = useStudio((s) => !!s.api.getCompanionDeckStatus &&
+    (!s.companionStatus || s.companionStatus.running || s.companionStatus.revision !== s.companionRevision));
+  useEffect(() => { if (ready) void syncDeck(); }, [ready, syncDeck]);
+  usePolling(syncDeck, 1000, ready && pollDeck);
   // ブラウザ版はエンジン側で内容が増えないので、Tauri だけで回す
   const listening = useStudio((s) => s.api.backend === "tauri" && needsLivePolling(s));
   usePolling(pollLive, 1000, ready && listening);

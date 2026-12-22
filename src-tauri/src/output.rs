@@ -1589,13 +1589,17 @@ fn clip_subtitle_cues(
         .collect()
 }
 
-fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<()> {
-    let extension = match format {
+pub(crate) fn record_extension(format: RecordFormat) -> &'static str {
+    match format {
         RecordFormat::Mp4 => "mp4",
         RecordFormat::Mkv => "mkv",
         RecordFormat::Webm => "webm",
         RecordFormat::Flv => "flv",
-    };
+    }
+}
+
+fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<()> {
+    let extension = record_extension(format);
     if path
         .extension()
         .and_then(std::ffi::OsStr::to_str)

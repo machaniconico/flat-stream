@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { CompanionDeck } from "./CompanionDeck";
 import { EngineSummary } from "./EngineSummary";
 import { encoderPresets } from "../lib/encoderPresets";
-import { localSettings } from "../lib/localSettings";
+import { localSettings, validPort } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
 import { audioLabels, codecError, videoLabels } from "../lib/codecs";
@@ -10,7 +11,7 @@ import { isOnAir, useStudio } from "../store/studio";
 import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
 const encoders: VideoEncoderKind[] = ["nvenc", "video_toolbox", "qsv", "amf", "vaapi", "x264"];
-const sections = ["出力", "映像", "診断・最適化", "リプレイ", "一般", "ホットキー", "外部連携"] as const;
+const sections = ["出力", "映像", "診断・最適化", "リプレイ", "一般", "ホットキー", "外部連携", "スマホ操作"] as const;
 const resolutions: Record<string, string> = {
   "1280x720": "720p HD (1280×720)",
   "1920x1080": "1080p フルHD (1920×1080)",
@@ -100,9 +101,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
   return (
     <Modal title="設定" onClose={() => !busy && onClose()}>
-      <div className="[&_.seg]:flex-wrap"><Segmented label="設定カテゴリ" value={tab} onChange={setTab} focusFirst
+      <div className="[&_.seg]:grid [&_.seg]:grid-cols-2 min-[460px]:[&_.seg]:grid-cols-4 [&_.seg]:gap-2 [&_.seg>button]:min-h-11 [&_.seg>button]:min-w-11"><Segmented label="設定カテゴリ" value={tab} onChange={setTab} focusFirst
         options={sections.map((value) => ({ value, label: value }))} /></div>
       {tab === "診断・最適化" ? <OptimizationPanel active={active} patch={patch} />
+        : tab === "スマホ操作" ? <CompanionDeck />
         : tab === "外部連携" ? <ObsWebsocketSettings /> : <>
       <fieldset disabled={active || busy} className="my-4 grid min-h-48 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
@@ -226,9 +228,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       {active && <p id="output-lock" className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
       </>}
       {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
-      <div className="flex justify-end gap-2 border-t border-line pt-3">
-        <button className="btn" disabled={busy} onClick={onClose}>{tab === "診断・最適化" ? "閉じる" : "キャンセル"}</button>
-        {tab !== "診断・最適化" && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
+      <div className="flex justify-end gap-2 border-t border-line pt-3 [&>button]:min-h-11">
+        <button className="btn" disabled={busy} onClick={onClose}>{tab === "診断・最適化" || tab === "スマホ操作" ? "閉じる" : "キャンセル"}</button>
+        {tab !== "診断・最適化" && tab !== "スマホ操作" && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
           {switching ? "切替中…" : busy ? "保存中…" : "設定を保存"}
         </button>}
       </div>
@@ -326,7 +328,6 @@ export function OptimizationPanel({ active, patch, fixedGoal }: {
 }
 
 const savedPort = localSettings("flat-stream.obsWebsocket.port");
-const validPort = (port: number) => Number.isInteger(port) && port >= 1024 && port <= 65535;
 
 function ObsWebsocketSettings() {
   const api = useStudio((s) => s.api);

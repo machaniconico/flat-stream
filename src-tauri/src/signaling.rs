@@ -129,7 +129,7 @@ pub fn validate_relay_url(url: &str) -> StudioResult<String> {
     }
 }
 
-fn token() -> StudioResult<String> {
+pub(crate) fn token() -> StudioResult<String> {
     let mut bytes = [0u8; 32];
     const FAILED: &str = "Room token generation failed";
     #[cfg(unix)]
@@ -516,7 +516,7 @@ impl Drop for SignalingManager {
     }
 }
 
-fn matches_token(expected: &str, provided: &str) -> bool {
+pub(crate) fn matches_token(expected: &str, provided: &str) -> bool {
     constant_time_eq(&sha256(expected.as_bytes()), &sha256(provided.as_bytes()))
 }
 

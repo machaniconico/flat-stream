@@ -1,4 +1,5 @@
 use crate::{
+    companion::{CompanionAccess, CompanionConfig, CompanionManager, CompanionStatus},
     chat::{ChatConnectConfig, ChatStatus},
     engine::{err, AudioMeters, PreviewFrame, StudioEngine, StudioModeState, StudioResult},
     engine::{GuestAudioStatus, GuestMixSettings},
@@ -759,4 +760,42 @@ pub async fn set_signal_room_ice(
     signal_task(studio, move |m| {
         m.set_room_ice(&room_id, crate::signaling::parse_ice_servers(&ice_servers)?, allow_relay)
     }).await
+}
+
+type Companion<'a> = State<'a, (Arc<StudioEngine>, Arc<CompanionManager>)>;
+
+#[tauri::command]
+pub async fn start_companion_deck(
+    studio: Companion<'_>,
+    port: u16,
+    allow_lan: bool,
+    allow_output_control: bool,
+) -> StudioResult<CompanionStatus> {
+    let (engine, manager) = studio.inner().clone();
+    let config = CompanionConfig::new(port, allow_lan, allow_output_control)?;
+    spawn_blocking(move || manager.start(engine, config)).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn stop_companion_deck(studio: Companion<'_>) -> StudioResult<CompanionStatus> {
+    let manager = studio.1.clone();
+    spawn_blocking(move || manager.stop()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn get_companion_deck_status(studio: Companion<'_>) -> StudioResult<CompanionStatus> {
+    let manager = studio.1.clone();
+    spawn_blocking(move || manager.status()).await.map_err(err)
+}
+
+#[tauri::command]
+pub async fn rotate_companion_deck_token(studio: Companion<'_>) -> StudioResult<CompanionStatus> {
+    let manager = studio.1.clone();
+    spawn_blocking(move || manager.rotate_token()).await.map_err(err)?
+}
+
+#[tauri::command]
+pub async fn get_companion_deck_access(studio: Companion<'_>) -> StudioResult<CompanionAccess> {
+    let manager = studio.1.clone();
+    spawn_blocking(move || manager.access()).await.map_err(err)?
 }

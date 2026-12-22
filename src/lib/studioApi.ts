@@ -25,6 +25,8 @@ import type {
   ObsImportResult,
   UpdateCheckResult, UpdateInstallPlan,
   ObsWsStatus,
+  CompanionStatus,
+  CompanionAccess,
   OptimizeGoal,
   OutputOptimization,
   OutputConfig,
@@ -57,6 +59,11 @@ export interface StudioApi {
   checkForUpdates?(): Promise<UpdateCheckResult>;
   prepareUpdateInstall?(version: string): Promise<UpdateInstallPlan>;
   openUpdatePage?(): Promise<void>;
+  startCompanionDeck?(port: number, allowLan: boolean, allowOutputControl: boolean): Promise<CompanionStatus>;
+  stopCompanionDeck?(): Promise<CompanionStatus>;
+  getCompanionDeckStatus?(): Promise<CompanionStatus>;
+  rotateCompanionDeckToken?(): Promise<CompanionStatus>;
+  getCompanionDeckAccess?(): Promise<CompanionAccess>;
   startObsWebsocket?(port: number, password: string | null): Promise<ObsWsStatus>;
   stopObsWebsocket?(): Promise<ObsWsStatus>;
   getObsWebsocketStatus?(): Promise<ObsWsStatus>;
@@ -169,6 +176,11 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     checkForUpdates: () => invoke("check_for_updates"),
     prepareUpdateInstall: (version) => invoke("prepare_update_install", { version }),
     openUpdatePage: () => invoke("open_update_page"),
+    startCompanionDeck: (port, allowLan, allowOutputControl) => invoke("start_companion_deck", { port, allowLan, allowOutputControl }),
+    stopCompanionDeck: () => invoke("stop_companion_deck"),
+    getCompanionDeckStatus: () => invoke("get_companion_deck_status"),
+    rotateCompanionDeckToken: () => invoke("rotate_companion_deck_token"),
+    getCompanionDeckAccess: () => invoke("get_companion_deck_access"),
     startObsWebsocket: (port, password) => invoke("start_obs_websocket", { port, password }),
     stopObsWebsocket: () => invoke("stop_obs_websocket"),
     getObsWebsocketStatus: () => invoke("get_obs_websocket_status"),

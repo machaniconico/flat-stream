@@ -38,6 +38,7 @@ import type {
   Layer,
   MagicMoveTransition,
   ObsImportReport,
+  CompanionStatus,
   OutputConfig,
   OutputStatus,
   PresetKind,
@@ -205,6 +206,10 @@ export interface StudioState {
   toggleRecording(): Promise<void>;
   startStreaming(url: string, config: Partial<OutputConfig>): Promise<string | null>;
   stopStreaming(): Promise<void>;
+  companionStatus: CompanionStatus | null;
+  companionRevision: number;
+  companionUnavailable: boolean;
+  syncCompanionDeck(): Promise<void>;
   pollOutput(): Promise<void>;
 
   /** 成功なら null、失敗ならエラー文言 */
@@ -234,7 +239,11 @@ export const makeId = (prefix: string) =>
 let chain: Promise<unknown> = Promise.resolve();
 const latest = new Map<string, () => Promise<unknown>>();
 
-function enqueue<T>(task: () => Promise<T>): Promise<T> {
+// 同期待ち中に値や参照が元に戻る操作も検出するため、実行時ではなく投入時に進める (SYNC-6)
+let companionSyncLocalSeq = 0;
+
+function enqueue<T>(task: () => Promise<T>, kind: "write" | "read" = "write"): Promise<T> {
+  if (kind === "write") companionSyncLocalSeq++;
   const next = chain.then(task);
   chain = next.catch(() => undefined);
   return next;
@@ -273,6 +282,9 @@ let subtitleBeforeClear: SubtitleDisplay | null = null;
 let liveSubtitleSkipped = false;
 
 const initialData = () => ({
+  companionStatus: null,
+  companionRevision: 0,
+  companionUnavailable: false,
   updateCheck: null,
   updatePlan: null,
   updateError: null,
@@ -840,7 +852,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const engine = await api().getProject();
       if (epoch !== projectEpoch) return;
       absorbLive(engine);
-    }).catch(() => {
+    }, "read").catch(() => {
       // 次の周期で再試行する。停止・切断の直後でも needsLivePolling が true のままになる
       if (epoch === projectEpoch) set({ liveSyncPending: true });
     });
@@ -1878,6 +1890,56 @@ export const useStudio = create<StudioState>()((set, get) => {
       } finally {
         await get().pollOutput();
         setPending("streaming", false);
+      }
+    },
+
+    async syncCompanionDeck() {
+      const engine = api();
+      if (!engine.getCompanionDeckStatus) return;
+      const previous = get().companionStatus;
+      const epoch = projectEpoch;
+      try {
+        const status = await engine.getCompanionDeckStatus();
+        // 起動・停止コマンドの結果を古いポーリング応答で戻さない。
+        if (engine !== api() || previous !== get().companionStatus) return;
+        set({ companionStatus: status, companionUnavailable: false });
+        if (status.revision === get().companionRevision) return;
+        // キュー待ち中のローカル編集も検出する。
+        const localSeq = companionSyncLocalSeq;
+        await enqueue(async () => {
+          if (epoch !== projectEpoch || get().companionStatus !== status) return;
+          // 先行する mergeLive のコメント取り込み後を比較の基準にする。
+          const before = get();
+          const [remote, mode] = await Promise.all([engine.getProject(), engine.getStudioMode()]);
+          const now = get();
+          const local = now.project;
+          if (epoch !== projectEpoch || now.companionStatus !== status || localSeq !== companionSyncLocalSeq ||
+              local.audio_sources !== before.project.audio_sources || local.comments !== before.project.comments ||
+              local.highlights !== before.project.highlights || local.slides !== before.project.slides ||
+              now.currentSlideId !== before.currentSlideId || now.studioMode !== before.studioMode) return;
+
+          const muted = new Map(remote.audio_sources.map(item => [item.id, item.muted]));
+          const pins = new Map(remote.comments.map(item => [item.id, item.pinned]));
+          const selected = mode.selectedSlideId;
+          const change = selected && selected !== now.currentSlideId && local.slides.some(s => s.id === selected);
+          if (change) revision++;
+          set({
+            companionRevision: status.revision,
+            project: {
+              ...local,
+              audio_sources: local.audio_sources.map(item => ({ ...item, muted: muted.get(item.id) ?? item.muted })),
+              comments: mergeOrdered(local.comments, remote.comments).map(item =>
+                ({ ...item, pinned: pins.get(item.id) ?? item.pinned })),
+              highlights: mergeOrdered(local.highlights, remote.highlights),
+            },
+            ...(change && { currentSlideId: selected, selectedLayerId: null, transition: null }),
+            studioMode: mode,
+            programTransition: null,
+          });
+        }, "read");
+      } catch {
+        // 未同期の revision を残し、次の周期で再取得する。
+        if (engine === api()) set({ companionUnavailable: true });
       }
     },
 

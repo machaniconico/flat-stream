@@ -25,6 +25,9 @@ use std::{
 };
 
 mod capture;
+mod companion;
+pub(crate) use companion::stream_configured;
+pub use companion::CompanionStudioState;
 mod guest;
 mod soundboard;
 pub use guest::*;

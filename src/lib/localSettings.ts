@@ -22,3 +22,5 @@ export function localSettings(key: string) {
     },
   };
 }
+
+export const validPort = (port: number) => Number.isInteger(port) && port >= 1024 && port <= 65535;

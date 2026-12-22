@@ -728,3 +728,17 @@ export interface GuestMixSettings {
 export interface IceServerConfig { urls: string[]; username?: string; credential?: string }
 export type GuestQuality = "standard" | "hd" | "fullhd";
 export interface GuestInviteOptions { quality?: GuestQuality; cameraOnly?: boolean }
+
+export interface CompanionStatus {
+  running: boolean;
+  port: number | null;
+  address: string | null;
+  allowLan: boolean;
+  allowOutputControl: boolean;
+  clientActive: boolean;
+  revision: number;
+  lastRecordingPath: string | null;
+  lastError: string | null;
+}
+
+export interface CompanionAccess { url: string }

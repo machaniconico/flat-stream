@@ -1,3 +1,4 @@
+pub mod companion;
 pub mod chat;
 pub mod signaling;
 mod commands;
@@ -24,10 +25,12 @@ pub fn run() {
     studio.select_renderer_backend(flat_render::BackendPreference::from_env());
     let signaling = Arc::new(signaling::SignalingManager::default());
     let obs = Arc::new(obs_ws::ObsWsManager::default());
+    let companion = Arc::new(companion::CompanionManager::new());
     tauri::Builder::default()
         .manage(studio.clone())
         .manage(signaling.clone())
         .manage(obs.clone())
+        .manage((studio.clone(), companion.clone()))
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
             commands::select_renderer_backend,
@@ -38,6 +41,11 @@ pub fn run() {
             commands::stop_os_monitor,
             commands::get_os_monitor_status,
             commands::simulate_os_event,
+            commands::start_companion_deck,
+            commands::stop_companion_deck,
+            commands::get_companion_deck_status,
+            commands::rotate_companion_deck_token,
+            commands::get_companion_deck_access,
             commands::start_obs_websocket,
             commands::stop_obs_websocket,
             commands::get_obs_websocket_status,
@@ -131,6 +139,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 signaling.stop();
                 obs.stop();
+                companion.stop();
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();
                 let _ = studio.stop_virtual_camera();
