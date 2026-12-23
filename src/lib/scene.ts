@@ -99,7 +99,11 @@ export const filterDefaults = {
   color_grade: { type: "color_grade", preset: "sepia", intensity: 1 },
   scroll: { type: "scroll", offset_x: 0, offset_y: 0 },
   vignette: { type: "vignette", strength: 0.5, softness: 0.5 },
+  background_removal: { type: "background_removal", mode: "transparent", strength: 1,
+    edge_feather: 0.25, temporal_smoothing: 0.5, background_blur: 0.5, background_color: "#00b140" },
 } satisfies Record<LayerFilterKind["type"], LayerFilterKind>;
+
+const keyColor = (color: string) => /^#[0-9a-f]{6}$/i.test(color) ? color : filterDefaults.chroma_key.key_color;
 
 function sanitizeFilter(k: LayerFilterKind): LayerFilterKind {
   const limit = (v: number, fallback: number, min = 0, max = 1) => clamp(finiteOr(v, fallback), min, max);
@@ -120,11 +124,21 @@ function sanitizeFilter(k: LayerFilterKind): LayerFilterKind {
       return { type: k.type, offset_x: limit(k.offset_x, 0, -1), offset_y: limit(k.offset_y, 0, -1) };
     case "vignette":
       return { type: k.type, strength: limit(k.strength, 0.5), softness: limit(k.softness, 0.5) };
+    case "background_removal": {
+      const d = filterDefaults.background_removal;
+      const unit = (v: number, fallback: number, max = 1) =>
+        limit(Number.isFinite(Math.fround(v)) ? v : fallback, fallback, 0, max);
+      return { ...k, strength: unit(k.strength, d.strength),
+        edge_feather: unit(k.edge_feather, d.edge_feather),
+        temporal_smoothing: unit(k.temporal_smoothing, d.temporal_smoothing, 0.95),
+        background_blur: unit(k.background_blur, d.background_blur),
+        background_color: keyColor(k.background_color) };
+    }
     case "chroma_key": {
       const d = filterDefaults.chroma_key;
       return {
         type: k.type,
-        key_color: /^#[0-9a-f]{6}$/i.test(k.key_color) ? k.key_color : d.key_color,
+        key_color: keyColor(k.key_color),
         similarity: limit(k.similarity, d.similarity),
         smoothness: limit(k.smoothness, d.smoothness),
         spill: limit(k.spill, d.spill),

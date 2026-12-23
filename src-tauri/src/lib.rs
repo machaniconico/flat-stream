@@ -131,6 +131,9 @@ pub fn run() {
             commands::toggle_subtitle_overlay,
             commands::update_dual_canvas,
             commands::update_output_config,
+            commands::get_texture_share_capability,
+            commands::start_texture_share,
+            commands::stop_texture_share,
             commands::get_virtual_camera_capability,
             commands::start_virtual_camera,
             commands::stop_virtual_camera,
@@ -161,6 +164,7 @@ pub fn run() {
                 companion.stop();
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();
+                let _ = studio.stop_texture_share();
                 let _ = studio.stop_virtual_camera();
                 let _ = studio.stop_replay_buffer();
                 for result in [studio.stop_recording(), studio.stop_streaming()] {

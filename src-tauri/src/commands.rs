@@ -490,6 +490,26 @@ pub async fn run_preflight_check(
 }
 
 #[tauri::command]
+pub async fn get_texture_share_capability(
+    studio: Studio<'_>,
+) -> StudioResult<flat_capture::texture_share::TextureShareCapability> {
+    blocking(studio, |_| {
+        use flat_capture::texture_share::*;
+        Ok(texture_share_capability_with(platform_texture_share_backend().as_deref()))
+    }).await
+}
+
+#[tauri::command]
+pub async fn start_texture_share(studio: Studio<'_>, name: Option<String>) -> StudioResult<()> {
+    blocking(studio, move |engine| engine.start_texture_share(name)).await
+}
+
+#[tauri::command]
+pub async fn stop_texture_share(studio: Studio<'_>) -> StudioResult<()> {
+    blocking(studio, StudioEngine::stop_texture_share).await
+}
+
+#[tauri::command]
 pub async fn get_virtual_camera_capability(
     studio: Studio<'_>,
 ) -> StudioResult<flat_output::VirtualCameraCapability> {

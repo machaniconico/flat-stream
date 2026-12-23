@@ -6,15 +6,20 @@ use crate::multistream::{
     StreamTargetRequest, StreamTargetStatus, Target,
 };
 use flat_audio::BusOutputs;
+use flat_capture::texture_share::{
+    validate_texture_output_name, TextureShareBackend, DEFAULT_NAME,
+};
 use flat_core::{
     redact_sensitive_text, OutputConfig, Project, RecordFormat, Slide, VideoEncoderKind,
 };
+use flat_output::texture_share::{TextureShareConfig, TextureShareOutput};
 use flat_output::{
     slice_cues_for_window, ClipOrientation, ExportInfo, FfmpegConfig, FfmpegOutput,
     HighlightRingBuffer, OutputStats, StreamUrl, SubtitleCue, VirtualCameraConfig,
     VirtualCameraOutput,
 };
 use flat_render::Frame;
+
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -22,11 +27,82 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[derive(Default)]
+struct TextureSlot {
+    state: Mutex<(Option<Frame>, bool)>,
+    ready: Condvar,
+}
+
+struct TextureRoute {
+    name: String,
+    slot: Arc<TextureSlot>,
+    sender: Option<JoinHandle<()>>,
+}
+
+impl TextureRoute {
+    fn start(name: String, mut output: TextureShareOutput) -> StudioResult<Self> {
+        let slot = Arc::new(TextureSlot::default());
+        let receiver = slot.clone();
+        let sender = thread::Builder::new()
+            .name("flat-texture-share".into())
+            .spawn(move || loop {
+                let frame = {
+                    let mut state = receiver
+                        .ready
+                        .wait_while(lock(&receiver.state), |(frame, closed)| {
+                            frame.is_none() && !*closed
+                        })
+                        .unwrap_or_else(|error| error.into_inner());
+                    if state.1 {
+                        break;
+                    }
+                    state.0.take().expect("pending texture frame")
+                };
+                // Never hold the slot or scene lock during device I/O.
+                if let Err(error) = output.write_frame(&frame) {
+                    eprintln!("Texture share stopped: {error}");
+                    break;
+                }
+            })
+            .map_err(err)?;
+        Ok(Self {
+            name,
+            slot,
+            sender: Some(sender),
+        })
+    }
+
+    fn submit(&self, frame: Frame) {
+        lock(&self.slot.state).0 = Some(frame);
+        self.slot.ready.notify_one();
+    }
+
+    fn finished(&self) -> bool {
+        self.sender.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for TextureRoute {
+    fn drop(&mut self) {
+        lock(&self.slot.state).1 = true;
+        self.slot.ready.notify_one();
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.join();
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct BackgroundRemovalCapability {
+    pub backend: String,
+    pub model: bool,
+}
 
 const HIGHLIGHT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -84,6 +160,7 @@ struct Sink {
 #[derive(Default)]
 pub(crate) struct OutputPipeline {
     camera: Option<VirtualCameraOutput>,
+    texture: Option<TextureRoute>,
     replay: bool,
     recording: Sink,
     streaming: StreamSink,
@@ -97,6 +174,10 @@ pub(crate) struct OutputPipeline {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputStatus {
+    #[serde(default)]
+    pub texture_share_live: bool,
+    #[serde(default)]
+    pub texture_share_name: Option<String>,
     #[serde(default)]
     pub virtual_camera_live: bool,
     #[serde(default)]
@@ -117,6 +198,8 @@ pub struct OutputStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_removal: Option<BackgroundRemovalCapability>,
     pub available_encoders: Vec<VideoEncoderKind>,
     #[serde(default)]
     pub encoders_by_codec: HashMap<&'static str, Vec<VideoEncoderKind>>,
@@ -597,6 +680,65 @@ pub(crate) struct Worker {
 }
 
 impl StudioEngine {
+    pub fn start_texture_share(&self, name: Option<String>) -> StudioResult<()> {
+        self.open_texture(name, TextureShareOutput::start)
+    }
+
+    #[doc(hidden)]
+    pub fn start_texture_share_with(
+        &self,
+        backend: Arc<dyn TextureShareBackend>,
+        name: Option<String>,
+    ) -> StudioResult<()> {
+        self.open_texture(name, |config| TextureShareOutput::start_with(backend, config))
+    }
+
+    fn open_texture(
+        &self,
+        name: Option<String>,
+        open: impl FnOnce(TextureShareConfig) -> Result<TextureShareOutput, flat_output::OutputError>,
+    ) -> StudioResult<()> {
+        let name = name.unwrap_or_else(|| DEFAULT_NAME.into());
+        validate_texture_output_name(&name).map_err(err)?;
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        if let Some(route) = scene.output.live_texture() {
+            return if route.name == name {
+                Ok(())
+            } else {
+                Err("Texture share is already running".into())
+            };
+        }
+        let finished = scene.output.texture.take();
+        let settings = &scene.project.output;
+        let config = TextureShareConfig {
+            name: name.clone(),
+            width: settings.width,
+            height: settings.height,
+        };
+        drop(scene);
+        drop(finished);
+        let route = TextureRoute::start(name, open(config).map_err(err)?)?;
+        self.start_output_privacy_monitor();
+        let mut scene = lock(&self.scene);
+        self.ensure_worker(&mut worker)?;
+        scene.output.texture = Some(route);
+        Ok(())
+    }
+
+    pub fn stop_texture_share(&self) -> StudioResult<()> {
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        let route = scene.output.texture.take();
+        let active = scene.output.active();
+        drop(scene);
+        drop(route);
+        if !active {
+            worker.take().map_or(Ok(()), Worker::stop)?;
+        }
+        Ok(())
+    }
+
     pub fn start_virtual_camera(&self, device: Option<String>) -> StudioResult<()> {
         let mut worker = lock(&self.worker);
         let scene = lock(&self.scene);
@@ -973,7 +1115,10 @@ impl StudioEngine {
             .as_mut()
             .and_then(|camera| camera.is_live().then(|| camera.device().to_owned()));
         let output = &scene.output;
+        let texture_share_name = output.texture_name();
         OutputStatus {
+            texture_share_live: texture_share_name.is_some(),
+            texture_share_name,
             virtual_camera_live: virtual_camera_device.is_some(),
             virtual_camera_device,
             recording_paused: output.recording.encoder.is_some()
@@ -1179,6 +1324,10 @@ impl StudioEngine {
         let supported = cfg!(unix) && ffmpeg_available && !available_encoders.is_empty();
         let capture = lock(&self.scene).capture_status();
         SystemCapabilities {
+            background_removal: Some(BackgroundRemovalCapability {
+                backend: "builtin-heuristic".into(),
+                model: false,
+            }),
             available_encoders,
             encoders_by_codec,
             os: std::env::consts::OS,
@@ -1215,6 +1364,7 @@ impl StudioEngine {
 impl Drop for StudioEngine {
     fn drop(&mut self) {
         self.stop_whisper_subtitles();
+        let _ = self.stop_texture_share();
         let _ = self.stop_virtual_camera();
         let _ = self.stop_replay_buffer();
         let _ = self.stop_recording();
@@ -1223,6 +1373,14 @@ impl Drop for StudioEngine {
 }
 
 impl OutputPipeline {
+    fn live_texture(&self) -> Option<&TextureRoute> {
+        self.texture.as_ref().filter(|route| !route.finished())
+    }
+
+    pub(crate) fn texture_name(&self) -> Option<String> {
+        self.live_texture().map(|route| route.name.clone())
+    }
+
     pub(crate) fn config(config: &OutputConfig) -> StudioResult<FfmpegConfig> {
         // レンダラー(flat-render)と同じ上限。超える設定で開始すると最初のフレームで止まるので開始前に拒否する
         if !flat_core::canvas_size_supported(config.width, config.height) {
@@ -1244,14 +1402,14 @@ impl OutputPipeline {
         crate::updater::OnAirSnapshot {
             recording: self.recording.encoder.is_some(),
             replay: self.replay,
-            virtual_camera: self.camera.is_some(),
+            virtual_camera: self.camera.is_some() || self.live_texture().is_some(),
             streaming: live && self.targets.is_empty(),
             multistream: live && !self.targets.is_empty(),
         }
     }
 
     pub(crate) fn active(&self) -> bool {
-        self.camera.is_some() || self.capturing()
+        self.camera.is_some() || self.live_texture().is_some() || self.capturing()
     }
 
     pub(crate) fn capturing(&self) -> bool {
@@ -1313,13 +1471,23 @@ impl OutputPipeline {
         self.streaming.write(&frame, &audio.stream);
         if let Some(ring) = &mut self.highlight {
             let (width, height) = self.highlight_size;
-            let frame = if (frame.width, frame.height) == (width, height) {
-                frame
+            // Reuse the full-size buffer for sharing when replay is downscaled.
+            let replay = if (frame.width, frame.height) != (width, height) {
+                let resized = frame.cover_resize(width, height);
+                if let Some(route) = &self.texture {
+                    route.submit(frame);
+                }
+                resized
             } else {
-                frame.cover_resize(width, height)
+                if let Some(route) = &self.texture {
+                    route.submit(frame.clone());
+                }
+                frame
             };
-            ring.push_captured_frame(frame, audio, captured_at_ms)
+            ring.push_captured_frame(replay, audio, captured_at_ms)
                 .map_err(err)?;
+        } else if let Some(route) = &self.texture {
+            route.submit(frame);
         }
         Ok(())
     }
@@ -1427,7 +1595,9 @@ impl StudioState {
                 sizes.push(target.size());
             }
         }
-        if (program || self.output.camera.is_some()) && !sizes.contains(&size) {
+        if (program || self.output.camera.is_some() || self.output.texture.is_some())
+            && !sizes.contains(&size)
+        {
             sizes.push(size);
         }
         let mut program_frame = None;
@@ -1457,6 +1627,8 @@ impl StudioState {
                         }
                         if program {
                             program_frame = Some(frame);
+                        } else if let Some(route) = &self.output.texture {
+                            route.submit(frame);
                         }
                     }
                 }
@@ -1511,6 +1683,14 @@ impl Worker {
                         let mut scene = lock(&scene);
                         let interval =
                             Duration::from_secs_f64(1.0 / f64::from(scene.project.output.fps));
+                        if scene
+                            .output
+                            .texture
+                            .as_ref()
+                            .is_some_and(TextureRoute::finished)
+                        {
+                            scene.output.texture = None;
+                        }
                         scene.output_tick();
                         let missed = (started.elapsed().as_nanos() / interval.as_nanos()) as u64;
                         let output = &mut scene.output;
@@ -1915,7 +2095,165 @@ mod preflight_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use flat_capture::texture_share::{
+        MemoryTextureHub, TexturePublisher, TextureReceiver, TextureSenderInfo, TextureShareError,
+        TextureShareKind, TextureShareProbe,
+    };
     use flat_core::HighlightMarker;
+    use std::sync::mpsc;
+
+    struct SlowBackend {
+        hub: MemoryTextureHub,
+        started: mpsc::Sender<u8>,
+    }
+
+    struct SlowPublisher(Box<dyn TexturePublisher>, mpsc::Sender<u8>);
+
+    impl TexturePublisher for SlowPublisher {
+        fn publish(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<(), TextureShareError> {
+            let _ = self.1.send(rgba[0]);
+            thread::sleep(Duration::from_millis(60));
+            self.0.publish(rgba, w, h)
+        }
+    }
+
+    impl TextureShareBackend for SlowBackend {
+        fn kind(&self) -> TextureShareKind {
+            self.hub.kind()
+        }
+
+        fn probe(&self) -> TextureShareProbe {
+            self.hub.probe()
+        }
+
+        fn senders(&self) -> Result<Vec<TextureSenderInfo>, TextureShareError> {
+            self.hub.senders()
+        }
+
+        fn open_receiver(&self, name: &str) -> Result<Box<dyn TextureReceiver>, TextureShareError> {
+            self.hub.open_receiver(name)
+        }
+
+        fn open_publisher(
+            &self,
+            name: &str,
+            width: u32,
+            height: u32,
+        ) -> Result<Box<dyn TexturePublisher>, TextureShareError> {
+            Ok(Box::new(SlowPublisher(
+                self.hub.open_publisher(name, width, height)?,
+                self.started.clone(),
+            )))
+        }
+    }
+
+    #[test]
+    fn slow_texture_share_publish_does_not_stall_output_worker() {
+        let engine = StudioEngine::new();
+        let hub = MemoryTextureHub::new();
+        let (started, received) = mpsc::channel();
+        let backend = SlowBackend {
+            hub: hub.clone(),
+            started,
+        };
+        {
+            let mut scene = lock(&engine.scene);
+            scene.project.output.width = 16;
+            scene.project.output.height = 16;
+        }
+        engine
+            .start_texture_share_with(Arc::new(backend), None)
+            .unwrap();
+        let mut reader = hub.open_receiver(DEFAULT_NAME).unwrap();
+        {
+            // Keep automatic ticks out of this controlled burst of program frames.
+            let mut scene = lock(&engine.scene);
+            let mut send = |value| {
+                scene
+                    .output
+                    .send(
+                        Frame::filled(16, 16, [value, 0, 0, 255]),
+                        BusOutputs::default(),
+                        &[],
+                    )
+                    .unwrap();
+            };
+            let wait = Duration::from_secs(5);
+            send(1);
+            while received.recv_timeout(wait).unwrap() != 1 {}
+            let start = Instant::now();
+            for value in 2..=100 {
+                send(value);
+            }
+            assert!(start.elapsed() < Duration::from_millis(60));
+            assert_eq!(received.recv_timeout(wait).unwrap(), 100);
+            let mut latest = 0;
+            while latest != 100 {
+                assert!(reader
+                    .receive(wait, &mut |view| latest = view.data[0])
+                    .unwrap());
+            }
+        }
+        engine.stop_texture_share().unwrap();
+        assert_eq!(hub.publisher_count(), 0);
+    }
+
+    #[test]
+    fn failed_texture_share_is_not_live_and_can_restart_immediately() {
+        let engine = StudioEngine::new();
+        let hub = Arc::new(MemoryTextureHub::new());
+        {
+            let mut scene = lock(&engine.scene);
+            scene.project.output.width = 16;
+            scene.project.output.height = 16;
+            scene.project.output.fps = 1;
+        }
+        engine.start_texture_share_with(hub.clone(), None).unwrap();
+        assert_eq!(hub.publisher_count(), 1);
+        // Let the worker complete its first tick before forcing a failed publish.
+        let mut reader = hub.open_receiver(DEFAULT_NAME).unwrap();
+        assert!(reader.receive(Duration::from_secs(5), &mut |_| {}).unwrap());
+        hub.set_available(false);
+        {
+            // Keep the worker from reaping the route while the sender exits.
+            let scene = lock(&engine.scene);
+            let route = scene.output.texture.as_ref().unwrap();
+            route.submit(Frame::filled(16, 16, [0, 0, 0, 255]));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !route.finished() {
+                assert!(Instant::now() < deadline, "texture sender did not exit");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(hub.publisher_count(), 0);
+        }
+        let stats = engine.get_output_stats();
+        assert!(!stats.texture_share_live);
+        assert!(stats.texture_share_name.is_none());
+        assert!(!engine.on_air_snapshot().virtual_camera);
+        assert!(!lock(&engine.scene).output.active());
+
+        hub.set_available(true);
+        engine.start_texture_share_with(hub.clone(), None).unwrap();
+        assert_eq!(hub.publisher_count(), 1);
+        assert!(engine.get_output_stats().texture_share_live);
+        engine.stop_texture_share().unwrap();
+    }
+
+    #[test]
+    fn start_texture_share_starts_output_privacy_monitor() {
+        let engine = StudioEngine::new();
+        let mut project = engine.get_project();
+        project.privacy_guard.enabled = true;
+        engine
+            .import_project_json(&project.to_json().unwrap())
+            .unwrap();
+        assert!(!lock(&engine.os_monitor).status().running);
+        engine
+            .start_texture_share_with(Arc::new(MemoryTextureHub::new()), None)
+            .unwrap();
+        assert!(lock(&engine.os_monitor).status().running);
+        engine.stop_texture_share().unwrap();
+    }
 
     #[test]
     fn retimes_subtitles_across_a_capture_gap() {

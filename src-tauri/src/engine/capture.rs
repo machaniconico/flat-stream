@@ -229,7 +229,7 @@ fn native_video_target(
             match backend {
                 WindowsGraphicsCapture => Some(WgcWindow { hwnd: id.into() }),
                 ScreenCaptureKit => Some(SckWindow { window_id: id }),
-                PipeWirePortal => None,
+                PipeWirePortal | NativeCaptureBackend::Spout | NativeCaptureBackend::Syphon => None,
             }
         }
         _ => None,

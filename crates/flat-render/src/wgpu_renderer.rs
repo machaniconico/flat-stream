@@ -138,6 +138,15 @@ fn pipeline(device: &wgpu::Device, shader: &ShaderSource) -> wgpu::RenderPipelin
     })
 }
 impl WgpuRenderer {
+    pub fn with_segmenter(mut self, backend: std::sync::Arc<dyn crate::segment::Segmenter>) -> Self {
+        self.software = self.software.with_segmenter(backend);
+        self
+    }
+
+    pub fn segment_stats(&self) -> crate::segment::SegmentStats {
+        self.software.segment_stats()
+    }
+
     pub const STAGING_BUFFER_CACHE_CAPACITY: usize = 4;
     pub const STAGING_BUFFER_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 

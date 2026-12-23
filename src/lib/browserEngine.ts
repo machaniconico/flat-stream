@@ -1,5 +1,6 @@
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
+import { validTextureName } from "./localSettings";
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { validTranslationEndpoint } from "./translation";
 import { sliceClipSubtitles } from "./clipBuffer";
@@ -345,6 +346,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let replayBufferActive = false;
   let pausedAt: number | null = null;
   const demoCamera = "/dev/video10";
+  let textureShareName: string | null = null;
   let virtualCameraDevice: string | null = null;
   let lastTrigger: number | null = null;
   let nextMarker = 0;
@@ -389,7 +391,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     fallbackReason: demoFallback, gpuErrorCount: 0,
   };
   const requireIdle = () => {
-    if (capturing() || virtualCameraDevice !== null) {
+    if (capturing() || textureShareName !== null || virtualCameraDevice !== null) {
       throw "Stop recording, streaming, virtual camera and replay before changing the project or output format";
     }
   };
@@ -655,6 +657,16 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     updateDirector: (config) => call(() => {
       Object.assign(project, parseDirector(config));
     }),
+    getTextureShareCapability: () => call(() => ({
+      backend: null, inputAvailable: false, outputAvailable: false, defaultName: "Flat Stream",
+      setupHint: "デスクトップ版で利用できます。",
+    })),
+    startTextureShare: (name) => call(() => {
+      if (textureShareName !== null) throw new Error("Texture share is already running");
+      if (!validTextureName(name ?? "Flat Stream")) throw new Error("Invalid texture sender name");
+      textureShareName = name ?? "Flat Stream";
+    }),
+    stopTextureShare: () => call(() => { textureShareName = null; }),
     getVirtualCameraCapability: () => call(() => ({
       backend: "v4l2",
       available: false,
@@ -1096,6 +1108,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         detectHighlight();
         return {
           ...(targets.length && { streamTargets: targets.map((t) => ({ ...t.status })) }),
+          textureShareLive: textureShareName !== null, textureShareName,
           virtualCameraLive: virtualCameraDevice !== null,
           virtualCameraDevice,
           recordingPaused: pausedAt !== null,
@@ -1118,6 +1131,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     }),
     getSystemCapabilities: () =>
       call(() => ({
+        backgroundRemoval: { backend: "builtin-heuristic", model: false },
         availableEncoders: ["x264"],
         encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
         os: "browser",

@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { CompanionDeck } from "./CompanionDeck";
 import { EngineSummary } from "./EngineSummary";
 import { encoderPresets } from "../lib/encoderPresets";
-import { localSettings, validPort } from "../lib/localSettings";
+import { localSettings, validPort, textureName, textureSettings, validTextureName } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
 import { audioLabels, codecError, videoLabels } from "../lib/codecs";
@@ -41,6 +41,25 @@ async function applyRecommendation(recommended: OutputConfig, patch?: (changes: 
   const failure = await setOutputConfig({ ...project.output, ...changes });
   if (!failure) patch?.(changes);
   return failure;
+}
+
+function TextureSettings() {
+  const [name, setName] = useState(textureName);
+  const valid = validTextureName(name);
+  const [temporary, setTemporary] = useState(false);
+  return <section aria-label="テクスチャ共有" className="section space-y-2">
+    <h3 className="heading">テクスチャ共有</h3>
+    <label className="block">
+      <span className="label">送信者名</span>
+      <input className="field" value={name} aria-invalid={!valid} aria-describedby="texture-name-hint"
+        onChange={(e) => setName(e.target.value)}
+        onBlur={() => { if (valid) setTemporary(!textureSettings.write(name)); }} />
+    </label>
+    <p id="texture-name-hint" aria-live="polite" className={valid ? "text-muted" : "text-warn"}>
+      {!valid ? "半角英数字を含む64文字以内で入力してください。空白は途中のみ、記号は - と _ が使えます。"
+        : temporary ? "保存できなかったため、このセッションでのみ有効です。" : "次回の共有開始時に使用します。"}
+    </p>
+  </section>;
 }
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
@@ -106,7 +125,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         options={sections.map((value) => ({ value, label: value }))} /></div>
       {tab === "診断・最適化" ? <OptimizationPanel active={active} patch={patch} />
         : tab === "スマホ操作" ? <CompanionDeck />
-        : tab === "外部連携" ? <><AccountLinks /><ObsWebsocketSettings /></> : <>
+        : tab === "外部連携" ? <><TextureSettings /><AccountLinks /><ObsWebsocketSettings /></> : <>
       <fieldset disabled={active || busy} className="my-4 grid min-h-48 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>

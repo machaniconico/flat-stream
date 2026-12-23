@@ -1,4 +1,5 @@
 pub mod compositor;
+pub mod segment;
 pub mod shader;
 pub mod wgpu_renderer;
 pub use compositor::*;

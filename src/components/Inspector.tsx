@@ -324,6 +324,7 @@ const filterNames = {
   color_grade: "カラーグレーディング",
   scroll: "スクロール",
   vignette: "ビネット",
+  background_removal: "背景透過",
   chroma_key: "クロマキー",
   color_correction: "色調補正",
   sharpen: "シャープ",
@@ -331,6 +332,7 @@ const filterNames = {
 } satisfies Record<LayerFilterKind["type"], string>;
 
 function FilterControls({ kind, change }: { kind: LayerFilterKind; change: (kind: LayerFilterKind) => void }) {
+  const backend = useStudio((s) => s.capabilities?.backgroundRemoval);
   const slider = (label: string, value: number, onChange: (value: number) => void, min = 0, max = 1) => (
     <Slider label={label} value={value} min={min} max={max} step={0.01}
       display={value.toFixed(2)} onChange={onChange} />
@@ -374,6 +376,27 @@ function FilterControls({ kind, change }: { kind: LayerFilterKind; change: (kind
       return <>
         {slider("周辺減光", kind.strength, (strength) => change({ ...kind, strength }))}
         {slider("柔らかさ", kind.softness, (softness) => change({ ...kind, softness }))}
+      </>;
+    case "background_removal":
+      return <>
+        <label className="block">
+          <span className="label">モード</span>
+          <select className="field" value={kind.mode}
+            onChange={(e) => change({ ...kind, mode: e.target.value as typeof kind.mode })}>
+            <option value="transparent">透過</option>
+            <option value="blur">ぼかし</option>
+            <option value="color">単色</option>
+          </select>
+        </label>
+        {slider("強度", kind.strength, (strength) => change({ ...kind, strength }))}
+        {slider("エッジフェザー", kind.edge_feather, (edge_feather) => change({ ...kind, edge_feather }))}
+        {slider("時間平滑化", kind.temporal_smoothing, (temporal_smoothing) => change({ ...kind, temporal_smoothing }), 0, 0.95)}
+        {kind.mode === "blur" && slider("ぼかし量", kind.background_blur, (background_blur) => change({ ...kind, background_blur }))}
+        {kind.mode === "color" && <ColorInput label="背景色" value={kind.background_color}
+          onChange={(background_color) => change({ ...kind, background_color })} />}
+        <p role="status" className="text-xs text-muted">
+          {backend?.model ? backend.backend : "内蔵の簡易推定です。背景が単色に近い環境で使えます。"}
+        </p>
       </>;
     case "chroma_key":
       return <>
@@ -421,7 +444,7 @@ function FilterEditor({ layer }: { layer: Layer }) {
       <h3 className="heading">フィルタ</h3>
       <div className="grid grid-cols-2 gap-2">
         {Object.values(filterDefaults).map((kind) => (
-          <button key={kind.type} type="button" className={kind.type === "color_grade" ? "btn col-span-2" : "btn"}
+          <button key={kind.type} type="button" className={kind.type === "color_grade" || kind.type === "background_removal" ? "btn col-span-2" : "btn"}
             onClick={() => save([...filters, { id: makeId("filter"), enabled: true, kind: { ...kind } }])}>
             <Plus size={14} aria-hidden />{filterNames[kind.type]}
           </button>

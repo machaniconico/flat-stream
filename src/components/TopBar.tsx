@@ -42,13 +42,17 @@ export function TopBar() {
   const virtualCameraLive = output?.virtualCameraLive ?? false;
   const simulated = useStudio((s) => s.api.backend === "browser");
   const camera = useStudio((s) => s.cameraCapability);
+  const texture = useStudio((s) => s.textureShareCapability);
+  const textureLive = !!output?.textureShareLive;
+  const textureDescription = useId();
+  const textureHint = !simulated && !textureLive && !texture?.outputAvailable ? texture?.setupHint : null;
   const cameraDescription = useId();
   const cameraHint = simulated ? camera?.setupHint ?? "仮想カメラ（デモ）"
     : virtualCameraLive ? `仮想カメラを停止（${output?.virtualCameraDevice ?? ""}）`
     : camera?.setupHint ?? (camera ? `仮想カメラを開始（${camera.defaultDevice}）` : undefined);
   const onAir = isOnAir(output);
-  const liveReason = virtualCameraLive ? "仮想カメラ出力中" : "録画・配信・リプレイ中";
-  const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || onAir;
+  const liveReason = textureLive ? "テクスチャ共有中" : virtualCameraLive ? "仮想カメラ出力中" : "録画・配信・リプレイ中";
+  const historyBlocked = pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || pending.textureShare || onAir;
   const canUndo = useStudio((s) => s.canUndo);
   const canRedo = useStudio((s) => s.canRedo);
   const bindings = loadHotkeys();
@@ -170,6 +174,16 @@ export function TopBar() {
             <Video size={15} aria-hidden className="hidden 2xl:block" />
             VCAM{simulated && " デモ"} {pending.virtualCamera ? "…" : virtualCameraLive ? "ON" : "OFF"}
           </button>
+          {(simulated || texture?.backend) && <>
+            <button type="button" className="btn whitespace-nowrap px-1.5 pointer-coarse:min-h-11"
+              aria-label="テクスチャ共有" aria-pressed={textureLive} aria-busy={pending.textureShare}
+              aria-describedby={textureHint ? textureDescription : undefined} title={textureHint ?? output?.textureShareName ?? undefined}
+              disabled={pending.textureShare || pending.project || (!simulated && !textureLive && !texture?.outputAvailable)}
+              onClick={() => void useStudio.getState().toggleTextureShare()}>
+              {simulated ? "共有 デモ" : texture?.backend === "spout" ? "Spout" : "Syphon"} {pending.textureShare ? "…" : textureLive ? "ON" : "OFF"}
+            </button>
+            {textureHint && <span className="sr-only" id={textureDescription}>{textureHint}</span>}
+          </>}
           {cameraHint && <span className="sr-only" id={cameraDescription}>{cameraHint}</span>}
           <button type="button" className="btn px-1.5" aria-pressed={replay} disabled={pending.replay}
             onClick={() => void (replay ? stopReplayBuffer() : startReplayBuffer())}>

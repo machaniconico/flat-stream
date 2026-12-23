@@ -624,8 +624,9 @@ impl StudioEngine {
     }
 
     pub fn list_video_targets(&self) -> Vec<flat_capture::VideoCaptureTarget> {
+        let exclude = lock(&self.scene).output.texture_name();
+        let targets = flat_capture::devices::list_video_targets_excluding(exclude);
         let mut specs = lock(&self.video_specs);
-        let targets = flat_capture::list_video_targets();
         *specs = Some(
             targets.iter().map(|target| target.source_spec.clone()).collect(),
         );

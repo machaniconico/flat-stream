@@ -1,3 +1,4 @@
+pub mod texture_share;
 pub mod ffmpeg;
 pub mod highlight;
 pub mod rtmp;

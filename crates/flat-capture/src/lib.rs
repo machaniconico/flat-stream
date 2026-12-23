@@ -1,3 +1,4 @@
+pub mod texture_share;
 pub mod native;
 pub mod native_linux;
 pub mod native_macos;

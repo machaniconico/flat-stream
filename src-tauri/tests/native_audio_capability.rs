@@ -86,6 +86,8 @@ fn system_capabilities_reports_native_audio_additively() {
     assert_eq!(top.len(), 13);
     top.insert("nativeAudio".to_string());
     assert_eq!(top.len(), 14);
+    top.insert("backgroundRemoval".to_string());
+    assert_eq!(top.len(), 15);
     assert_eq!(keys_of(&value), top);
 
     assert_eq!(keys_of(&value["nativeAudio"]), expected(&NATIVE_AUDIO_KEYS));

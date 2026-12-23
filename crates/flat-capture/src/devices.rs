@@ -137,6 +137,10 @@ pub fn parse_camera(path: &str, name: Option<&str>) -> Option<VideoCaptureTarget
 }
 
 pub fn list_video_targets() -> Vec<VideoCaptureTarget> {
+    list_video_targets_excluding(None)
+}
+
+pub fn list_video_targets_excluding(exclude: Option<String>) -> Vec<VideoCaptureTarget> {
     use VideoTargetKind::*;
     let mut targets = vec![
         target(Screen, "screen-0".into(), "既定の画面", None),
@@ -164,6 +168,11 @@ pub fn list_video_targets() -> Vec<VideoCaptureTarget> {
                     targets.push(camera);
                 }
             }
+        }
+    }
+    if !cfg!(test) {
+        if let Some(backend) = crate::texture_share::platform_texture_share_backend() {
+            targets.extend(crate::texture_share::discover(backend, exclude));
         }
     }
     let mut seen = HashSet::new();

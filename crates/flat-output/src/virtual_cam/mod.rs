@@ -91,12 +91,7 @@ pub fn validate_virtual_camera_device_for(
     if backend == VirtualCameraBackend::V4l2 {
         return validate_virtual_camera_device(device);
     }
-    if device.len() <= 64
-        && device.trim() == device
-        && device.bytes().any(|c| c.is_ascii_alphanumeric())
-        && device
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b'-' | b'_'))
+    if flat_capture::texture_share::validate_texture_output_name(device).is_ok()
     {
         Ok(())
     } else {

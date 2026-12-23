@@ -11,7 +11,7 @@ import {
   type SubtitleDisplay,
 } from "./scene";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
-import { filterPixels, sourceWindow } from "./filters";
+import { backgroundMattes, filterPixels, type MatteState, proxySize, sourceWindow } from "./filters";
 import type { Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
@@ -374,6 +374,13 @@ function drawWidget(ctx: CanvasRenderingContext2D, { widget, comment }: WidgetOv
   }
 }
 
+export function effectiveFilters(layer: Layer) {
+  return privacyPriority(layer) > 0 ? [] : layer.filters?.filter((f) => f.enabled) ?? [];
+}
+
+const matteStates = new Map<string, MatteState>();
+let proxyCanvas: HTMLCanvasElement | undefined;
+
 function drawLayer(
   ctx: CanvasRenderingContext2D,
   layer: Layer,
@@ -401,7 +408,7 @@ function drawLayer(
   const blur = outputBlurRadius(t.blur_radius, scale);
   ctx.save();
   ctx.globalAlpha = t.opacity;
-  const filters = privacyPriority(layer) > 0 ? undefined : layer.filters?.filter((f) => f.enabled);
+  const filters = effectiveFilters(layer);
   if (blur > 0 || filters?.length) {
     // flat-render と同じく「レイヤー自身」をぼかす(背後の映像はぼかさない)。
     // scratch はレイヤー全体ではなく「レイヤー矩形 ∩ (キャンバスを各辺 pad 広げた領域)」だけ確保する。
@@ -444,7 +451,22 @@ function drawLayer(
         if (filters?.some((f) => f.kind.type !== "flip") && off.getImageData && off.putImageData) {
           const image = off.getImageData(0, 0, area.width, area.height);
           if (image?.data?.length === area.width * area.height * 4) {
-            filterPixels(image.data, area.width, filters, region);
+            let mattes;
+            if (filters.some((f) => f.kind.type === "background_removal" && f.kind.strength > 0)) {
+              const [w, h] = proxySize(fullW, fullH);
+              proxyCanvas ??= document.createElement("canvas");
+              proxyCanvas.width = w;
+              proxyCanvas.height = h;
+              const proxy = proxyCanvas.getContext("2d", { willReadFrequently: true });
+              if (!proxy) {
+                ctx.restore();
+                return;
+              }
+              proxy.scale(w / r.width, h / r.height);
+              paint(proxy, { ...r, x: 0, y: 0 }, { ...canvas, x: canvas.x - r.x, y: canvas.y - r.y });
+              mattes = backgroundMattes(layer.id, proxy.getImageData(0, 0, w, h).data, w, h, filters, time, matteStates);
+            }
+            filterPixels(image.data, area.width, filters, region, mattes);
             off.putImageData(image, 0, 0);
           }
         }
@@ -482,7 +504,7 @@ export function drawOverlays(
     // 内容は flat-render と同じく画面外クランプ前の矩形に配置する
     const r = { x: offsetX + t.x * scale, y: offsetY + t.y * scale, width: t.width * scale, height: t.height * scale };
     if (!(r.width > 0 && r.height > 0)) continue;
-    if (privacyPriority(overlay.layer) === 0 && overlay.layer.filters?.some((f) => f.enabled)) {
+    if (effectiveFilters(overlay.layer).length) {
       // Native output already contains the filtered card. Painting it twice
       // would fill keyed holes or compound partial alpha.
       if (!exactCover) drawLayer(ctx, overlay.layer, r, scale, 0, { x: 0, y: 0, width: spec.width, height: spec.height }, overlay);

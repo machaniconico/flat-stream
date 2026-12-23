@@ -140,6 +140,10 @@ function parseFilter(raw: Json, where: string): LayerFilter {
       parsed.key_color = [integer(rgb[0], path, 0, 255), integer(rgb[1], path, 0, 255), integer(rgb[2], path, 0, 255)];
       continue;
     }
+    if (parsed.type === "background_removal" && key === "mode") {
+      parsed.mode = oneOf(kind[key], ["transparent", "blur", "color"] as const, path, parsed.mode);
+      continue;
+    }
     if (parsed.type === "color_grade" && key === "preset") {
       parsed.preset = oneOf(kind[key], colorGradePresets, path, parsed.preset);
       continue;

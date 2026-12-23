@@ -55,6 +55,8 @@ pub enum NativeCaptureError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NativeCaptureBackend {
+    Spout,
+    Syphon,
     WindowsGraphicsCapture,
     PipeWirePortal,
     ScreenCaptureKit,
@@ -69,6 +71,8 @@ pub enum PortalSources {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NativeCaptureTarget {
+    Spout { sender: String },
+    Syphon { sender: String },
     PrimaryDisplay { backend: NativeCaptureBackend },
     WgcDisplay { index: u32 },
     WgcWindow { hwnd: u64 },
@@ -312,15 +316,28 @@ impl NativeCaptureBackend {
             Self::WindowsGraphicsCapture => "wgc",
             Self::PipeWirePortal => "portal",
             Self::ScreenCaptureKit => "sck",
+            Self::Spout => "spout",
+            Self::Syphon => "syphon",
         }
     }
 }
 pub fn is_native_spec(s: &str) -> bool {
+    // A malformed texture prefix must never fall through to a desktop grab.
     ["wgc:", "portal:", "sck:"].iter().any(|p| s.starts_with(p))
+        || s.split_once(':').is_some_and(|(prefix, _)| {
+            let prefix = prefix.trim();
+            prefix.eq_ignore_ascii_case("spout") || prefix.eq_ignore_ascii_case("syphon")
+        })
 }
 impl NativeCaptureTarget {
     pub fn parse(s: &str) -> Result<Self, Error> {
         let invalid = || Error::InvalidTarget(s.into());
+        if let Some(name) = s.strip_prefix("spout:").or_else(|| s.strip_prefix("syphon:")) {
+            crate::texture_share::validate_texture_sender_name(name).map_err(|_| invalid())?;
+            let sender = name.to_owned();
+            let target = if s.starts_with("spout:") { Self::Spout { sender } } else { Self::Syphon { sender } };
+            return (target.to_spec() == s).then_some(target).ok_or_else(invalid);
+        }
         let (prefix, id) = s.rsplit_once(':').ok_or_else(invalid)?;
         let number = || id.parse::<u32>().map_err(|_| invalid());
         let target = match (prefix, id) {
@@ -363,6 +380,8 @@ impl NativeCaptureTarget {
     }
     pub fn to_spec(&self) -> String {
         match self {
+            Self::Spout { sender } => format!("spout:{sender}"),
+            Self::Syphon { sender } => format!("syphon:{sender}"),
             Self::PrimaryDisplay { backend } => format!("{}:display:primary", backend.as_str()),
             Self::WgcDisplay { index } => format!("wgc:display:{index}"),
             Self::WgcWindow { hwnd } => format!("wgc:window:{hwnd:#x}"),
@@ -380,6 +399,8 @@ impl NativeCaptureTarget {
     }
     pub fn backend(&self) -> NativeCaptureBackend {
         match self {
+            Self::Spout { .. } => NativeCaptureBackend::Spout,
+            Self::Syphon { .. } => NativeCaptureBackend::Syphon,
             Self::PrimaryDisplay { backend } => *backend,
             Self::WgcDisplay { .. } | Self::WgcWindow { .. } => {
                 NativeCaptureBackend::WindowsGraphicsCapture
@@ -513,7 +534,7 @@ mod platform {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -845,6 +866,15 @@ impl HybridCaptureSource {
         let backend: Box<dyn NativeBackend> = if policy == NativeCapturePolicy::Off {
             Box::new(Unsupported(DISABLED.into()))
         } else if Some(target) != NativeCaptureBackend::for_current_os() {
+            if matches!(target, NativeCaptureBackend::Spout | NativeCaptureBackend::Syphon) {
+                if let Some(b) = crate::texture_share::platform_texture_share_backend()
+                    .filter(|b| b.kind().native() == target)
+                {
+                    return Self::new(Box::new(crate::texture_share::TextureShareNativeBackend::new(
+                        b, Duration::from_secs(10),
+                    )), config, fallback);
+                }
+            }
             Box::new(Unsupported(format!(
                 "{} is not supported on this OS",
                 target.as_str()
@@ -859,6 +889,9 @@ impl HybridCaptureSource {
         ffmpeg_bin: &str,
         kind: FfmpegCaptureKind,
     ) -> Result<Self, CaptureError> {
+        if matches!(config.target, NativeCaptureTarget::Spout { .. } | NativeCaptureTarget::Syphon { .. }) {
+            return Self::open(config, None);
+        }
         let bin = ffmpeg_bin.to_owned();
         let (w, h, fps) = (config.width, config.height, config.fps);
         Self::open(
@@ -920,6 +953,8 @@ impl VideoSource for HybridCaptureSource {
             NativeCaptureBackend::WindowsGraphicsCapture => "native-wgc",
             NativeCaptureBackend::PipeWirePortal => "native-portal",
             NativeCaptureBackend::ScreenCaptureKit => "native-sck",
+            NativeCaptureBackend::Spout => "native-spout",
+            NativeCaptureBackend::Syphon => "native-syphon",
         }
     }
     fn dimensions(&self) -> (u32, u32) {

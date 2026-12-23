@@ -77,8 +77,9 @@ impl Frame {
         }
     }
 
-    pub fn pixel(&self, x: i32, y: i32) -> Option<[u8; 4]> {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+    pub fn pixel(&self, x: impl Into<i64>, y: impl Into<i64>) -> Option<[u8; 4]> {
+        let (x, y) = (x.into(), y.into());
+        if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             return None;
         }
         let idx = ((y as u32 * self.width + x as u32) * 4) as usize;
@@ -90,8 +91,9 @@ impl Frame {
         ])
     }
 
-    pub fn set_pixel(&mut self, x: i32, y: i32, color: [u8; 4]) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+    pub fn set_pixel(&mut self, x: impl Into<i64>, y: impl Into<i64>, color: [u8; 4]) {
+        let (x, y) = (x.into(), y.into());
+        if x < 0 || y < 0 || x >= self.width as i64 || y >= self.height as i64 {
             return;
         }
         let idx = ((y as u32 * self.width + x as u32) * 4) as usize;

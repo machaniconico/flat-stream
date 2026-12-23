@@ -91,6 +91,7 @@ pub trait Renderer {
 #[derive(Debug, Clone)]
 pub struct SoftwareRenderer {
     pub style: RenderStyle,
+    segmentation: std::sync::Arc<crate::segment::Pipeline>,
 }
 
 impl Default for SoftwareRenderer {
@@ -101,13 +102,20 @@ impl Default for SoftwareRenderer {
 
 impl SoftwareRenderer {
     pub fn new() -> Self {
-        Self {
-            style: RenderStyle::default(),
-        }
+        Self::with_style(RenderStyle::default())
+    }
+
+    pub fn with_segmenter(mut self, backend: std::sync::Arc<dyn crate::segment::Segmenter>) -> Self {
+        self.segmentation = std::sync::Arc::new(crate::segment::Pipeline::new(backend));
+        self
+    }
+
+    pub fn segment_stats(&self) -> crate::segment::SegmentStats {
+        self.segmentation.stats()
     }
 
     pub fn with_style(style: RenderStyle) -> Self {
-        Self { style }
+        Self { style, segmentation: Default::default() }
     }
 
     /// Renders a slide at the target canvas size, substituting captured frames
@@ -212,7 +220,22 @@ impl SoftwareRenderer {
         else {
             return;
         };
-        crate::filters::apply_region(&mut temp, filters, sample);
+        if filters.iter().any(crate::segment::active) {
+            let (w, h) = crate::segment::proxy_size(region.full_w, region.full_h);
+            let proxy = if let Some(source) = captured {
+                source.cover_resize(w, h)
+            } else {
+                let mut image = Frame::new(w, h);
+                let scale = mapping.scale * w.max(h) as f32 / region.full_w.max(region.full_h) as f32;
+                let tile = LayerRegion { full_w: w, full_h: h, x0: 0, y0: 0 };
+                draw_layer_content(&mut image, layer, scale, tile, widgets);
+                image
+            };
+            let mattes = self.segmentation.run(&layer.id, widgets.now_ms, proxy, filters);
+            crate::filters::apply_with_mattes(&mut temp, filters, sample, &mattes);
+        } else {
+            crate::filters::apply_region(&mut temp, filters, sample);
+        }
         if let Some(bounds) = crop {
             apply_crop_mask(&mut temp, bounds, region);
         }

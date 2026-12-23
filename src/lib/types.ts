@@ -64,6 +64,8 @@ export type LayerFilterKind =
   | { type: "color_grade"; preset: ColorGradePreset; intensity: number }
   | { type: "scroll"; offset_x: number; offset_y: number }
   | { type: "vignette"; strength: number; softness: number }
+  | { type: "background_removal"; mode: "transparent" | "blur" | "color"; strength: number;
+      edge_feather: number; temporal_smoothing: number; background_blur: number; background_color: string }
   | { type: "chroma_key"; key_color: string; similarity: number; smoothness: number; spill: number }
   | { type: "color_correction"; brightness: number; contrast: number; saturation: number; gamma: number }
   | { type: "sharpen"; amount: number }
@@ -426,8 +428,8 @@ export interface VideoCaptureTarget {
   name: string;
   kind: VideoTargetKind;
   sourceSpec: string;
-  width: number | null;
-  height: number | null;
+  width?: number | null;
+  height?: number | null;
 }
 
 export interface CaptureStatus {
@@ -440,6 +442,8 @@ export interface CaptureStatus {
 
 /** OutputStatus / SystemCapabilities は Rust 側で camelCase */
 export interface OutputStatus {
+  textureShareLive?: boolean;
+  textureShareName?: string | null;
   virtualCameraLive?: boolean;
   virtualCameraDevice?: string | null;
   recordingPaused: boolean;
@@ -452,6 +456,14 @@ export interface OutputStatus {
   streamingError: string | null;
   highlightSeconds: number;
   capture: CaptureStatus;
+}
+
+export interface TextureShareCapability {
+  backend: "spout" | "syphon" | null;
+  inputAvailable: boolean;
+  outputAvailable: boolean;
+  defaultName: string;
+  setupHint: string | null;
 }
 
 export interface VirtualCameraCapability {
@@ -493,6 +505,7 @@ export interface NativeAudioCapability {
 }
 
 export interface SystemCapabilities {
+  backgroundRemoval?: { backend: string; model: boolean };
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;
   os: string;

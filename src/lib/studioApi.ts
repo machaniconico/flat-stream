@@ -45,6 +45,7 @@ import type {
   RendererPreference,
   RendererStatus,
   SystemCapabilities,
+  TextureShareCapability,
   VirtualCameraCapability,
   TopicItem,
   WhisperConfig,
@@ -80,6 +81,9 @@ export interface StudioApi {
   setGuestAudioMix?(roomId: string, mix: GuestMixSettings): Promise<GuestMixSettings>;
   stopGuestAudio?(roomId: string): Promise<boolean>;
   setGuestFrame?(roomId: string, jpeg: string | null): Promise<void>;
+  getTextureShareCapability(): Promise<TextureShareCapability>;
+  startTextureShare(name: string | null): Promise<void>;
+  stopTextureShare(): Promise<void>;
   getVirtualCameraCapability(): Promise<VirtualCameraCapability>;
   startVirtualCamera(device: string | null): Promise<void>;
   stopVirtualCamera(): Promise<void>;
@@ -166,6 +170,8 @@ export interface StudioApi {
 export interface TauriStudioApi extends StudioApi {
   readonly backend: "tauri";
   getOutputStats(): Promise<OutputStatus & {
+    textureShareLive: boolean;
+    textureShareName: string | null;
     virtualCameraLive: boolean;
     virtualCameraDevice: string | null;
   }>;
@@ -254,6 +260,9 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     updateDualCanvas: (config) => invoke("update_dual_canvas", { config }),
     diagnoseAndOptimizeOutput: (goal = "auto") => invoke("diagnose_and_optimize_output", { goal }),
     updateOutputConfig: (config) => invoke("update_output_config", { config }),
+    getTextureShareCapability: () => invoke("get_texture_share_capability"),
+    startTextureShare: (name) => invoke("start_texture_share", { name }),
+    stopTextureShare: () => invoke("stop_texture_share"),
     getVirtualCameraCapability: () => invoke("get_virtual_camera_capability"),
     startVirtualCamera: (device) => invoke("start_virtual_camera", { device }),
     stopVirtualCamera: () => invoke("stop_virtual_camera"),

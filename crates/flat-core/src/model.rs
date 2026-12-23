@@ -735,6 +735,28 @@ fn default_rgb_key() -> [u8; 3] {
     [0, 177, 64]
 }
 
+fn sanitize_key_color(key_color: &mut String) {
+    if !key_color
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        *key_color = default_key_color();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundMode {
+    #[default]
+    Transparent,
+    Blur,
+    Color,
+}
+
+fn default_feather() -> f32 {
+    0.25
+}
+
 fn default_half() -> f32 {
     0.5
 }
@@ -777,6 +799,20 @@ pub enum LayerFilterKind {
         strength: f32,
         #[serde(default = "default_half")]
         softness: f32,
+    },
+    BackgroundRemoval {
+        #[serde(default)]
+        mode: BackgroundMode,
+        #[serde(default = "default_one")]
+        strength: f32,
+        #[serde(default = "default_feather")]
+        edge_feather: f32,
+        #[serde(default = "default_half")]
+        temporal_smoothing: f32,
+        #[serde(default = "default_half")]
+        background_blur: f32,
+        #[serde(default = "default_key_color")]
+        background_color: String,
     },
     ChromaKey {
         #[serde(default = "default_key_color")]
@@ -834,18 +870,22 @@ impl LayerFilterKind {
                 *strength = finite_or(*strength, 0.5).clamp(0.0, 1.0);
                 *softness = finite_or(*softness, 0.5).clamp(0.0, 1.0);
             }
+            Self::BackgroundRemoval {
+                strength, edge_feather, temporal_smoothing, background_blur, background_color, ..
+            } => {
+                *strength = finite_or(*strength, 1.0).clamp(0.0, 1.0);
+                *edge_feather = finite_or(*edge_feather, default_feather()).clamp(0.0, 1.0);
+                *temporal_smoothing = finite_or(*temporal_smoothing, 0.5).clamp(0.0, 0.95);
+                *background_blur = finite_or(*background_blur, 0.5).clamp(0.0, 1.0);
+                sanitize_key_color(background_color);
+            }
             Self::ChromaKey {
                 key_color,
                 similarity,
                 smoothness,
                 spill,
             } => {
-                if !key_color
-                    .strip_prefix('#')
-                    .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
-                {
-                    *key_color = default_key_color();
-                }
+                sanitize_key_color(key_color);
                 *similarity = finite_or(*similarity, default_similarity()).clamp(0.0, 1.0);
                 *smoothness = finite_or(*smoothness, default_smoothness()).clamp(0.0, 1.0);
                 *spill = finite_or(*spill, default_spill()).clamp(0.0, 1.0);

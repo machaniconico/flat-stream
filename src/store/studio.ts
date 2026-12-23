@@ -1,3 +1,4 @@
+import { textureName } from "../lib/localSettings";
 import { definition, streamError } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
 import type { OAuthStatus, OAuthStreamKey, StreamPlatform, StreamTarget, StreamTargetRequest } from "../lib/types";
@@ -48,6 +49,7 @@ import type {
   Slide,
   RendererPreference,
   SystemCapabilities,
+  TextureShareCapability,
   VirtualCameraCapability,
   UpdateCheckResult, UpdateInstallPlan,
   WhisperConfig,
@@ -100,6 +102,7 @@ export interface StudioState {
   completedTopicIds: string[];
   keystroke: Keystroke | null;
   pushKeystroke(text: string): Promise<void>;
+  toggleTextureShare(name?: string | null): Promise<void>;
   toggleVirtualCamera(device?: string | null): Promise<void>;
   updateSmartZoom(patch: Partial<DirectorConfig["smart_zoom"]>): void;
   updateKeystrokeOverlay(patch: Partial<DirectorConfig["keystroke_overlay"]>): void;
@@ -110,6 +113,7 @@ export interface StudioState {
   rendererPreference: RendererPreference;
   selectRendererBackend(preference: RendererPreference): Promise<void>;
   capabilities: SystemCapabilities | null;
+  textureShareCapability: TextureShareCapability | null;
   cameraCapability: VirtualCameraCapability | null;
   meters: AudioMeters | null;
   tab: SidebarTab;
@@ -132,6 +136,7 @@ export interface StudioState {
   pending: {
     renderer: boolean;
     update: boolean;
+    textureShare: boolean;
     virtualCamera: boolean;
     studio: boolean;
     replay: boolean;
@@ -315,6 +320,7 @@ const initialData = () => ({
   recordingPath: null,
   rendererPreference: "auto" as RendererPreference,
   capabilities: null,
+  textureShareCapability: null,
   cameraCapability: null,
   meters: null,
   tab: "inspector" as SidebarTab,
@@ -331,6 +337,7 @@ const initialData = () => ({
   pending: {
     renderer: false,
     update: false,
+    textureShare: false,
     virtualCamera: false,
     studio: false,
     replay: false,
@@ -403,7 +410,7 @@ export function programSlide(state: StudioState, now = performance.now()) {
 export const isCapturing = (output: OutputStatus | null) =>
   Boolean(output?.recording.live || output?.streaming.live || output?.replayBufferActive);
 
-export const isOnAir = (output: OutputStatus | null) => isCapturing(output) || !!output?.virtualCameraLive;
+export const isOnAir = (output: OutputStatus | null) => isCapturing(output) || !!output?.virtualCameraLive || !!output?.textureShareLive;
 
 /** チャット接続中か文字起こし中、または取り込みの再試行が残っている間は、エンジン側で増える内容を取り込み続ける */
 export const needsLivePolling = (
@@ -591,7 +598,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
   const restore = async (from: Snapshot[], to: Snapshot[]) => {
     const { pending, output } = get();
-    if (pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || isOnAir(output)) return;
+    if (pending.project || pending.recording || pending.streaming || pending.replay || pending.virtualCamera || pending.textureShare || isOnAir(output)) return;
     const target = from.pop();
     if (!target) return;
     to.push(snapshot());
@@ -730,7 +737,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     return cameraCapability;
   };
 
-  const changeOutput = async (key: "recording" | "replay" | "virtualCamera", run: () => Promise<void>) => {
+  const changeOutput = async (key: "recording" | "replay" | "virtualCamera" | "textureShare", run: () => Promise<void>) => {
     if (get().pending[key]) return;
     setPending(key, true);
     try {
@@ -935,6 +942,10 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
       // ffmpeg の探索は時間がかかるので画面表示を待たせない
       void refreshCameraCapability();
+      const engine = api();
+      void engine.getTextureShareCapability().then((textureShareCapability) => {
+        if (engine === api()) set({ textureShareCapability });
+      }).catch(() => { if (engine === api()) set({ textureShareCapability: null }); });
       api()
         .getSystemCapabilities()
         .then((capabilities) => set({ capabilities, rendererPreference: capabilities.renderer?.preference ?? "auto" }))
@@ -1736,6 +1747,10 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (patch.enabled === true) void ensurePrivacyMonitor();
     },
     updateAutoHighlight: (patch) => updateDirector("auto_highlight", patch),
+    toggleTextureShare: (name = textureName()) => changeOutput("textureShare", async () => {
+      if (get().output?.textureShareLive) return api().stopTextureShare();
+      await api().startTextureShare(name);
+    }),
     toggleVirtualCamera: (device = null) => changeOutput("virtualCamera", async () => {
       if (get().output?.virtualCameraLive) return api().stopVirtualCamera();
       const camera = device === null && api().backend === "tauri" ? await refreshCameraCapability() : null;

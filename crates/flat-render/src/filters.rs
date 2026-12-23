@@ -60,13 +60,30 @@ fn apply(frame: &mut Frame, filters: &[LayerFilter]) {
     );
 }
 
-pub fn apply_region(frame: &mut Frame, filters: &[LayerFilter], mut region: LayerRegion) {
+pub fn apply_region(frame: &mut Frame, filters: &[LayerFilter], region: LayerRegion) {
+    apply_with_mattes(frame, filters, region, &[]);
+}
+
+pub(crate) fn apply_with_mattes(
+    frame: &mut Frame,
+    filters: &[LayerFilter],
+    mut region: LayerRegion,
+    mattes: &[crate::segment::Matte],
+) {
+    let mut mattes = mattes.iter();
     if frame.data.is_empty() {
         return;
     }
     for filter in filters.iter().filter(|f| f.enabled) {
         region.transform(&filter.kind, frame.width, frame.height, false);
         match &filter.kind {
+            LayerFilterKind::BackgroundRemoval { strength, .. } => {
+                if *strength > 0.0 {
+                    if let Some(matte) = mattes.next() {
+                        matte.apply(frame, region);
+                    }
+                }
+            }
             LayerFilterKind::LumaKey {
                 luma_min,
                 luma_max,

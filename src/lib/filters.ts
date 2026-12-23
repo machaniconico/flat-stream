@@ -45,19 +45,42 @@ export function sourceWindow(local: Rect, width: number, height: number, filters
   return { x, y, fullW, fullH, signX, signY, dx: left - x, dy: top - y };
 }
 
-export function filterPixels(data: Uint8ClampedArray, width: number, filters: LayerFilter[], window?: ReturnType<typeof sourceWindow>) {
+export function filterPixels(data: Uint8ClampedArray, width: number, filters: LayerFilter[], window?: ReturnType<typeof sourceWindow>, mattes?: Map<string, Matte>) {
   if (!data.length || width <= 0) return;
   const height = data.length / (4 * width);
   const region = window ?? sourceWindow({ x: 0, y: 0, width, height }, width, height, filters);
   const { fullW, fullH } = region;
   let { x: left, y: top, signX, signY } = region;
-  for (const { enabled, kind: k } of filters) {
+  for (const { id, enabled, kind: k } of filters) {
     if (!enabled) continue;
     switch (k.type) {
       case "flip":
         if (k.horizontal) signX *= -1;
         if (k.vertical) signY *= -1;
         break;
+      case "background_removal": {
+        const matte = mattes?.get(id);
+        if (!matte || !k.strength) break;
+        const { w, h, alpha, background } = matte;
+        // Remaining flips have already been painted into the tile, but not into this matte.
+        const axis = (x: number, sign: number, size: number, full: number) => {
+          const pos = sign < 0 ? full - 1 - x : x;
+          return size === full ? pos : Math.max(0, Math.min(size - 1, (pos + 0.5) * size / full - 0.5));
+        };
+        for (let row = 0; row < height; row++) {
+          const y = axis((top + row) % fullH, signY, h, fullH);
+          for (let col = 0; col < width; col++) {
+            const x = axis((left + col) % fullW, signX, w, fullW);
+            const i = (row * width + col) * 4;
+            const keep = 1 - k.strength * (1 - sample(alpha, w, h, x, y) / 255);
+            if (!background) data[i + 3] = Math.round(data[i + 3]! * keep);
+            else for (let c = 0; c < 3; c++) {
+              data[i + c] = Math.round(data[i + c]! * keep + sample(background[c]!, w, h, x, y) * (1 - keep));
+            }
+          }
+        }
+        break;
+      }
       case "luma_key":
         for (let i = 0; i < data.length; i += 4) {
           const y = Math.min(1, luma(data[i]!, data[i + 1]!, data[i + 2]!) / 255);
@@ -164,4 +187,173 @@ export function filterPixels(data: Uint8ClampedArray, width: number, filters: La
       }
     }
   }
+}
+
+export function proxySize(w: number, h: number): [number, number] {
+  if (Math.min(w, h) <= 0) return [0, 0];
+  const m = Math.max(w, h);
+  const side = (s: number) => Math.max(1, Math.round(s * 256 / m));
+  return m <= 256 ? [w, h] : [side(w), side(h)];
+}
+
+export function heuristicMatte(data: Uint8ClampedArray, w: number, h: number) {
+  const b = Math.max(1, Math.floor(Math.min(w, h) / 16));
+  const end = Math.max(b, Math.floor(2 * h / 3));
+  const refs: number[][] = [];
+  for (const [x0, x1, y0, y1] of [[0, w, 0, b], [0, b, b, end], [w - b, w, b, end]] as const) {
+    let r = 0, g = 0, blue = 0, n = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const i = 4 * (y * w + x);
+      if (data[i + 3]! >= 128) {
+        r += data[i]!; g += data[i + 1]!; blue += data[i + 2]!; n++;
+      }
+    }
+    if (n) refs.push([r, g, blue].map((sum) => Math.floor(sum / n)));
+  }
+  const raw = new Uint8Array(w * h);
+  if (!refs.length) return raw.fill(255);
+  for (let i = 0; i < raw.length; i++) {
+    let d = 144;
+    for (const ref of refs) {
+      d = Math.min(d, Math.abs(data[i * 4]! - ref[0]!) + Math.abs(data[i * 4 + 1]! - ref[1]!)
+        + Math.abs(data[i * 4 + 2]! - ref[2]!));
+    }
+    raw[i] = Math.max(0, d - 48) * 255 / 96;
+  }
+  const median = new Uint8Array(9);
+  return raw.map((_, i) => {
+    const x = i % w, y = Math.floor(i / w);
+    let n = 0;
+    for (let j = y - 1; j <= y + 1; j++) for (let k = x - 1; k <= x + 1; k++) {
+      median[n++] = raw[Math.max(0, Math.min(h - 1, j)) * w + Math.max(0, Math.min(w - 1, k))]!;
+    }
+    return median.sort()[4]!;
+  });
+}
+
+export const smoothingQ = (s: number) => Math.round(Math.max(0, Math.min(0.95, s)) * 256);
+export function emaStep(state: Uint16Array, raw: Uint8Array, q: number) {
+  return raw.map((v, i) => {
+    state[i] = (state[i]! * q + (v << 8) * (256 - q) + 128) >> 8;
+    return Math.min(255, (state[i]! + 128) >> 8);
+  });
+}
+export const featherRadius = (f: number, w: number, h: number) =>
+  Math.min(8, Math.round(f * Math.min(w, h) / 16));
+
+function spatial(data: Uint8Array, w: number, h: number, r: number, minimum = false) {
+  const n = 2 * r + 1;
+  for (const [lines, len, step, pitch] of [[h, w, 1, w], [w, h, w, 1]] as const) {
+    const out = new Uint8Array(data.length);
+    for (let j = 0; j < lines; j++) {
+      const at = (i: number) => data[j * pitch + Math.max(0, Math.min(len - 1, i)) * step]!;
+      let sum = 0;
+      for (let k = -r; k <= r; k++) sum += at(k);
+      for (let i = 0; i < len; i++) {
+        let v = 255;
+        if (minimum) {
+          for (let k = i - r; k <= i + r && v; k++) v = Math.min(v, at(k));
+        } else {
+          v = Math.round(sum / n);
+          sum += at(i + r + 1) - at(i - r);
+        }
+        out[j * pitch + i * step] = v;
+      }
+    }
+    data = out;
+  }
+  return data;
+}
+
+export function featherMatte(mask: Uint8Array, w: number, h: number, r: number) {
+  return r ? spatial(spatial(mask, w, h, r, true), w, h, r) : mask.slice();
+}
+
+interface Matte {
+  w: number;
+  h: number;
+  alpha: Uint8Array;
+  background?: Uint8Array[];
+}
+export interface MatteState {
+  tick: number;
+  hash: string;
+  raw: Uint8Array;
+  ema: Uint16Array;
+}
+
+// FNV-1a 64, split into words to avoid per-byte BigInt allocation.
+function fingerprint(data: Uint8ClampedArray) {
+  let hi = 0xcbf29ce4, lo = 0x84222325;
+  for (const byte of data) {
+    lo = (lo ^ byte) >>> 0;
+    const product = lo * 435;
+    hi = (Math.imul(hi, 435) + (lo << 8) + Math.floor(product / 2 ** 32)) >>> 0;
+    lo = product >>> 0;
+  }
+  return hi + "/" + lo;
+}
+
+type Segment = (data: Uint8ClampedArray, w: number, h: number, mask: Uint8Array) => void;
+export function backgroundMattes(layerId: string, proxy: Uint8ClampedArray, w: number, h: number,
+  filters: LayerFilter[], tick: number, states: Map<string, MatteState>,
+  segment: Segment = (pixels, w, h, mask) => mask.set(heuristicMatte(pixels, w, h))) {
+  const mattes = new Map<string, Matte>();
+  const pixels = proxy.slice();
+  for (const filter of filters) {
+    if (!filter.enabled) continue;
+    const k = filter.kind;
+    if (k.type === "flip") {
+      // Canvas flips the visible tile during paint. Here the segmenter needs the actual pixels.
+      const src = pixels.slice();
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const i = 4 * ((k.vertical ? h - y - 1 : y) * w + (k.horizontal ? w - x - 1 : x));
+        pixels.set(src.subarray(i, i + 4), 4 * (y * w + x));
+      }
+      continue;
+    }
+    if (k.type === "background_removal" && k.strength > 0) {
+      const key = JSON.stringify([layerId, filter.id, w, h]);
+      const hash = fingerprint(pixels);
+      const old = states.get(key);
+      let raw = old?.raw ?? new Uint8Array(w * h);
+      if (old?.hash !== hash) {
+        const next = new Uint8Array(w * h);
+        try {
+          segment(pixels.slice(), w, h, next);
+          raw = next;
+        } catch {
+          // Retain the last complete result, or treat the entire layer as background.
+        }
+      }
+      const ema = old?.ema ?? new Uint16Array(w * h);
+      const smooth = emaStep(ema, raw, !old ? 0 : old.tick === tick && old.hash === hash ? 256 : smoothingQ(k.temporal_smoothing));
+      states.delete(key);
+      states.set(key, { tick, hash, raw, ema });
+      while (states.size > 64) states.delete(states.keys().next().value!);
+      const matte: Matte = { w, h, alpha: featherMatte(smooth, w, h, featherRadius(k.edge_feather, w, h)) };
+      if (k.mode === "color") {
+        const rgb = parseInt(k.background_color.slice(1), 16);
+        matte.background = [16, 8, 0].map((shift) => Uint8Array.of(rgb >> shift));
+      } else if (k.mode === "blur") {
+        const r = Math.min(64, Math.max(1, Math.round(k.background_blur * Math.min(w, h) / 8)));
+        matte.background = [0, 1, 2].map((c) => {
+          const channel = raw.map((_, i) => pixels[i * 4 + c]!);
+          return spatial(spatial(channel, w, h, r), w, h, r);
+        });
+      }
+      mattes.set(filter.id, matte);
+    }
+    filterPixels(pixels, w, [filter], undefined, mattes);
+  }
+  return mattes;
+}
+
+function sample(data: Uint8Array, w: number, h: number, x: number, y: number) {
+  if (data.length === 1) return data[0]!;
+  const i = Math.floor(x), j = Math.floor(y);
+  const a = j * w + i, b = a + (i + 1 < w ? 1 : 0), dy = j + 1 < h ? w : 0;
+  const fx = x - i, fy = y - j;
+  return (data[a]! * (1 - fx) + data[b]! * fx) * (1 - fy)
+    + (data[a + dy]! * (1 - fx) + data[b + dy]! * fx) * fy;
 }

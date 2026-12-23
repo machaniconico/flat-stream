@@ -8,6 +8,7 @@ authors.workspace = true
 description = "External FFmpeg MP4/RTMP output pipeline, highlight ring buffer and stats for flat-stream"
 
 [dependencies]
+flat-capture = { workspace = true }
 flat-core.workspace = true
 flat-render.workspace = true
 flat-audio.workspace = true
