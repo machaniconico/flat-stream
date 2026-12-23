@@ -1,4 +1,5 @@
 use crate::engine::{err, lock, StudioResult, StudioState};
+use crate::oauth::{OAuthManager, OAuthProvider};
 use flat_core::CommentItem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,7 +82,7 @@ impl ChatConnectConfig {
 }
 
 // Rebuild the authority from known literals. Never resolve a caller-supplied hostname.
-fn loopback_endpoint(platform: ChatPlatform, endpoint: &str) -> Option<String> {
+pub(crate) fn loopback_endpoint(platform: ChatPlatform, endpoint: &str) -> Option<String> {
     let (scheme, authority) = match platform {
         ChatPlatform::Twitch => ("", endpoint),
         ChatPlatform::YouTube => {
@@ -136,6 +137,61 @@ impl ChatManager {
     ) -> StudioResult<ChatStatus> {
         self.disconnect();
         config.validate()?;
+        self.launch(config, scene, run)
+    }
+
+    pub(crate) fn connect_oauth(
+        &mut self,
+        mut config: ChatConnectConfig,
+        scene: Arc<Mutex<StudioState>>,
+        oauth: Arc<OAuthManager>,
+        generation: u64,
+    ) -> StudioResult<ChatStatus> {
+        self.disconnect();
+        // Target comes from the validated account, never from an IPC request.
+        if let Some(endpoint) = &mut config.endpoint_override {
+            *endpoint = loopback_endpoint(config.platform, endpoint)
+                .ok_or("OAUTH_CLIENT_INVALID: invalid chat endpoint")?;
+        }
+        self.launch(config, scene, move |config, session| {
+            if config.platform == ChatPlatform::Twitch {
+                session.twitch_account = Some((oauth, generation));
+                return twitch(config, session)
+                    .map_err(|_| "OAUTH_API_NETWORK: chat disconnected".into());
+            }
+            let get =
+                |path: &str, query: &[(&str, &str)]| oauth.youtube_chat(generation, path, query);
+            let broadcasts = get(
+                "/youtube/v3/liveBroadcasts",
+                &[
+                    ("part", "snippet"),
+                    ("broadcastStatus", "active"),
+                    ("broadcastType", "all"),
+                    ("maxResults", "5"),
+                ],
+            )?;
+            let id = broadcasts
+                .pointer("/items/0/snippet/liveChatId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or("OAUTH_NO_BROADCAST: no active chat")?;
+            poll_messages(session, crate::oauth::API_RESPONSE, |token| {
+                let mut query = vec![("liveChatId", id), ("part", "snippet,authorDetails")];
+                if let Some(token) = token {
+                    query.push(("pageToken", token));
+                }
+                get("/youtube/v3/liveChat/messages", &query)
+            })
+        })
+        .map_err(|_| "OAUTH_TASK: chat worker failed".into())
+    }
+
+    fn launch(
+        &mut self,
+        config: ChatConnectConfig,
+        scene: Arc<Mutex<StudioState>>,
+        run: impl FnOnce(&ChatConnectConfig, &mut Session) -> StudioResult<()> + Send + 'static,
+    ) -> StudioResult<ChatStatus> {
         let status = Arc::new(Mutex::new(ChatStatus {
             platform: Some(config.platform),
             target: Some(config.target.clone()),
@@ -146,6 +202,7 @@ impl ChatManager {
             scene,
             status: status.clone(),
             stop: stop.clone(),
+            twitch_account: None,
             seen: HashSet::new(),
             recent: VecDeque::new(),
         };
@@ -193,6 +250,7 @@ impl Drop for ChatManager {
 }
 
 struct Session {
+    twitch_account: Option<(Arc<OAuthManager>, u64)>,
     scene: Arc<Mutex<StudioState>>,
     status: Arc<Mutex<ChatStatus>>,
     stop: Arc<AtomicBool>,
@@ -339,6 +397,11 @@ fn run_irc(
     let mut line = Vec::new();
     let mut sequence = 0u64;
     while !session.stopped() {
+        if let Some((oauth, generation)) = &session.twitch_account {
+            if oauth.account(OAuthProvider::Twitch).map(|a| a.0) != Ok(*generation) {
+                return Err(io::Error::other("Account disconnected"));
+            }
+        }
         // Preserve partial lines across socket timeouts, including split UTF-8.
         let remaining = 16384 - line.len();
         match reader
@@ -428,20 +491,28 @@ fn youtube(
         config.target.clone()
     };
 
-    let mut token: Option<String> = None;
-    while !session.stopped() {
+    poll_messages(session, "Invalid YouTube messages page", |token| {
         let mut request = agent
             .get(&format!("{base}/liveChat/messages"))
             .query("liveChatId", &chat_id)
             .query("part", "snippet,authorDetails")
             .query("key", key);
-        if let Some(value) = &token {
+        if let Some(value) = token {
             request = request.query("pageToken", value);
         }
-        let page = fetch(request)?;
-        let items = page["items"]
-            .as_array()
-            .ok_or("Invalid YouTube messages page")?;
+        fetch(request)
+    })
+}
+
+fn poll_messages(
+    session: &mut Session,
+    invalid: &str,
+    fetch: impl Fn(Option<&str>) -> StudioResult<Value>,
+) -> StudioResult<()> {
+    let mut token: Option<String> = None;
+    while !session.stopped() {
+        let page = fetch(token.as_deref())?;
+        let items = page["items"].as_array().ok_or(invalid)?;
         lock(&session.status).connected = true;
         for row in items {
             let (Some(id), Some(author), Some(message)) = (

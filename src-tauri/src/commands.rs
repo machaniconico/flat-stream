@@ -799,3 +799,70 @@ pub async fn get_companion_deck_access(studio: Companion<'_>) -> StudioResult<Co
     let manager = studio.1.clone();
     spawn_blocking(move || manager.access()).await.map_err(err)?
 }
+
+use crate::oauth::{OAuthClientRequest, OAuthManager, OAuthProvider, OAuthStatus, OAuthStreamKey};
+type OAuth<'a> = State<'a, Arc<OAuthManager>>;
+type OAuthStudio<'a> = State<'a, (Arc<StudioEngine>, Arc<OAuthManager>)>;
+const OAUTH_TASK: &str = "OAUTH_TASK: worker failed";
+
+async fn oauth_task<T: Send + 'static>(
+    studio: OAuth<'_>,
+    run: impl FnOnce(&OAuthManager) -> StudioResult<T> + Send + 'static,
+) -> StudioResult<T> {
+    let manager = studio.inner().clone();
+    spawn_blocking(move || run(&manager)).await.map_err(|_| OAUTH_TASK)?
+}
+
+#[tauri::command]
+pub fn get_oauth_status(studio: OAuth<'_>) -> OAuthStatus {
+    studio.status()
+}
+
+#[tauri::command]
+pub async fn set_oauth_client(
+    studio: OAuth<'_>,
+    config: OAuthClientRequest,
+) -> StudioResult<OAuthStatus> {
+    oauth_task(studio, move |manager| manager.set_client(config)).await
+}
+
+#[tauri::command]
+pub async fn begin_oauth_login(
+    studio: OAuth<'_>,
+    provider: OAuthProvider,
+) -> StudioResult<OAuthStatus> {
+    oauth_task(studio, move |manager| manager.begin_login(provider)).await
+}
+
+#[tauri::command]
+pub async fn cancel_oauth_login(studio: OAuth<'_>) -> StudioResult<OAuthStatus> {
+    oauth_task(studio, |manager| Ok(manager.cancel_login())).await
+}
+
+#[tauri::command]
+pub async fn logout_oauth(
+    studio: OAuth<'_>,
+    provider: OAuthProvider,
+) -> StudioResult<OAuthStatus> {
+    oauth_task(studio, move |manager| manager.logout(provider)).await
+}
+
+#[tauri::command]
+pub async fn fetch_oauth_stream_key(
+    studio: OAuth<'_>,
+    provider: OAuthProvider,
+    stream_id: Option<String>,
+) -> StudioResult<OAuthStreamKey> {
+    oauth_task(studio, move |manager| manager.fetch_stream_key(provider, stream_id)).await
+}
+
+#[tauri::command]
+pub async fn connect_chat_with_oauth(
+    studio: OAuthStudio<'_>,
+    provider: OAuthProvider,
+) -> StudioResult<ChatStatus> {
+    let (engine, manager) = studio.inner().clone();
+    spawn_blocking(move || engine.connect_chat_with_oauth(&manager, provider))
+        .await
+        .map_err(|_| OAUTH_TASK)?
+}

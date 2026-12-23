@@ -764,6 +764,29 @@ impl StudioEngine {
         lock(&self.chat).connect(config, Arc::clone(&self.scene))
     }
 
+    pub fn connect_chat_with_oauth(
+        &self,
+        oauth: &Arc<crate::oauth::OAuthManager>,
+        provider: crate::oauth::OAuthProvider,
+    ) -> StudioResult<ChatStatus> {
+        use crate::{chat::ChatPlatform, oauth::OAuthProvider};
+        let (generation, target) = oauth.account(provider)?;
+        let config = ChatConnectConfig {
+            platform: match provider {
+                OAuthProvider::Twitch => ChatPlatform::Twitch,
+                OAuthProvider::Youtube => ChatPlatform::YouTube,
+            },
+            target,
+            api_key: None,
+            endpoint_override: oauth.chat_endpoint(),
+        };
+        lock(&self.chat).connect_oauth(config, self.scene.clone(), oauth.clone(), generation)
+    }
+
+    pub fn chat_status(&self) -> ChatStatus {
+        self.get_chat_status()
+    }
+
     pub fn disconnect_chat(&self) -> ChatStatus {
         lock(&self.chat).disconnect()
     }

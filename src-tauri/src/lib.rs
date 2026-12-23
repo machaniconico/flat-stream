@@ -5,6 +5,7 @@ mod commands;
 pub mod engine;
 pub use engine::RendererStatus;
 pub mod obs_ws;
+pub mod oauth;
 pub mod os_hooks;
 #[doc(hidden)]
 pub mod multistream;
@@ -26,7 +27,17 @@ pub fn run() {
     let signaling = Arc::new(signaling::SignalingManager::default());
     let obs = Arc::new(obs_ws::ObsWsManager::default());
     let companion = Arc::new(companion::CompanionManager::new());
+    let oauth = Arc::new(oauth::OAuthManager::new());
     tauri::Builder::default()
+        .manage(oauth.clone())
+        .manage((studio.clone(), oauth.clone()))
+        .setup(|app| {
+            use tauri::Manager;
+            if let Ok(dir) = app.path().app_config_dir() {
+                let _ = app.state::<Arc<oauth::OAuthManager>>().set_store_dir(dir);
+            }
+            Ok(())
+        })
         .manage(studio.clone())
         .manage(signaling.clone())
         .manage(obs.clone())
@@ -96,6 +107,13 @@ pub fn run() {
             commands::start_whisper_subtitles,
             commands::stop_whisper_subtitles,
             commands::get_whisper_status,
+            commands::get_oauth_status,
+            commands::set_oauth_client,
+            commands::begin_oauth_login,
+            commands::cancel_oauth_login,
+            commands::logout_oauth,
+            commands::fetch_oauth_stream_key,
+            commands::connect_chat_with_oauth,
             commands::connect_chat,
             commands::disconnect_chat,
             commands::get_chat_status,
@@ -137,6 +155,7 @@ pub fn run() {
         .expect("failed to build the Flat Stream desktop app")
         .run(move |_, event| {
             if let tauri::RunEvent::Exit = event {
+                oauth.shutdown();
                 signaling.stop();
                 obs.stop();
                 companion.stop();

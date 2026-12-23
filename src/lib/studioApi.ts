@@ -10,6 +10,7 @@ import type {
   VideoCaptureTarget,
   AudioMeters,
   AudioSourceConfig,
+  OAuthClientRequest, OAuthProvider, OAuthStatus, OAuthStreamKey,
   ChatConnectConfig,
   ChatStatus, OsMonitorStatus, OsEventInput,
   CommentItem,
@@ -145,6 +146,13 @@ export interface StudioApi {
   selectRendererBackend?(preference: RendererPreference): Promise<RendererStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
   runPreflightCheck(streamUrl?: string): Promise<PreflightReport>;
+  getOauthStatus?(): Promise<OAuthStatus>;
+  setOauthClient?(config: OAuthClientRequest): Promise<OAuthStatus>;
+  beginOauthLogin?(provider: OAuthProvider): Promise<OAuthStatus>;
+  cancelOauthLogin?(): Promise<OAuthStatus>;
+  logoutOauth?(provider: OAuthProvider): Promise<OAuthStatus>;
+  fetchOauthStreamKey?(provider: OAuthProvider, streamId?: string | null): Promise<OAuthStreamKey>;
+  connectChatWithOauth?(provider: OAuthProvider): Promise<ChatStatus>;
   connectChat(config: ChatConnectConfig): Promise<ChatStatus>;
   disconnectChat(): Promise<ChatStatus>;
   getChatStatus(): Promise<ChatStatus>;
@@ -265,6 +273,13 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
     runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),
+    getOauthStatus: () => invoke("get_oauth_status"),
+    setOauthClient: (config) => invoke("set_oauth_client", { config }),
+    beginOauthLogin: (provider) => invoke("begin_oauth_login", { provider }),
+    cancelOauthLogin: () => invoke("cancel_oauth_login"),
+    logoutOauth: (provider) => invoke("logout_oauth", { provider }),
+    fetchOauthStreamKey: (provider, streamId = null) => invoke("fetch_oauth_stream_key", { provider, streamId }),
+    connectChatWithOauth: (provider) => invoke("connect_chat_with_oauth", { provider }),
     connectChat: (config) => invoke("connect_chat", { config }),
     disconnectChat: () => invoke("disconnect_chat"),
     getChatStatus: () => invoke("get_chat_status"),

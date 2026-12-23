@@ -1,3 +1,4 @@
+import { AccountLinks } from "./AccountLinks";
 import { useEffect, useRef, useState } from "react";
 import { CompanionDeck } from "./CompanionDeck";
 import { EngineSummary } from "./EngineSummary";
@@ -105,7 +106,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         options={sections.map((value) => ({ value, label: value }))} /></div>
       {tab === "診断・最適化" ? <OptimizationPanel active={active} patch={patch} />
         : tab === "スマホ操作" ? <CompanionDeck />
-        : tab === "外部連携" ? <ObsWebsocketSettings /> : <>
+        : tab === "外部連携" ? <><AccountLinks /><ObsWebsocketSettings /></> : <>
       <fieldset disabled={active || busy} className="my-4 grid min-h-48 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>
@@ -388,7 +389,7 @@ function ObsWebsocketSettings() {
     }
   };
 
-  const state = !available ? "デスクトップ版でのみ利用できます"
+  const state = !available ? "OBS WebSocket はデスクトップ版専用です"
     : pending ? (running ? "停止処理中…" : "起動中…")
     : pollFailed ? "状態を取得できません。2 秒ごとに再確認します。"
     : !status ? "状態を確認中…"

@@ -1,8 +1,9 @@
 import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { validStreamUrl } from "../lib/browserEngine";
 import { MAX_STREAM_TARGETS, presetFor, STREAM_PLATFORMS } from "../lib/streamPlatforms";
-import type { StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest, StreamTargetStatus } from "../lib/types";
+import { oauthError, streamProvider } from "../lib/oauth";
+import type { OAuthStreamChoice, StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest, StreamTargetStatus } from "../lib/types";
 import { PrivateInput } from "./PrivateInput";
 import { makeId, useStudio } from "../store/studio";
 
@@ -10,7 +11,53 @@ function newTarget(): StreamTarget {
   return { id: makeId("stream"), platform: "custom", name: "", orientation: "landscape", enabled: true, url_base: "" };
 }
 
-function SecretField({ id, disabled, invalid }: { id: string; disabled: boolean; invalid: boolean }) {
+function SecretField({ id, disabled, invalid, platform, onBase }: {
+  id: string; disabled: boolean; invalid: boolean; platform: StreamPlatform; onBase: (url: string) => void;
+}) {
+  const provider = streamProvider(platform);
+  const available = useStudio((s) => !!s.api.fetchOauthStreamKey);
+  const account = useStudio((s) => s.oauthStatus?.accounts.find((a) => a.provider === provider));
+  const [choices, setChoices] = useState<OAuthStreamChoice[]>([]);
+  const [success, setSuccess] = useState(false);
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  const reasonId = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const selector = useRef<HTMLSelectElement>(null);
+  const restore = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (pending || !restore.current) return;
+    if (document.activeElement === document.body) {
+      (restore.current.isConnected ? restore.current : trigger.current)?.focus();
+    }
+    restore.current = null;
+  }, [pending]);
+  const reason = disabled ? "配信中や接続処理中は取得できません。" : pending ? "配信キーを取得中です。"
+    : account?.phase !== "connected" ? oauthError("OAUTH_NOT_CONNECTED") : "";
+  useEffect(() => () => request.current?.abort(), []);
+  const fetchKey = async (streamId?: string) => {
+    if (request.current || reason) return;
+    const controller = new AbortController();
+    request.current = controller;
+    restore.current = streamId ? selector.current : trigger.current;
+    setVisible(false);
+    setPending(true);
+    setSuccess(false);
+    setError("");
+    try {
+      const result = await useStudio.getState().fetchStreamKeyFromAccount(id, platform, streamId, controller.signal);
+      if (controller.signal.aborted) return;
+      onBase(result.urlBase);
+      setChoices(result.alternatives);
+      setSuccess(true);
+    } catch (cause) {
+      setError(oauthError(cause));
+    } finally {
+      request.current = null;
+      setPending(false);
+    }
+  };
   const key = useStudio((s) => Object.hasOwn(s.streamSecrets, id) ? s.streamSecrets[id] : "");
   const [visible, setVisible] = useState(false);
   useEffect(() => { if (disabled) setVisible(false); }, [disabled]);
@@ -18,14 +65,29 @@ function SecretField({ id, disabled, invalid }: { id: string; disabled: boolean;
     <label className="label" htmlFor={`key-${id}`}>ストリームキー（プロジェクトには保存しません）</label>
     <div className="flex gap-2">
       <PrivateInput value={key ?? ""} id={`key-${id}`} className="field num min-w-0" autoComplete="off"
-        type={visible ? "text" : "password"} disabled={disabled} aria-invalid={invalid}
+        type={visible && !pending ? "text" : "password"} disabled={disabled || pending} aria-invalid={invalid}
         aria-describedby={invalid ? "target-error" : undefined}
-        onChange={(e) => useStudio.getState().setStreamSecret(id, e.target.value)} />
+        onChange={(e) => { setSuccess(false); useStudio.getState().setStreamSecret(id, e.target.value); }} />
       <button type="button" className="btn btn-icon pointer-coarse:min-h-11 pointer-coarse:w-11"
-        disabled={disabled} onClick={() => setVisible(!visible)} aria-label={visible ? "キーを隠す" : "キーを表示"}>
+        disabled={disabled || pending} onClick={() => setVisible(!visible)} aria-label={visible ? "キーを隠す" : "キーを表示"}>
         {visible ? <EyeOff size={14} /> : <Eye size={14} />}
       </button>
     </div>
+    {available && provider && <div className="mt-2 grid min-w-0 gap-2 text-xs" aria-busy={pending}>
+      <button ref={trigger} type="button" className="btn max-w-full justify-self-start whitespace-normal pointer-coarse:min-h-11"
+        disabled={!!reason} aria-describedby={reason ? reasonId : undefined}
+        onClick={() => void fetchKey()}>連携アカウントからキーを取得</button>
+      {reason && <p className="text-muted" id={reasonId}>{reason}</p>}
+      {choices.length > 0 && <label className="label min-w-0">別の配信キーを選ぶ
+        <select ref={selector} className="field min-w-0 pointer-coarse:min-h-11" disabled={!!reason}
+          aria-describedby={reason ? reasonId : undefined} value="" onChange={(e) => void fetchKey(e.target.value)}>
+          <option disabled value="">配信キーを選択</option>
+          {choices.map((c) => <option key={c.id} value={c.id}>{c.title || c.id}</option>)}
+        </select>
+      </label>}
+      <p aria-live="polite" className="text-live empty:hidden">{success && "配信キーを取得しました"}</p>
+      {error && <p role="alert" className="text-rec">{error}</p>}
+    </div>}
   </div>;
 }
 
@@ -46,6 +108,7 @@ function TargetStats({ status, stop }: { status: StreamTargetStatus; stop: () =>
 
 export function MultiStreamForm({ onClose }: { onClose: () => void }) {
   const saved = useStudio((s) => s.project.stream_targets);
+  useEffect(() => { void useStudio.getState().refreshOauth(); }, []);
   const statuses = useStudio((s) => s.output?.streamTargets);
   const busy = useStudio((s) => s.pending.streaming);
   const rate = useStudio((s) => s.project.output.video_bitrate_kbps);
@@ -174,7 +237,8 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
               aria-invalid={invalid === `url-${t.id}`} aria-describedby={invalid === `url-${t.id}` ? "target-error" : undefined}
               autoComplete="off" placeholder="rtmp://example.com/live" onChange={(e) => change({ url_base: e.target.value })} />
           </div>
-          <SecretField id={t.id} disabled={locked} invalid={invalid === `key-${t.id}`} />
+          <SecretField key={t.platform} platform={t.platform} onBase={(url_base) => change({ url_base })}
+            id={t.id} disabled={locked} invalid={invalid === `key-${t.id}`} />
         </li>;
       })}
     </ul>

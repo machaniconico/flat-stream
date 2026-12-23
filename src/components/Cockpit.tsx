@@ -1,3 +1,4 @@
+import { oauthError } from "../lib/oauth";
 import { clipPath } from "../lib/clipBuffer";
 import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Play, Plus, Smartphone, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
@@ -42,9 +43,27 @@ function LiveChat() {
   const [apiKey, setApiKey] = useState("");
   const [failure, setFailure] = useState<string | null>(null);
   const errorId = useId();
+  const statusId = useId();
 
   const youtube = platform === "youtube";
-  const error = failure ?? (active ? null : status?.lastError ?? null);
+  const [useAccount, setUseAccount] = useState(true);
+  const account = useStudio((s) => s.api.connectChatWithOauth &&
+    s.oauthStatus?.accounts.find((a) => a.provider === platform && a.phase === "connected"));
+  const linked = !!account && useAccount;
+  const lastError = status?.lastError;
+  useEffect(() => {
+    const refresh = () => {
+      const studio = useStudio.getState();
+      if (studio.oauthStatus?.accounts.some((a) => a.phase === "pending")) void studio.refreshOauth();
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
+  const error = failure ?? (active ? null : lastError?.startsWith("OAUTH_") ? oauthError(lastError) : lastError);
+  useEffect(() => {
+    if (lastError?.startsWith("OAUTH_")) void useStudio.getState().refreshOauth();
+  }, [lastError]);
   const name = status?.target
     ? status.platform === "twitch"
       ? `#${status.target}`
@@ -67,7 +86,7 @@ function LiveChat() {
     }
     const message = await useStudio
       .getState()
-      .connectChat({ platform, target: target.trim(), apiKey: youtube ? apiKey : null });
+      .connectChat({ platform, target: linked ? "" : target.trim(), apiKey: youtube && !linked ? apiKey : null }, linked);
     setFailure(message);
   };
 
@@ -76,7 +95,7 @@ function LiveChat() {
       title="ライブチャット"
       defaultOpen={active}
       status={
-        <span role="status" className="flex min-w-0">
+        <span id={statusId} role="status" aria-atomic="true" className="flex min-w-0">
           <StatusPill tone={connected ? "on" : connecting ? "wait" : error ? "warn" : "idle"}>
             {label}
           </StatusPill>
@@ -91,6 +110,7 @@ function LiveChat() {
       }
     >
       <form
+        aria-busy={pending || connecting}
         className="space-y-1.5"
         onSubmit={(event) => void submit(event)}
         onKeyDown={blockEnter(active)}
@@ -102,16 +122,22 @@ function LiveChat() {
           disabled={active}
           onChange={(next) => {
             setPlatform(next);
+            setUseAccount(true);
             setTarget("");
             setFailure(null);
           }}
         />
-        <label className="block">
+        {account && <label className="flex items-center gap-2 text-xs pointer-coarse:min-h-11">
+          <input type="checkbox" checked={useAccount} disabled={active || pending} aria-describedby={statusId}
+            onChange={(e) => { setUseAccount(e.target.checked); setFailure(null); }} />
+          連携アカウントを使う
+        </label>}
+        {!(youtube && linked) && <label className="block">
           <span className="label">{youtube ? "動画 ID または Chat ID" : "チャンネル名"}</span>
           <input
-            className="field read-only:text-muted"
-            value={target}
-            readOnly={active}
+            className="field read-only:text-muted pointer-coarse:min-h-11"
+            value={linked ? account.accountName ?? "" : target}
+            readOnly={linked || active}
             autoComplete="off"
             spellCheck={false}
             aria-invalid={failure ? true : undefined}
@@ -121,8 +147,8 @@ function LiveChat() {
               setFailure(null);
             }}
           />
-        </label>
-        {youtube && (
+        </label>}
+        {youtube && !linked && (
           <label className="block">
             <span className="label">YouTube API キー</span>
             <input
@@ -141,8 +167,8 @@ function LiveChat() {
         <div className="flex justify-end">
           <button
             type="submit"
-            className="btn"
-            disabled={pending || (!active && (!target.trim() || (youtube && !apiKey.trim())))}
+            className="btn pointer-coarse:min-h-11"
+            disabled={pending || (!active && !linked && (!target.trim() || (youtube && !apiKey.trim())))}
           >
             {active ? "チャットを切断" : "チャットに接続"}
           </button>

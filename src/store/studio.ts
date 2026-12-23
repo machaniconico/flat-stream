@@ -1,5 +1,6 @@
 import { definition, streamError } from "../lib/streamPlatforms";
-import type { StreamTarget, StreamTargetRequest } from "../lib/types";
+import { oauthError, streamProvider } from "../lib/oauth";
+import type { OAuthStatus, OAuthStreamKey, StreamPlatform, StreamTarget, StreamTargetRequest } from "../lib/types";
 import { defaultInvite, createRoomId } from "../lib/webrtcGuest";
 import { create } from "zustand";
 import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
@@ -66,6 +67,10 @@ export interface Toast {
 }
 
 export interface StudioState {
+  oauthStatus: OAuthStatus | null;
+  refreshOauth(): Promise<void>;
+  fetchStreamKeyFromAccount(targetId: string, platform: StreamPlatform, streamId?: string, signal?: AbortSignal):
+    Promise<Omit<OAuthStreamKey, "streamKey">>;
   streamSecrets: Record<string, string>;
   setStreamSecret(id: string, key: string): void;
   saveStreamTargets(targets: StreamTarget[]): Promise<string | null>;
@@ -213,7 +218,7 @@ export interface StudioState {
   pollOutput(): Promise<void>;
 
   /** 成功なら null、失敗ならエラー文言 */
-  connectChat(config: ChatConnectConfig): Promise<string | null>;
+  connectChat(config: ChatConnectConfig, linked?: boolean): Promise<string | null>;
   disconnectChat(): Promise<void>;
   refreshChat(): Promise<void>;
   startWhisper(config: WhisperConfig): Promise<string | null>;
@@ -288,6 +293,7 @@ const initialData = () => ({
   updateCheck: null,
   updatePlan: null,
   updateError: null,
+  oauthStatus: null,
   streamSecrets: {} as Record<string, string>,
   status: "loading" as const,
   loadError: null,
@@ -934,7 +940,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         .then((capabilities) => set({ capabilities, rendererPreference: capabilities.renderer?.preference ?? "auto" }))
         .catch((error) => notify("error", `環境情報の取得に失敗しました: ${String(error)}`));
       // どれも失敗は内部で処理するので、起動は止まらない
-      await Promise.all([get().refreshChat(), get().refreshWhisper(), get().refreshAudioTargets(), get().refreshVideoTargets()]);
+      await Promise.all([get().refreshOauth(), get().refreshChat(), get().refreshWhisper(), get().refreshAudioTargets(), get().refreshVideoTargets()]);
     },
 
     async selectRendererBackend(preference) {
@@ -1807,6 +1813,35 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
+    async refreshOauth() {
+      const engine = api();
+      if (!engine.getOauthStatus) return;
+      try {
+        const status = await engine.getOauthStatus();
+        if (engine === api() && status.revision >= (get().oauthStatus?.revision ?? 0)) set({ oauthStatus: status });
+      } catch {
+        // Settings retries independently and reports a failed poll inline.
+      }
+    },
+
+    async fetchStreamKeyFromAccount(targetId, platform, streamId, signal) {
+      const provider = streamProvider(platform);
+      const engine = api();
+      const account = () => get().oauthStatus?.accounts.find((a) => a.provider === provider && a.phase === "connected");
+      const linked = account();
+      if (!linked || !provider || !engine.fetchOauthStreamKey) throw "OAUTH_NOT_CONNECTED";
+      try {
+        const { streamKey, ...choice } = await engine.fetchOauthStreamKey(provider, streamId ?? null);
+        if (signal?.aborted || engine !== api() || account()?.accountId !== linked.accountId ||
+            get().pending.streaming || get().output?.streamTargets?.length) throw "OAUTH_CANCELLED";
+        get().setStreamSecret(targetId, streamKey);
+        return choice;
+      } catch (error) {
+        void get().refreshOauth();
+        throw streamError(error, [{ stream_key: get().streamSecrets[targetId] }]);
+      }
+    },
+
     setStreamSecret(id, key) {
       set((s) => {
         const streamSecrets = { ...s.streamSecrets, [id]: key };
@@ -1987,12 +2022,14 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
-    async connectChat(config) {
+    async connectChat(config, linked = false) {
       if (get().pending.chat) return null;
       chatSeq++;
       setPending("chat", true);
       try {
-        const chatStatus = await api().connectChat(config);
+        const chatStatus = linked
+          ? await api().connectChatWithOauth!(config.platform)
+          : await api().connectChat(config);
         chatSeq++;
         set({ chatStatus, chatConnecting: !chatStatus.connected && chatStatus.lastError === null });
         return null;
@@ -2000,6 +2037,10 @@ export const useStudio = create<StudioState>()((set, get) => {
         set({ chatConnecting: false });
         // 失敗しても前の接続は切れているので、実際の状態を取り直す
         await get().refreshChat();
+        if (linked) {
+          void get().refreshOauth();
+          return oauthError(error);
+        }
         return String(error);
       } finally {
         setPending("chat", false);

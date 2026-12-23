@@ -742,3 +742,37 @@ export interface CompanionStatus {
 }
 
 export interface CompanionAccess { url: string }
+
+export type OAuthProvider = "youtube" | "twitch";
+export type OAuthPhase = "disconnected" | "pending" | "connected" | "needsReauth";
+export interface OAuthAccountStatus {
+  provider: OAuthProvider;
+  phase: OAuthPhase;
+  clientId: string | null;
+  clientSecretSet: boolean;
+  redirectPort: number | null;
+  accountId: string | null;
+  accountName: string | null;
+  scopes: string[];
+  lastError: string | null;
+}
+export interface OAuthStatus {
+  accounts: OAuthAccountStatus[];
+  revision: number;
+}
+export interface OAuthClientRequest {
+  provider: OAuthProvider;
+  clientId: string;
+  clientSecret?: string | null;
+  redirectPort?: number | null;
+}
+export interface OAuthStreamChoice { id: string; title: string }
+export interface OAuthStreamKey {
+  provider: OAuthProvider;
+  platform: StreamPlatform;
+  urlBase: string;
+  streamKey: string;
+  streamId: string | null;
+  title: string | null;
+  alternatives: OAuthStreamChoice[];
+}

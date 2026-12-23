@@ -291,6 +291,10 @@ pub fn resolve_endpoint(value: Option<&str>) -> StudioResult<String> {
 
 pub fn open_command(os: &str, url: &str) -> StudioResult<(String, Vec<String>)> {
     validate_release_page_url(url).map_err(|_| ERR_OPEN_FAILED)?;
+    browser_command(os, url)
+}
+
+pub(crate) fn browser_command(os: &str, url: &str) -> StudioResult<(String, Vec<String>)> {
     match os {
         "macos" => Ok(("open".into(), vec![url.into()])),
         "linux" => Ok(("xdg-open".into(), vec![url.into()])),
@@ -638,19 +642,23 @@ impl StudioEngine {
 
     pub fn open_update_page(&self) -> StudioResult<()> {
         let (program, args) = open_command(env::consts::OS, &self.update_release_page_url())?;
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| ERR_OPEN_FAILED)?;
-        // Reap the opener even if the user closes the dialog immediately.
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        Ok(())
+        launch_browser(program, args)
     }
+}
+
+pub(crate) fn launch_browser(program: String, args: Vec<String>) -> StudioResult<()> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ERR_OPEN_FAILED)?;
+    // Reap the opener even if the user closes the dialog immediately.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 #[cfg(test)]
