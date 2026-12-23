@@ -55,8 +55,8 @@ function TextureSettings() {
         onChange={(e) => setName(e.target.value)}
         onBlur={() => { if (valid) setTemporary(!textureSettings.write(name)); }} />
     </label>
-    <p id="texture-name-hint" aria-live="polite" className={valid ? "text-muted" : "text-warn"}>
-      {!valid ? "半角英数字を含む64文字以内で入力してください。空白は途中のみ、記号は - と _ が使えます。"
+    <p id="texture-name-hint" aria-live="polite" className={!valid ? "text-rec" : temporary ? "text-warn" : "text-muted"}>
+      {!valid ? "半角英数字を含む64文字以内で入力してください（途中空白・-・_ 可）。"
         : temporary ? "保存できなかったため、このセッションでのみ有効です。" : "次回の共有開始時に使用します。"}
     </p>
   </section>;
@@ -64,6 +64,7 @@ function TextureSettings() {
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<(typeof sections)[number]>("出力");
+  const immediateTab = tab === "診断・最適化" || tab === "スマホ操作" || tab === "外部連携";
   const [initialBindings] = useState(loadHotkeys);
   const [bindings, setBindings] = useState(initialBindings);
   const [config, setConfig] = useState(() => useStudio.getState().project.output);
@@ -249,8 +250,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       </>}
       {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3 [&>button]:min-h-11">
-        <button className="btn" disabled={busy} onClick={onClose}>{tab === "診断・最適化" || tab === "スマホ操作" ? "閉じる" : "キャンセル"}</button>
-        {tab !== "診断・最適化" && tab !== "スマホ操作" && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
+        <button className="btn" disabled={busy} onClick={onClose}>{immediateTab ? "閉じる" : "キャンセル"}</button>
+        {!immediateTab && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
           {switching ? "切替中…" : busy ? "保存中…" : "設定を保存"}
         </button>}
       </div>

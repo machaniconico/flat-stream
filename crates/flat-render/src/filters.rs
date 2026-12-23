@@ -348,6 +348,77 @@ mod tests {
     }
 
     #[test]
+    fn scroll_followed_by_background_removal_aligns_full_width_matte() {
+        use crate::segment::{SegmentError, SegmentInput, Segmenter};
+
+        struct RedForeground;
+        impl Segmenter for RedForeground {
+            fn name(&self) -> &str {
+                "red-foreground"
+            }
+
+            fn segment(
+                &self,
+                input: SegmentInput<'_>,
+                matte: &mut [u8],
+            ) -> Result<(), SegmentError> {
+                for (pixel, alpha) in input.rgba.chunks_exact(4).zip(matte) {
+                    *alpha = if pixel[0] > pixel[1] { 255 } else { 0 };
+                }
+                Ok(())
+            }
+        }
+
+        let mut layer = Layer::new(
+            "cam",
+            "Camera",
+            LayerKind::Camera {
+                device_id: "dev".into(),
+            },
+        )
+        .with_transform(Transform::new(0., 0., 8., 2.));
+        layer.filters = vec![
+            filter(Scroll {
+                offset_x: 0.25,
+                offset_y: 0.,
+            }),
+            filter(BackgroundRemoval {
+                mode: flat_core::BackgroundMode::Transparent,
+                strength: 1.,
+                edge_feather: 0.,
+                temporal_smoothing: 0.,
+                background_blur: 0.5,
+                background_color: "#00ff00".into(),
+            }),
+        ];
+        let mut slide = Slide::new("s", "S").with_layers(vec![layer]);
+        slide.background = "#00000000".into();
+        let red = [200, 10, 10, 255];
+        let row = [[red; 4], [[10, 200, 10, 255]; 4]].concat();
+        let capture = Frame::from_rgba(8, 2, row.as_flattened().repeat(2)).unwrap();
+        let output = SoftwareRenderer::new()
+            .with_segmenter(std::sync::Arc::new(RedForeground))
+            .render_canvas(
+                &slide,
+                (8, 2),
+                (8, 2),
+                false,
+                &[("dev".into(), capture)].into(),
+            )
+            .unwrap();
+        for y in 0..2 {
+            for x in 0..8 {
+                let pixel = output.pixel(x, y).unwrap();
+                if (2..6).contains(&x) {
+                    assert_eq!(pixel, red, "({x}, {y})");
+                } else {
+                    assert_eq!(pixel[3], 0, "({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clipped_scroll_and_vignette_match_full_render() {
         let mut layer = Layer::new(
             "cam",

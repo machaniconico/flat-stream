@@ -3,8 +3,9 @@ import userEvent from "@testing-library/user-event";
 import { expect, it } from "vitest";
 import { AudioMatrix } from "../components/AudioMatrix";
 import { Inspector } from "../components/Inspector";
+import { SettingsModal } from "../components/SettingsModal";
 import { createBrowserApi } from "../lib/browserEngine";
-import { filterPixels, sourceWindow } from "../lib/filters";
+import { backgroundMattes, filterPixels, sourceWindow } from "../lib/filters";
 import { parseProject } from "../lib/projectJson";
 import { filterDefaults } from "../lib/scene";
 import type { LayerFilterKind } from "../lib/types";
@@ -42,6 +43,28 @@ it("スクロールは両軸を折り返し、後続のCanvas反転を考慮す�
   expect(pixels(row, 3, scroll, { ...filterDefaults.flip, horizontal: true }).slice(0, 4)).toEqual([20,21,22,23]);
 });
 
+it("フル幅レイヤーでスクロール後の背景透過マットがずれない", () => {
+  const red = [200, 10, 10, 255];
+  const row = Array.from({ length: 8 }, (_, x) => x < 4 ? red : [10, 200, 10, 255]).flat();
+  const data = new Uint8ClampedArray([...row, ...row]);
+  const filters = [
+    { id: "s", enabled: true, kind: { ...filterDefaults.scroll, offset_x: 0.25 } },
+    { id: "bg", enabled: true, kind: { ...filterDefaults.background_removal,
+      edge_feather: 0, temporal_smoothing: 0, background_color: "#00ff00" } },
+  ];
+  const mattes = backgroundMattes("cam", data, 8, 2, filters, 1, new Map(), (rgba, _w, _h, matte) => {
+    for (let i = 0; i < matte.length; i++) matte[i] = rgba[4 * i]! > rgba[4 * i + 1]! ? 255 : 0;
+  });
+  filterPixels(data, 8, filters, undefined, mattes);
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 8; x++) {
+      const i = 4 * (y * 8 + x);
+      if (x >= 2 && x < 6) expect(Array.from(data.slice(i, i + 4))).toEqual(red);
+      else expect(data[i + 3]).toBe(0);
+    }
+  }
+});
+
 it("ビネットは中心とアルファを保つ", () => {
   const result = pixels(Array(25).fill([100, 100, 100, 80]).flat(), 5,
     { type: "vignette", strength: 1, softness: 0.4 });
@@ -52,6 +75,20 @@ it("ビネットは中心とアルファを保つ", () => {
 
 const state = useStudio.getState;
 const change = (control: HTMLElement, value: string) => fireEvent.change(control, { target: { value } });
+
+it("外部連携では保存の代わりに閉じるを表示し、不正な送信者名をエラー色で示す", async () => {
+  await resetStudio(createBrowserApi());
+  render(<SettingsModal onClose={() => {}} />);
+  const dialog = within(screen.getByRole("dialog"));
+  await userEvent.setup().click(dialog.getByRole("button", { name: "外部連携" }));
+  expect(dialog.getByText("閉じる", { selector: "button" })).toBeVisible();
+  expect(dialog.queryByRole("button", { name: "設定を保存" })).not.toBeInTheDocument();
+  const input = dialog.getByRole("textbox", { name: "送信者名" });
+  change(input, "../cam");
+  const message = "半角英数字を含む64文字以内で入力してください（途中空白・-・_ 可）。";
+  expect(input).toHaveAccessibleDescription(message);
+  expect(dialog.getByText(message)).toHaveClass("text-rec");
+});
 
 it("Inspector で5種類を追加・編集してJSONに保存できる", async () => {
   await resetStudio(createBrowserApi());
