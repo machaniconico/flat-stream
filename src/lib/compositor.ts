@@ -167,14 +167,20 @@ function drawColorBars(ctx: CanvasRenderingContext2D, r: Rect) {
 
 function sourceTag(ctx: CanvasRenderingContext2D, r: Rect, label: string, scale: number) {
   const size = Math.max(9, 20 * scale);
+  ctx.save();
   ctx.font = `500 ${size}px ${MONO_STACK}`;
   const w = ctx.measureText(label).width;
-  ctx.fillStyle = "rgba(6,8,12,0.66)";
-  ctx.fillRect(r.x + size * 0.6, r.y + r.height - size * 2.2, w + size, size * 1.6);
-  ctx.fillStyle = "#c4ccd8";
+  const pill = [r.x + size * 0.6, r.y + r.height - size * 2.2, w + size, size * 1.6] as const;
+  ctx.fillStyle = "rgba(6,8,12,0.86)";
+  ctx.fillRect(...pill);
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.strokeRect(...pill);
+  ctx.fillStyle = "#e9ecf2";
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   ctx.fillText(label, r.x + size * 1.1, r.y + r.height - size * 1.4);
+  ctx.restore();
 }
 
 /** 目隠しの斜線の本数上限(巨大な矩形でもループを有限にする保険) */

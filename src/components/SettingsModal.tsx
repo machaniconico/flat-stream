@@ -47,13 +47,17 @@ function TextureSettings() {
   const [name, setName] = useState(textureName);
   const valid = validTextureName(name);
   const [temporary, setTemporary] = useState(false);
+  function commit() {
+    if (valid) setTemporary(!textureSettings.write(name));
+  }
   return <section aria-label="テクスチャ共有" className="section space-y-2">
     <h3 className="heading">テクスチャ共有</h3>
     <label className="block">
       <span className="label">送信者名</span>
       <input className="field" value={name} aria-invalid={!valid} aria-describedby="texture-name-hint"
         onChange={(e) => setName(e.target.value)}
-        onBlur={() => { if (valid) setTemporary(!textureSettings.write(name)); }} />
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Escape" || e.key === "Enter") commit(); }} />
     </label>
     <p id="texture-name-hint" aria-live="polite" className={!valid ? "text-rec" : temporary ? "text-warn" : "text-muted"}>
       {!valid ? "半角英数字を含む64文字以内で入力してください（途中空白・-・_ 可）。"

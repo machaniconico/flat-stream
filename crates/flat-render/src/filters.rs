@@ -347,8 +347,7 @@ mod tests {
         assert_eq!(frame.pixel(1, 1), Some([0, 0, 0, 255]));
     }
 
-    #[test]
-    fn scroll_followed_by_background_removal_aligns_full_width_matte() {
+    fn render_red_foreground(capture: Frame, mut filters: Vec<LayerFilter>) -> Frame {
         use crate::segment::{SegmentError, SegmentInput, Segmenter};
 
         struct RedForeground;
@@ -377,26 +376,18 @@ mod tests {
             },
         )
         .with_transform(Transform::new(0., 0., 8., 2.));
-        layer.filters = vec![
-            filter(Scroll {
-                offset_x: 0.25,
-                offset_y: 0.,
-            }),
-            filter(BackgroundRemoval {
-                mode: flat_core::BackgroundMode::Transparent,
-                strength: 1.,
-                edge_feather: 0.,
-                temporal_smoothing: 0.,
-                background_blur: 0.5,
-                background_color: "#00ff00".into(),
-            }),
-        ];
+        filters.push(filter(BackgroundRemoval {
+            mode: flat_core::BackgroundMode::Transparent,
+            strength: 1.,
+            edge_feather: 0.,
+            temporal_smoothing: 0.,
+            background_blur: 0.5,
+            background_color: "#00ff00".into(),
+        }));
+        layer.filters = filters;
         let mut slide = Slide::new("s", "S").with_layers(vec![layer]);
         slide.background = "#00000000".into();
-        let red = [200, 10, 10, 255];
-        let row = [[red; 4], [[10, 200, 10, 255]; 4]].concat();
-        let capture = Frame::from_rgba(8, 2, row.as_flattened().repeat(2)).unwrap();
-        let output = SoftwareRenderer::new()
+        SoftwareRenderer::new()
             .with_segmenter(std::sync::Arc::new(RedForeground))
             .render_canvas(
                 &slide,
@@ -405,11 +396,56 @@ mod tests {
                 false,
                 &[("dev".into(), capture)].into(),
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    #[test]
+    fn scroll_followed_by_background_removal_aligns_full_width_matte() {
+        let red = [200, 10, 10, 255];
+        let row = [[red; 4], [[10, 200, 10, 255]; 4]].concat();
+        let capture = Frame::from_rgba(8, 2, row.as_flattened().repeat(2)).unwrap();
+        let output = render_red_foreground(
+            capture,
+            vec![filter(Scroll {
+                offset_x: 0.25,
+                offset_y: 0.,
+            })],
+        );
         for y in 0..2 {
             for x in 0..8 {
                 let pixel = output.pixel(x, y).unwrap();
                 if (2..6).contains(&x) {
+                    assert_eq!(pixel, red, "({x}, {y})");
+                } else {
+                    assert_eq!(pixel[3], 0, "({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_and_flip_before_background_removal_aligns_matte() {
+        let red = [200, 10, 10, 255];
+        let mut pixels = [[10, 200, 10, 255]; 16];
+        pixels[..4].fill(red);
+        let capture = Frame::from_rgba(8, 2, pixels.as_flattened().to_vec()).unwrap();
+        let output = render_red_foreground(
+            capture,
+            vec![
+                filter(Scroll {
+                    offset_x: 0.,
+                    offset_y: 0.5,
+                }),
+                filter(Flip {
+                    horizontal: true,
+                    vertical: false,
+                }),
+            ],
+        );
+        for y in 0..2 {
+            for x in 0..8 {
+                let pixel = output.pixel(x, y).unwrap();
+                if y == 1 && x >= 4 {
                     assert_eq!(pixel, red, "({x}, {y})");
                 } else {
                     assert_eq!(pixel[3], 0, "({x}, {y})");

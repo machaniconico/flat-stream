@@ -6,9 +6,10 @@ import { Inspector } from "../components/Inspector";
 import { SettingsModal } from "../components/SettingsModal";
 import { createBrowserApi } from "../lib/browserEngine";
 import { backgroundMattes, filterPixels, sourceWindow } from "../lib/filters";
+import { textureSettings } from "../lib/localSettings";
 import { parseProject } from "../lib/projectJson";
 import { filterDefaults } from "../lib/scene";
-import type { LayerFilterKind } from "../lib/types";
+import type { LayerFilter, LayerFilterKind } from "../lib/types";
 import { currentSlide, flushWrites, resetStudio, useStudio } from "../store/studio";
 
 function pixels(values: number[], width: number, ...kinds: LayerFilterKind[]) {
@@ -43,6 +44,12 @@ it("スクロールは両軸を折り返し、後続のCanvas反転を考慮す�
   expect(pixels(row, 3, scroll, { ...filterDefaults.flip, horizontal: true }).slice(0, 4)).toEqual([20,21,22,23]);
 });
 
+function redForegroundMattes(data: Uint8ClampedArray, filters: LayerFilter[]) {
+  return backgroundMattes("cam", data, 8, 2, filters, 1, new Map(), (rgba, _w, _h, matte) => {
+    for (let i = 0; i < matte.length; i++) matte[i] = rgba[4 * i]! > rgba[4 * i + 1]! ? 255 : 0;
+  });
+}
+
 it("フル幅レイヤーでスクロール後の背景透過マットがずれない", () => {
   const red = [200, 10, 10, 255];
   const row = Array.from({ length: 8 }, (_, x) => x < 4 ? red : [10, 200, 10, 255]).flat();
@@ -52,14 +59,37 @@ it("フル幅レイヤーでスクロール後の背景透過マットがずれ�
     { id: "bg", enabled: true, kind: { ...filterDefaults.background_removal,
       edge_feather: 0, temporal_smoothing: 0, background_color: "#00ff00" } },
   ];
-  const mattes = backgroundMattes("cam", data, 8, 2, filters, 1, new Map(), (rgba, _w, _h, matte) => {
-    for (let i = 0; i < matte.length; i++) matte[i] = rgba[4 * i]! > rgba[4 * i + 1]! ? 255 : 0;
-  });
+  const mattes = redForegroundMattes(data, filters);
   filterPixels(data, 8, filters, undefined, mattes);
   for (let y = 0; y < 2; y++) {
     for (let x = 0; x < 8; x++) {
       const i = 4 * (y * 8 + x);
       if (x >= 2 && x < 6) expect(Array.from(data.slice(i, i + 4))).toEqual(red);
+      else expect(data[i + 3]).toBe(0);
+    }
+  }
+});
+
+it("縦スクロールと左右反転後の背景透過マットがずれない", () => {
+  const red = [200, 10, 10, 255];
+  const rows = Array.from({ length: 2 }, (_, y) =>
+    Array.from({ length: 8 }, (_, x) => y === 0 && x < 4 ? red : [10, 200, 10, 255]));
+  const filters = [
+    { id: "s", enabled: true, kind: { ...filterDefaults.scroll, offset_y: 0.5 } },
+    { id: "f", enabled: true, kind: { ...filterDefaults.flip, horizontal: true } },
+    { id: "bg", enabled: true, kind: { ...filterDefaults.background_removal,
+      edge_feather: 0, temporal_smoothing: 0, background_color: "#00ff00" } },
+  ];
+  const region = sourceWindow({ x: 0, y: 0, width: 8, height: 2 }, 8, 2, filters);
+  // マットには元画像を渡し、表示用の画像だけ Canvas 描画時に左右反転する。
+  const mattes = redForegroundMattes(new Uint8ClampedArray(rows.flat(2)), filters);
+  const painted = rows.flatMap(row => region.signX < 0 ? row.slice().reverse() : row);
+  const data = new Uint8ClampedArray(painted.flat());
+  filterPixels(data, 8, filters, region, mattes);
+  for (let y = 0; y < 2; y++) {
+    for (let x = 0; x < 8; x++) {
+      const i = 4 * (y * 8 + x);
+      if (y === 1 && x >= 4) expect(Array.from(data.slice(i, i + 4))).toEqual(red);
       else expect(data[i + 3]).toBe(0);
     }
   }
@@ -88,6 +118,25 @@ it("外部連携では保存の代わりに閉じるを表示し、不正な送�
   const message = "半角英数字を含む64文字以内で入力してください（途中空白・-・_ 可）。";
   expect(input).toHaveAccessibleDescription(message);
   expect(dialog.getByText(message)).toHaveClass("text-rec");
+});
+
+it("外部連携で送信者名の編集直後にEscapeを押すとフォーカスを失う前に保存される", async () => {
+  await resetStudio(createBrowserApi());
+  const previous = textureSettings.read();
+  let savedAtClose: unknown;
+  render(<SettingsModal onClose={() => { savedAtClose = textureSettings.read(); }} />);
+  const dialog = within(screen.getByRole("dialog"));
+  const user = userEvent.setup();
+  await user.click(dialog.getByRole("button", { name: "外部連携" }));
+  const input = dialog.getByRole("textbox", { name: "送信者名" });
+  await user.click(input);
+  try {
+    change(input, "Studio Cam_2");
+    await user.keyboard("{Escape}");
+    expect(savedAtClose).toBe("Studio Cam_2");
+  } finally {
+    textureSettings.write(previous);
+  }
 });
 
 it("Inspector で5種類を追加・編集してJSONに保存できる", async () => {
