@@ -136,6 +136,197 @@ pub fn parse_camera(path: &str, name: Option<&str>) -> Option<VideoCaptureTarget
     ))
 }
 
+#[cfg(any(windows, test))]
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+#[cfg(any(windows, test))]
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+
+#[cfg(any(windows, test))]
+struct WinWindowCandidate<'a> {
+    hwnd: u64,
+    pid: u32,
+    title: &'a str,
+    visible: bool,
+    cloaked: bool,
+    has_owner: bool,
+    ex_style: u32,
+    minimized: bool,
+    size: Option<(i64, i64)>,
+}
+
+#[cfg(any(windows, test))]
+fn build_windows_window_target(
+    window: WinWindowCandidate<'_>,
+    own_pid: u32,
+) -> Option<VideoCaptureTarget> {
+    let hwnd_u32 = u32::try_from(window.hwnd).ok()?;
+    let title = window.title.trim();
+    let tool_only =
+        window.ex_style & WS_EX_TOOLWINDOW != 0 && window.ex_style & WS_EX_APPWINDOW == 0;
+    if hwnd_u32 == 0
+        || !window.visible
+        || window.cloaked
+        || window.has_owner
+        || tool_only
+        || window.pid == own_pid
+        || title.is_empty()
+    {
+        return None;
+    }
+    let size = window.size.and_then(|(w, h)| {
+        if window.minimized || w <= 0 || h <= 0 {
+            return None;
+        }
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+    });
+    Some(target(
+        VideoTargetKind::Window,
+        format!("wgc:window:{hwnd_u32:#x}"),
+        title,
+        size,
+    ))
+}
+
+#[cfg(windows)]
+use win32::enumerate_windows;
+
+#[cfg(windows)]
+mod win32 {
+    use super::{build_windows_window_target, VideoCaptureTarget, WinWindowCandidate};
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        panic::{catch_unwind, AssertUnwindSafe},
+    };
+
+    const GWL_EXSTYLE: i32 = -20;
+    const GW_OWNER: u32 = 4;
+    const DWMWA_CLOAKED: u32 = 14;
+
+    #[derive(Default)]
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn InternalGetWindowText(hwnd: isize, text: *mut u16, capacity: i32) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        // The Win32 headers map GetWindowLongPtrW to GetWindowLongW on 32-bit Windows.
+        #[cfg_attr(target_pointer_width = "32", link_name = "GetWindowLongW")]
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn GetWindow(hwnd: isize, command: u32) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(hwnd: isize, attribute: u32, value: *mut c_void, size: u32)
+            -> i32;
+    }
+
+    struct WindowEnumeration {
+        own_pid: u32,
+        targets: Vec<VideoCaptureTarget>,
+    }
+
+    pub(super) fn enumerate_windows() -> Vec<VideoCaptureTarget> {
+        // SAFETY: GetCurrentProcessId takes no arguments.
+        let own_pid = unsafe { GetCurrentProcessId() };
+        let mut state = WindowEnumeration {
+            own_pid,
+            targets: Vec::new(),
+        };
+        // SAFETY: EnumWindows invokes the callback synchronously with the supplied data.
+        // The state stays alive and is accessed only by the callback until enumeration returns.
+        unsafe {
+            EnumWindows(
+                collect_window,
+                (&mut state as *mut WindowEnumeration) as isize,
+            )
+        };
+        state.targets
+    }
+
+    extern "system" fn collect_window(hwnd: isize, data: isize) -> i32 {
+        catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: enumerate_windows supplies an exclusive pointer that remains valid
+            // for the duration of this synchronous callback.
+            let state = unsafe { &mut *(data as *mut WindowEnumeration) };
+            if let Some(target) = read_window(hwnd, state.own_pid) {
+                state.targets.push(target);
+            }
+            1
+        }))
+        .unwrap_or(0)
+    }
+
+    fn window_pid(hwnd: isize) -> Option<u32> {
+        let mut pid = 0;
+        // SAFETY: The output pointer is writable for one DWORD.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        (thread != 0 && pid != 0).then_some(pid)
+    }
+
+    fn read_window(hwnd: isize, own_pid: u32) -> Option<VideoCaptureTarget> {
+        let pid = window_pid(hwnd)?;
+        let mut cloaked = 0u32;
+        let mut title = [0u16; 1024];
+        let mut rect = Rect::default();
+        // SAFETY: hwnd comes from EnumWindows. Each output pointer is writable for
+        // the requested size, and Rect has the Win32 RECT layout.
+        let window = unsafe {
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            ) < 0
+            {
+                return None;
+            }
+            // This reads the caption without sending WM_GETTEXT to the window.
+            let len = InternalGetWindowText(hwnd, title.as_mut_ptr(), title.len() as i32);
+            let minimized = IsIconic(hwnd) != 0;
+            let size = (!minimized && GetWindowRect(hwnd, &mut rect) != 0).then(|| {
+                (
+                    i64::from(rect.right) - i64::from(rect.left),
+                    i64::from(rect.bottom) - i64::from(rect.top),
+                )
+            });
+            let title = String::from_utf16_lossy(&title[..(len.max(0) as usize).min(title.len())]);
+            build_windows_window_target(
+                WinWindowCandidate {
+                    hwnd: hwnd as usize as u64,
+                    pid,
+                    title: &title,
+                    visible: IsWindowVisible(hwnd) != 0,
+                    cloaked: cloaked != 0,
+                    has_owner: GetWindow(hwnd, GW_OWNER) != 0,
+                    ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+                    minimized,
+                    size,
+                },
+                own_pid,
+            )?
+        };
+        // The window may have closed or its handle may have been reused during the queries.
+        (window_pid(hwnd) == Some(pid)).then_some(window)
+    }
+}
+
 pub fn list_video_targets() -> Vec<VideoCaptureTarget> {
     list_video_targets_excluding(None)
 }
@@ -147,6 +338,10 @@ pub fn list_video_targets_excluding(exclude: Option<String>) -> Vec<VideoCapture
         target(Camera, "camera-0".into(), "既定のカメラ", None),
         target(Screen, "color-bars".into(), "カラーバー", None),
     ];
+    #[cfg(windows)]
+    if cfg!(target_os = "windows") && !cfg!(test) {
+        targets.extend(enumerate_windows());
+    }
     if cfg!(target_os = "linux") && !cfg!(test) {
         if let Some(output) = probe("xrandr", &["--listmonitors"], false) {
             targets.extend(parse_xrandr(&output));
@@ -183,6 +378,116 @@ pub fn list_video_targets_excluding(exclude: Option<String>) -> Vec<VideoCapture
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const OWN_PID: u32 = 100;
+
+    fn windows_candidate() -> WinWindowCandidate<'static> {
+        WinWindowCandidate {
+            hwnd: 0x1ab,
+            pid: 200,
+            title: "  日本語のウィンドウ\t",
+            visible: true,
+            cloaked: false,
+            has_owner: false,
+            ex_style: 0,
+            minimized: false,
+            size: Some((640, 480)),
+        }
+    }
+
+    #[test]
+    fn windows_targets_preserve_trimmed_titles_and_round_trip_native_specs() {
+        use crate::NativeCaptureTarget;
+
+        for (hwnd, spec) in [
+            (1, "wgc:window:0x1"),
+            (0x1ab, "wgc:window:0x1ab"),
+            (u64::from(u32::MAX), "wgc:window:0xffffffff"),
+        ] {
+            let window = WinWindowCandidate {
+                hwnd,
+                ..windows_candidate()
+            };
+            let target = build_windows_window_target(window, OWN_PID).unwrap();
+            assert_eq!(target.kind, VideoTargetKind::Window);
+            assert_eq!(target.name, "日本語のウィンドウ");
+            assert_eq!(target.id, spec);
+            assert_eq!(target.source_spec, spec);
+            assert_eq!((target.width, target.height), (Some(640), Some(480)));
+            let parsed = NativeCaptureTarget::parse(&target.source_spec).unwrap();
+            assert_eq!(parsed, NativeCaptureTarget::WgcWindow { hwnd });
+            assert_eq!(parsed.to_spec(), target.source_spec);
+        }
+    }
+
+    #[test]
+    fn windows_targets_exclude_ineligible_windows() {
+        type ModifyCandidate = fn(&mut WinWindowCandidate<'static>);
+        let cases: [(&str, ModifyCandidate); 9] = [
+            ("invisible", |w| w.visible = false),
+            ("cloaked", |w| w.cloaked = true),
+            ("owned", |w| {
+                w.has_owner = true;
+                w.ex_style = WS_EX_APPWINDOW;
+            }),
+            ("tool window", |w| w.ex_style = WS_EX_TOOLWINDOW),
+            ("own process", |w| w.pid = OWN_PID),
+            ("empty title", |w| w.title = ""),
+            ("whitespace title", |w| w.title = " \t\u{3000}\n"),
+            ("zero handle", |w| w.hwnd = 0),
+            ("oversized handle", |w| w.hwnd = u64::from(u32::MAX) + 1),
+        ];
+        for (label, modify) in cases {
+            let mut window = windows_candidate();
+            modify(&mut window);
+            assert!(
+                build_windows_window_target(window, OWN_PID).is_none(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_targets_include_tool_windows_with_appwindow_style() {
+        let window = WinWindowCandidate {
+            ex_style: WS_EX_TOOLWINDOW | WS_EX_APPWINDOW,
+            ..windows_candidate()
+        };
+        assert!(build_windows_window_target(window, OWN_PID).is_some());
+    }
+
+    #[test]
+    fn windows_targets_keep_minimized_or_unsized_windows_without_dimensions() {
+        for (minimized, size) in [
+            (true, Some((640, 480))),
+            (true, None),
+            (false, None),
+            (false, Some((0, 480))),
+            (false, Some((640, 0))),
+            (false, Some((-1, 480))),
+            (false, Some((640, -1))),
+        ] {
+            let window = WinWindowCandidate {
+                minimized,
+                size,
+                ..windows_candidate()
+            };
+            let target = build_windows_window_target(window, OWN_PID).unwrap();
+            assert_eq!((target.width, target.height), (None, None));
+        }
+    }
+
+    #[test]
+    fn target_listing_is_deterministic_during_tests() {
+        let targets = list_video_targets();
+        let specs: Vec<_> = targets.iter().map(|t| t.source_spec.as_str()).collect();
+        assert_eq!(specs, ["screen-0", "camera-0", "color-bars"]);
+        assert_eq!(
+            list_video_targets_excluding(Some("screen-0".into())),
+            targets
+        );
+    }
+
     #[test]
     fn monitors_keep_pixel_dimensions_and_signed_offsets() {
         let screens = parse_xrandr("Monitors: 2\n 0: +*eDP-1 1920/310x1080/170+0+0 eDP-1\n 1: +HDMI 800x600-800+12 HDMI\n2: bad 0x8+0+0\n3: bad 9x9+0\n4: bad 1/x2x3+0+0");

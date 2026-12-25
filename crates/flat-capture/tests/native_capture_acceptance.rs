@@ -1908,11 +1908,20 @@ fn existing_public_api_is_unchanged() {
 }
 
 #[test]
-fn list_video_targets_has_no_native_specs() {
+fn list_video_targets_allows_wgc_windows_on_windows() {
     let targets = list_video_targets();
     let ids: Vec<&str> = targets.iter().take(3).map(|t| t.id.as_str()).collect();
     assert_eq!(ids, ["screen-0", "camera-0", "color-bars"]);
     for target in &targets {
+        if cfg!(windows) && target.source_spec.starts_with("wgc:window:") {
+            assert_eq!(target.kind, VideoTargetKind::Window);
+            assert_eq!(target.id, target.source_spec);
+            assert!(matches!(
+                NativeCaptureTarget::parse(&target.source_spec),
+                Ok(NativeCaptureTarget::WgcWindow { .. })
+            ));
+            continue;
+        }
         assert!(
             !is_native_spec(&target.source_spec),
             "{} leaks a native spec",
