@@ -610,6 +610,7 @@ impl P {
 
 struct H {
     mock: Mock,
+    #[allow(dead_code)]
     tmp: tempfile::TempDir,
     store: PathBuf,
     urls: Arc<Mutex<Vec<String>>>,
