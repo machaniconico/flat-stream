@@ -403,6 +403,7 @@ it("映像ソースの種類で候補を絞り、再検出しても手動 ID を
   expect(refresh).toHaveBeenCalled();
   expect(picker).toHaveValue("x11grab::2");
   await user.click(screen.getByRole("button", { name: "ウィンドウ" }));
+  await user.click(within(screen.getByRole("dialog")).getByRole("button", { name: "未指定のまま追加" }));
   await user.selectOptions(screen.getByLabelText("ソース"), "window-0");
   expect(screen.getByLabelText("ウィンドウタイトル")).toHaveValue("仮想ウィンドウ");
 });

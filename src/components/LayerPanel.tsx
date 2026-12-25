@@ -36,6 +36,7 @@ import { createPortal } from "react-dom";
 import { isPrivacyLayer, sortByZ } from "../lib/scene";
 import type { Layer, LayerKindName } from "../lib/types";
 import { currentSlide, useStudio, type NewLayerType } from "../store/studio";
+import { WindowPickerModal } from "./WindowPickerModal";
 
 const ICONS: Record<LayerKindName, LucideIcon> = {
   screen: Monitor,
@@ -327,6 +328,7 @@ export function LayerPanel() {
   const selectedId = useStudio((s) => s.selectedLayerId);
   const layers = slide ? sortByZ(slide.layers).reverse() : [];
   const [menu, setMenu] = useState<(MenuAnchor & { layerId: string; slideId: string }) | null>(null);
+  const [windowPickerOpen, setWindowPickerOpen] = useState(false);
   const firstAddButton = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
   const menuIndex = menu && menu.slideId === slide?.id
@@ -354,7 +356,11 @@ export function LayerPanel() {
                 type="button"
                 title={type === "guest" ? "URL コラボ" : undefined}
                 className={`btn !justify-start !px-2 pointer-coarse:min-h-11 ${type === "guest" || type === "widget" ? "col-span-2" : ""}`}
-                onClick={() => void useStudio.getState().addLayer(type)}
+                aria-haspopup={type === "window" ? "dialog" : undefined}
+                onClick={() => {
+                  if (type === "window") setWindowPickerOpen(true);
+                  else void useStudio.getState().addLayer(type);
+                }}
               >
                 <Icon size={14} className="text-muted" aria-hidden />
                 {label}{type === "guest" && <span aria-hidden className="ml-auto text-muted">URL コラボ</span>}
@@ -393,6 +399,7 @@ export function LayerPanel() {
           )}
         </div>
       </aside>
+      {windowPickerOpen && <WindowPickerModal onClose={() => setWindowPickerOpen(false)} />}
       {menu && menuLayer && (
         <LayerContextMenu
           layer={menuLayer}

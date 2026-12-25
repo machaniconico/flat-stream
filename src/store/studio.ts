@@ -180,7 +180,7 @@ export interface StudioState {
   replayTransition(): Promise<void>;
 
   selectLayer(layerId: string | null): void;
-  addLayer(type: NewLayerType): Promise<void>;
+  addLayer(type: NewLayerType, windowTarget?: Pick<VideoCaptureTarget, "sourceSpec" | "name">): Promise<void>;
   /** onlySlideId を指定すると、その ID の層でも指定スライドだけを更新する(目隠しの全スライド同期をしない) */
   patchLayer(layerId: string, patch: (layer: Layer) => Layer, onlySlideId?: string, group?: symbol): void;
   commitRect(layerId: string, rect: Rect, snap: boolean, group?: symbol): Promise<void>;
@@ -1279,7 +1279,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       await insertLayer(slide, sanitizeLayer(copy));
     },
 
-    async addLayer(type) {
+    async addLayer(type, windowTarget) {
       const slide = currentSlide(get());
       if (!slide) return;
       // 既定の目隠し(PRIVACY_Z)より前面には置かない。置くと隠した内容が露出し得る
@@ -1306,7 +1306,9 @@ export const useStudio = create<StudioState>()((set, get) => {
           };
         },
         screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
-        window: () => sourceLayer("ウィンドウ", { kind: "window", source_id: "", title: "" }),
+        window: () => sourceLayer(windowTarget?.name.trim() || "ウィンドウ", {
+          kind: "window", source_id: windowTarget?.sourceSpec ?? "", title: windowTarget?.name ?? "",
+        }),
         image: () => sourceLayer("画像", { kind: "image", path: "" }),
         media: () => sourceLayer("メディア", {
           kind: "media", path: "", playing: true, looping: true, volume: 1, muted: false,

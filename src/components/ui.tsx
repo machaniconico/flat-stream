@@ -241,6 +241,7 @@ export function Modal({
       );
     (panel.querySelector<HTMLElement>("[data-autofocus]") ?? focusable()[0])?.focus();
     const onKey = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === "Escape") close.current();
       if (event.key !== "Tab") return;
       const items = focusable();
