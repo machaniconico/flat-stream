@@ -1132,7 +1132,9 @@ fn stop_stream_target_during_inflight_respawn_finishes_orphan_encoder_once() {
         let engine = Arc::clone(&rig.engine);
         thread::spawn(move || engine.stop_stream_target("t1"))
     };
-    thread::sleep(Duration::from_millis(150));
+    wait_for("t1 detached from stream targets", || {
+        ids(&rig.snap()).iter().all(|id| id != "t1")
+    });
     gate.release();
     let result = within("stop_stream_target", move || stopper.join().unwrap());
     assert!(result.is_ok(), "{result:?}");

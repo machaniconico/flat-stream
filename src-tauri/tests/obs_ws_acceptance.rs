@@ -4,7 +4,9 @@
 //! 実装の内部に依存しない。録画系 (※) は ffmpeg が PATH にあることが前提で `cfg(unix)`。
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use flat_core::{OutputConfig, Slide};
+#[cfg(unix)]
+use flat_core::OutputConfig;
+use flat_core::Slide;
 use flat_studio::engine::StudioEngine;
 use flat_studio::obs_ws::{
     auth_response, ObsWsConfig, ObsWsManager, ObsWsStatus, MAX_CONNECTIONS, MAX_MESSAGE_BYTES,
@@ -495,6 +497,7 @@ fn hello_auth(hello: &Value) -> (String, String) {
     )
 }
 
+#[cfg(unix)]
 fn is_timecode(text: &str) -> bool {
     let b = text.as_bytes();
     b.len() == 12
