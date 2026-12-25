@@ -44,7 +44,7 @@ export function SlideBar() {
   const [confirming, setConfirming] = useState<string | null>(null);
 
   return (
-    <section aria-label="Magic Move スライド" className="border-t border-line bg-panel">
+    <section aria-label="Magic Move スライド" className="min-w-0 flex-1 bg-panel">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-line px-3 py-1.5">
         {current && (
           <div role="group" aria-label={`選択中のスライド: ${current.name}`}

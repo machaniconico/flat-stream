@@ -3,6 +3,7 @@ import { parseGuestJoinParams, parseSignalParams } from "./lib/webrtcGuest";
 import { disconnectGuests } from "./store/guests";
 import { X } from "lucide-react";
 import { useEffect } from "react";
+import { AudioDock } from "./components/AudioDock";
 import { CanvasStage } from "./components/CanvasStage";
 import { LayerPanel } from "./components/LayerPanel";
 import { Sidebar } from "./components/Sidebar";
@@ -15,11 +16,11 @@ import { composeProgram } from "./lib/compositor";
 import { programSlide, isCapturing, isOnAir, needsLivePolling, useStudio } from "./store/studio";
 
 /** 前の呼び出しが終わるまで次を始めないポーリング */
-function usePolling(task: () => Promise<void> | void, interval: number, enabled: boolean) {
+function usePolling(task: () => Promise<void> | void, interval: number, enabled: boolean, immediate = false) {
   useEffect(() => {
     if (!enabled) return;
     let busy = false;
-    const timer = setInterval(async () => {
+    const run = async () => {
       if (busy) return;
       busy = true;
       try {
@@ -27,9 +28,11 @@ function usePolling(task: () => Promise<void> | void, interval: number, enabled:
       } finally {
         busy = false;
       }
-    }, interval);
+    };
+    if (immediate) void run();
+    const timer = setInterval(run, interval);
     return () => clearInterval(timer);
-  }, [task, interval, enabled]);
+  }, [task, interval, enabled, immediate]);
 }
 
 const pollMeters = () => useStudio.getState().pollMeters();
@@ -181,7 +184,7 @@ function Studio() {
     }, Math.max(0, keystroke.timestamp + fade - Date.now()));
     return () => clearTimeout(timer);
   }, [keystroke, fade]);
-  const metering = useStudio((s) => s.tab === "audio");
+  const metering = useStudio((s) => s.tab === "audio" || s.project.audio_sources.length > 0);
 
   useEffect(() => {
     if (useStudio.getState().status !== "ready") void useStudio.getState().init();
@@ -195,7 +198,7 @@ function Studio() {
   const pollMonitor = useStudio((s) => s.getOsMonitorStatus);
   const previewZoom = useStudio((s) => s.api.backend === "browser" && s.osMonitorStatus?.smartZoomActive);
   usePolling(pollMonitor, previewZoom ? 32 : 200, ready && monitoring);
-  usePolling(pollMeters, 100, ready && metering);
+  usePolling(pollMeters, 100, ready && metering, true);
   usePolling(pollOutput, 500, ready);
   const syncDeck = useStudio((s) => s.syncCompanionDeck);
   const pollDeck = useStudio((s) => !!s.api.getCompanionDeckStatus &&
@@ -234,7 +237,10 @@ function Studio() {
       <div className="flex min-h-0 flex-1 max-[1023px]:flex-col max-[1023px]:overflow-y-auto">
         <div className="order-2 flex min-w-0 flex-1 flex-col max-[1023px]:order-1 max-[1023px]:flex-none">
           <CanvasStage />
-          <SlideBar />
+          <div className="flex flex-none flex-col border-t border-line min-[1280px]:flex-row">
+            <SlideBar />
+            <AudioDock />
+          </div>
         </div>
         <div className="order-1 flex min-h-0 max-[1023px]:order-2 max-[1023px]:flex-none">
           <LayerPanel />

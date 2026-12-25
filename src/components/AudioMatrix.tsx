@@ -163,7 +163,7 @@ function Detection() {
 
 const percent = (db: number) => clamp(((db + 60) / 60) * 100, 0, 100);
 
-function Meter({ label, reading }: { label: string; reading: MeterReading | undefined }) {
+export function Meter({ label, reading }: { label: string; reading: MeterReading | undefined }) {
   const rms = reading?.rms_db ?? -96;
   const peak = reading?.peak_db ?? -96;
   return (

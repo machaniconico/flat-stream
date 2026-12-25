@@ -1,0 +1,82 @@
+import { Volume2, VolumeX } from "lucide-react";
+import { formatDb } from "../lib/format";
+import { clamp } from "../lib/scene";
+import type { AudioSourceConfig } from "../lib/types";
+import { useStudio } from "../store/studio";
+import { Meter } from "./AudioMatrix";
+
+const openAudio = () => useStudio.getState().setTab("audio");
+
+function MixerChannel({ source }: { source: AudioSourceConfig }) {
+  const reading = useStudio((s) => s.meters?.sources[source.id]);
+  const { patchAudio } = useStudio.getState();
+  const label = `ミキサー: ${source.name}`;
+  const gain = `${formatDb(source.gain_db)} dB`;
+
+  return (
+    <li className="flex items-center gap-2 border-b border-line px-3 py-1 last:border-b-0">
+      <button
+        type="button"
+        className="btn btn-quiet btn-icon"
+        aria-label={`${label} をミュート`}
+        aria-pressed={source.muted}
+        onClick={() => patchAudio(source.id, { muted: !source.muted })}
+      >
+        {source.muted ? <VolumeX size={15} className="text-rec" aria-hidden /> : <Volume2 size={15} aria-hidden />}
+      </button>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate text-xs font-medium" title={source.name}>{source.name}</span>
+          <div className="w-3/5 min-w-0">
+            <Meter label={`${label} のレベル`} reading={reading} />
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            className="h-6 min-w-0 flex-1"
+            min={-60}
+            max={12}
+            step={0.5}
+            value={clamp(source.gain_db, -60, 12)}
+            aria-label={`${label} の音量`}
+            aria-valuetext={gain}
+            title="ダブルクリックで 0 dB に戻す"
+            onChange={(event) => patchAudio(source.id, { gain_db: event.currentTarget.valueAsNumber })}
+            onDoubleClick={() => patchAudio(source.id, { gain_db: 0 })}
+          />
+          <span className="num w-14 flex-none text-right text-[11px]">{gain}</span>
+        </div>
+      </div>
+    </li>
+  );
+}
+
+export function AudioDock() {
+  const sources = useStudio((s) => s.project.audio_sources);
+  const audioActive = useStudio((s) => s.tab === "audio");
+
+  return (
+    <section
+      aria-label="音声ミキサー"
+      className="min-w-0 flex-none border-t border-line bg-panel min-[1280px]:w-[320px] min-[1280px]:border-t-0 min-[1280px]:border-l"
+    >
+      <header className="flex items-center justify-between gap-2 border-b border-line px-3 py-1.5">
+        <h2 className="heading">音声ミキサー</h2>
+        <button type="button" className="btn btn-quiet text-[11px]" aria-pressed={audioActive} onClick={openAudio}>
+          詳細
+        </button>
+      </header>
+      {sources.length ? (
+        <ul className="max-h-[116px] overflow-y-auto">
+          {sources.map((source) => <MixerChannel key={source.id} source={source} />)}
+        </ul>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+          <p className="text-xs text-muted">音声ソースがありません。</p>
+          <button type="button" className="btn text-[11px]" onClick={openAudio}>音声設定を開く</button>
+        </div>
+      )}
+    </section>
+  );
+}
