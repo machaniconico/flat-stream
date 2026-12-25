@@ -148,7 +148,7 @@ struct WinWindowCandidate<'a> {
     title: &'a str,
     visible: bool,
     cloaked: bool,
-    has_owner: bool,
+    has_visible_owner: bool,
     ex_style: u32,
     minimized: bool,
     size: Option<(i64, i64)>,
@@ -161,12 +161,12 @@ fn build_windows_window_target(
 ) -> Option<VideoCaptureTarget> {
     let hwnd_u32 = u32::try_from(window.hwnd).ok()?;
     let title = window.title.trim();
-    let tool_only =
-        window.ex_style & WS_EX_TOOLWINDOW != 0 && window.ex_style & WS_EX_APPWINDOW == 0;
+    let is_app_window = window.ex_style & WS_EX_APPWINDOW != 0;
+    let tool_only = window.ex_style & WS_EX_TOOLWINDOW != 0 && !is_app_window;
     if hwnd_u32 == 0
         || !window.visible
         || window.cloaked
-        || window.has_owner
+        || (window.has_visible_owner && !is_app_window)
         || tool_only
         || window.pid == own_pid
         || title.is_empty()
@@ -215,6 +215,7 @@ mod win32 {
     #[link(name = "user32")]
     extern "system" {
         fn EnumWindows(callback: extern "system" fn(isize, isize) -> i32, data: isize) -> i32;
+        fn GetShellWindow() -> isize;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
         fn InternalGetWindowText(hwnd: isize, text: *mut u16, capacity: i32) -> i32;
@@ -239,14 +240,18 @@ mod win32 {
 
     struct WindowEnumeration {
         own_pid: u32,
+        shell_hwnd: isize,
         targets: Vec<VideoCaptureTarget>,
     }
 
     pub(super) fn enumerate_windows() -> Vec<VideoCaptureTarget> {
         // SAFETY: GetCurrentProcessId takes no arguments.
         let own_pid = unsafe { GetCurrentProcessId() };
+        // SAFETY: GetShellWindow takes no arguments.
+        let shell_hwnd = unsafe { GetShellWindow() };
         let mut state = WindowEnumeration {
             own_pid,
+            shell_hwnd,
             targets: Vec::new(),
         };
         // SAFETY: EnumWindows invokes the callback synchronously with the supplied data.
@@ -265,6 +270,9 @@ mod win32 {
             // SAFETY: enumerate_windows supplies an exclusive pointer that remains valid
             // for the duration of this synchronous callback.
             let state = unsafe { &mut *(data as *mut WindowEnumeration) };
+            if state.shell_hwnd != 0 && hwnd == state.shell_hwnd {
+                return 1;
+            }
             if let Some(target) = read_window(hwnd, state.own_pid) {
                 state.targets.push(target);
             }
@@ -307,6 +315,8 @@ mod win32 {
                 )
             });
             let title = String::from_utf16_lossy(&title[..(len.max(0) as usize).min(title.len())]);
+            let owner = GetWindow(hwnd, GW_OWNER);
+            let has_visible_owner = owner != 0 && IsWindowVisible(owner) != 0;
             build_windows_window_target(
                 WinWindowCandidate {
                     hwnd: hwnd as usize as u64,
@@ -314,7 +324,7 @@ mod win32 {
                     title: &title,
                     visible: IsWindowVisible(hwnd) != 0,
                     cloaked: cloaked != 0,
-                    has_owner: GetWindow(hwnd, GW_OWNER) != 0,
+                    has_visible_owner,
                     ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
                     minimized,
                     size,
@@ -388,7 +398,7 @@ mod tests {
             title: "  日本語のウィンドウ\t",
             visible: true,
             cloaked: false,
-            has_owner: false,
+            has_visible_owner: false,
             ex_style: 0,
             minimized: false,
             size: Some((640, 480)),
@@ -426,10 +436,7 @@ mod tests {
         let cases: [(&str, ModifyCandidate); 9] = [
             ("invisible", |w| w.visible = false),
             ("cloaked", |w| w.cloaked = true),
-            ("owned", |w| {
-                w.has_owner = true;
-                w.ex_style = WS_EX_APPWINDOW;
-            }),
+            ("visible owner", |w| w.has_visible_owner = true),
             ("tool window", |w| w.ex_style = WS_EX_TOOLWINDOW),
             ("own process", |w| w.pid = OWN_PID),
             ("empty title", |w| w.title = ""),
@@ -445,6 +452,29 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn windows_targets_include_windows_with_hidden_owners() {
+        let window = WinWindowCandidate {
+            hwnd: 0x5e0f78,
+            title: "AmaRecTV 3.10",
+            has_visible_owner: false,
+            ..windows_candidate()
+        };
+        let target = build_windows_window_target(window, OWN_PID).unwrap();
+        assert_eq!(target.name, "AmaRecTV 3.10");
+        assert_eq!(target.source_spec, "wgc:window:0x5e0f78");
+    }
+
+    #[test]
+    fn windows_targets_include_windows_with_visible_owners_and_appwindow_style() {
+        let window = WinWindowCandidate {
+            has_visible_owner: true,
+            ex_style: WS_EX_APPWINDOW,
+            ..windows_candidate()
+        };
+        assert!(build_windows_window_target(window, OWN_PID).is_some());
     }
 
     #[test]
