@@ -115,6 +115,50 @@
   .btn-primary:hover:not(:disabled) {
     background: #ffffff;
   }
+  .layer-context-menu {
+    position: fixed;
+    z-index: 30;
+    width: 12rem;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 4px;
+    border: 1px solid var(--color-line-strong);
+    border-radius: 6px;
+    background: var(--color-panel);
+    box-shadow: 0 8px 24px color-mix(in srgb, var(--color-obsidian) 70%, transparent);
+  }
+  .layer-context-menu-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 32px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .layer-context-menu-item:disabled {
+    color: var(--color-faint);
+    opacity: 0.55;
+  }
+  .layer-context-menu-item:enabled:hover {
+    background: var(--color-hover);
+  }
+  .layer-context-menu-item.text-rec:enabled:hover,
+  .layer-context-menu-item:enabled:active {
+    background: var(--color-obsidian);
+  }
+  .layer-context-menu-item:focus-visible {
+    outline-offset: -2px;
+  }
+  @media (pointer: coarse) {
+    .layer-context-menu-item {
+      min-height: 44px;
+    }
+  }
   .seg {
     display: inline-flex;
     gap: 2px;
