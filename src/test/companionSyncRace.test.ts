@@ -6,6 +6,7 @@ const state = useStudio.getState;
 
 async function setup(getRevision = () => 1, statusDelay = 0) {
   const engine = createBrowserApi();
+  await engine.applyPreset("game_stream");
   const selectSlide = vi.fn(engine.selectSlide);
   await resetStudio({
     ...engine,

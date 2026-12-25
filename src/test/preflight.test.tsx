@@ -10,13 +10,13 @@ import { resetStudio } from "../store/studio";
 
 const check = (report: PreflightReport, id: string) => report.checks.find((item) => item.id === id);
 
-it("diagnoses all six items in the browser demo", async () => {
+it("diagnoses all six items in a fresh browser project", async () => {
   const api = createBrowserApi();
   const report = await api.runPreflightCheck();
-  expect(report).toMatchObject({ overall: "fail", passCount: 3, warnCount: 2, failCount: 1 });
+  expect(report).toMatchObject({ overall: "fail", passCount: 2, warnCount: 3, failCount: 1 });
   expect(report.checks.map(({ id, severity }) => [id, severity])).toEqual([
     ["ffmpeg", "fail"], ["encoder", "warn"], ["stream_url", "warn"],
-    ["audio_stream_bus", "pass"], ["active_scene", "pass"], ["bitrate_fps", "pass"],
+    ["audio_stream_bus", "pass"], ["active_scene", "warn"], ["bitrate_fps", "pass"],
   ]);
   expect(check(report, "stream_url")?.detail).toBe("配信先URL未設定");
 });
@@ -40,7 +40,7 @@ it("uses the saved URL for blank input and keeps supplied credentials out of rep
 
 it("reports muted or unrouted audio, hidden layers on the selected slide, and output limits", async () => {
   const api = createBrowserApi();
-  const { audio_sources, output, slides } = await api.getProject();
+  const { audio_sources, output, slides } = await api.applyPreset("game_stream");
   for (const [index, source] of audio_sources.entries()) {
     await api.updateAudioSource({
       ...source,
@@ -84,7 +84,7 @@ it("opens from project actions, diagnoses automatically and restores focus on Es
   await user.keyboard("{Enter}");
   const dialog = within(screen.getByRole("dialog", { name: "配信前診断" }));
   expect(await dialog.findByText("総合判定")).toBeVisible();
-  for (const summary of ["合格 3", "要確認 2", "要対応 1"]) {
+  for (const summary of ["合格 2", "要確認 3", "要対応 1"]) {
     expect(dialog.getByRole("status")).toHaveTextContent(summary);
   }
   expect(dialog.getAllByRole("listitem")).toHaveLength(6);

@@ -319,8 +319,8 @@ impl StudioEngine {
             output: OutputPipeline::default(),
         };
         scene
-            .replace_project(Project::from_preset(PresetKind::GameStream))
-            .expect("the GameStream preset has valid audio sources");
+            .replace_project(Project::starter())
+            .expect("the starter project has valid audio sources");
         let scene = Arc::new(Mutex::new(scene));
         Self {
             os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),

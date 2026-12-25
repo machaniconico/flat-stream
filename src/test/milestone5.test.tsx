@@ -113,6 +113,7 @@ it("duplicates slides with Magic Move IDs and supports inline rename, deletion a
 });
 
 it("applies all five transform presets and undoes a reorder as one operation", async () => {
+  await state().addLayer("screen");
   await state().addLayer("text");
   const before = slide();
   state().moveLayer(selected().id, -1);

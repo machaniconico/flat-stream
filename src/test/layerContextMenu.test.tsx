@@ -15,7 +15,9 @@ const openMenu = (name = "Camera") => fireEvent.contextMenu(row(name), { clientX
 const expectClosed = () => expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 
 beforeEach(async () => {
-  await resetStudio(createBrowserApi());
+  const api = createBrowserApi();
+  await api.applyPreset("game_stream");
+  await resetStudio(api);
 });
 
 it("行の右クリックで標準メニューを抑止し、選択したレイヤーのメニューを開く", () => {

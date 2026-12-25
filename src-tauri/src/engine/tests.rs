@@ -1,5 +1,5 @@
 use super::*;
-use flat_core::{BusRouting, CanvasSpec, Easing, LayerFilter, LayerFilterKind};
+use flat_core::{AudioSourceKind, BusRouting, CanvasSpec, Easing, LayerFilter, LayerFilterKind};
 #[cfg(unix)]
 use std::{path::Path, process::Command, thread, time::Duration};
 
@@ -44,10 +44,36 @@ fn replacing_slides_is_atomic_and_keeps_program_and_audio() {
 }
 
 #[test]
+fn startup_has_three_empty_scenes_and_default_audio() {
+    let engine = StudioEngine::new();
+    let project = engine.get_project();
+    assert_eq!(project, Project::starter());
+    assert_eq!(project.name, "Flat Stream");
+    assert_eq!(
+        project
+            .slides
+            .iter()
+            .map(|slide| slide.id.as_str())
+            .collect::<Vec<_>>(),
+        ["scene-main", "scene-standby", "scene-ending"]
+    );
+    assert!(project.slides.iter().all(|slide| slide.layers.is_empty()));
+    assert_eq!(
+        project
+            .audio_sources
+            .iter()
+            .map(|source| source.kind)
+            .collect::<Vec<_>>(),
+        [AudioSourceKind::Microphone, AudioSourceKind::SystemAudio]
+    );
+    assert!(project.comments.is_empty());
+}
+
+#[test]
 fn preset_switch_and_project_round_trip() {
     let engine = StudioEngine::new();
     assert_eq!(
-        engine.get_project(),
+        engine.apply_preset(PresetKind::GameStream).unwrap(),
         Project::from_preset(PresetKind::GameStream)
     );
     let talk = engine.apply_preset(PresetKind::TalkCamera).unwrap();
@@ -60,6 +86,7 @@ fn preset_switch_and_project_round_trip() {
 #[test]
 fn adding_and_updating_layers_reject_duplicate_filter_ids() {
     let engine = StudioEngine::new();
+    engine.apply_preset(PresetKind::GameStream).unwrap();
     let project = engine.get_project();
     let slide = &project.slides[0];
     let mut layer = slide.layers[0].clone();
@@ -149,6 +176,7 @@ fn preview_encodes_both_canvas_sizes_and_live_capture() {
 #[test]
 fn pinning_changes_the_composite_and_persists_in_the_project() {
     let engine = StudioEngine::new();
+    engine.apply_preset(PresetKind::GameStream).unwrap();
     small_preview(&engine);
     let render = || lock(&engine.scene).render((320, 180)).unwrap().0;
     let before = render();
@@ -168,6 +196,7 @@ fn pinning_changes_the_composite_and_persists_in_the_project() {
 #[test]
 fn hidden_preset_comment_stays_off_the_composite_while_pinned() {
     let engine = StudioEngine::new();
+    engine.apply_preset(PresetKind::GameStream).unwrap();
     let (id, mut pin) = {
         let mut scene = lock(&engine.scene);
         let slide = &mut scene.project.slides[0];
@@ -285,6 +314,7 @@ fn hidden_subtitle_layer_suppresses_the_generated_fallback() {
 #[test]
 fn generated_live_subtitle_is_covered_by_privacy_mask() {
     let engine = StudioEngine::new();
+    engine.apply_preset(PresetKind::GameStream).unwrap();
     let mut mask = Layer::new(
         "mask",
         "Privacy mask",

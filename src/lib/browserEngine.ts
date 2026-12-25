@@ -5,7 +5,7 @@ import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorag
 import { validTranslationEndpoint } from "./translation";
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
-import { defaultAudioSource, presetProject } from "./presets";
+import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { codecError } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
@@ -222,7 +222,7 @@ function browserOptimization(current: OutputConfig, goal: OptimizeGoal): OutputO
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
   const now = options.now ?? (() => Date.now());
   const started = now();
-  let project: Project = presetProject("game_stream");
+  let project = starterProject();
   let monitor = stoppedMonitor();
   let down = false;
   let target: [number, number] | null = null;

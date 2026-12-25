@@ -118,6 +118,33 @@ const text = (
   transform: Partial<Transform>,
 ) => layer(id, name, { kind: "text", text: value, font_size, color }, transform);
 
+export function starterProject(): Project {
+  return {
+    ...emptyProject("Flat Stream"),
+    slides: [
+      slide("scene-main", "メイン", "#0b0d12", []),
+      slide("scene-standby", "待機中", "#0b0d12", []),
+      slide("scene-ending", "エンディング", "#0b0d12", []),
+    ],
+    audio_sources: [
+      defaultAudioSource({
+        id: "mic",
+        name: "Microphone",
+        kind: "microphone",
+        dsp_preset: "talk",
+        noise_gate_db: -45,
+      }),
+      defaultAudioSource({
+        id: "desktop-audio",
+        name: "Desktop Audio",
+        kind: "system_audio",
+        dsp_preset: "game",
+        noise_gate_db: -55,
+      }),
+    ],
+  };
+}
+
 function gameStream(): Project {
   const pin = () =>
     layer(

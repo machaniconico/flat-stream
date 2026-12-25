@@ -10,7 +10,7 @@ import {
 } from "../lib/projectJson";
 import { defaultTransform, filterDefaults, interpolateSlides, PRIVACY_GROUP, resolveOverlays, snapRectToCanvas } from "../lib/scene";
 import { hitTest, MIN_LAYER_SIZE, resizeRect } from "../lib/interaction";
-import { defaultDirector, presetProject } from "../lib/presets";
+import { defaultDirector, presetProject, starterProject } from "../lib/presets";
 
 const clock = () => {
   let at = 1_000_000;
@@ -18,6 +18,19 @@ const clock = () => {
 };
 
 describe("ブラウザ版エンジン", () => {
+  it("starts with three empty scenes and default audio", async () => {
+    const project = await createBrowserApi().getProject();
+    expect(project).toEqual(starterProject());
+    expect(project.name).toBe("Flat Stream");
+    expect(project.slides.map((slide) => [slide.id, slide.layers])).toEqual([
+      ["scene-main", []],
+      ["scene-standby", []],
+      ["scene-ending", []],
+    ]);
+    expect(project.audio_sources.map((source) => source.kind)).toEqual(["microphone", "system_audio"]);
+    expect(project.comments).toEqual([]);
+  });
+
   it.each([
     { hardwareConcurrency: 12, deviceMemory: 8, tier: "high", fps: 60 },
     { hardwareConcurrency: 11, deviceMemory: 8, tier: "standard", fps: 30 },
@@ -148,12 +161,12 @@ describe("ブラウザ版エンジン", () => {
 
   it("3 バスは独立してメーターに反映される", async () => {
     const api = createBrowserApi({ now: () => 12_345 });
-    const [mic, game] = await api.getAudioState();
+    const [mic, desktop] = await api.getAudioState();
     await api.updateAudioSource({ ...mic!, buses: { monitor: false, stream: true, record: false } });
-    await api.updateAudioSource({ ...game!, buses: { monitor: false, stream: true, record: true } });
+    await api.updateAudioSource({ ...desktop!, buses: { monitor: false, stream: true, record: true } });
     const meters = await api.pollAudioMeters();
     expect(meters.monitor.peak_db).toBe(-96);
-    expect(meters.record.peak_db).toBeCloseTo(meters.sources["game-audio"]!.peak_db);
+    expect(meters.record.peak_db).toBeCloseTo(meters.sources["desktop-audio"]!.peak_db);
     expect(meters.stream.peak_db).toBeGreaterThanOrEqual(meters.record.peak_db);
   });
 
@@ -162,12 +175,12 @@ describe("ブラウザ版エンジン", () => {
     await expect(api.pinComment("nope", true)).rejects.toBe("Unknown comment 'nope'");
     await expect(api.removeAudioSource("nope")).rejects.toBe("Unknown audio source 'nope'");
     const slide = (await api.getProject()).slides[0]!;
-    await expect(api.addSlide(slide)).rejects.toBe("Duplicate slide 'game-main'");
+    await expect(api.addSlide(slide)).rejects.toBe("Duplicate slide 'scene-main'");
   });
 
   it("レイヤーの追加・更新とスライドの追加で重複するフィルター ID を拒否する", async () => {
     const api = createBrowserApi();
-    const project = await api.getProject();
+    const project = await api.applyPreset("game_stream");
     const slide = project.slides[0]!;
     const layer = slide.layers[0]!;
     const filters = [
@@ -449,7 +462,7 @@ it("映像候補はコピーを返し、メディアとブラウザの既定値�
 it("isolates Program through edits, selection and deletion, then resets it on project replacement", async () => {
   const time = clock();
   const api = createBrowserApi(time);
-  const original = await api.getProject();
+  const original = await api.applyPreset("game_stream");
   const first = original.slides[0]!;
   const second = original.slides[1]!;
   expect((await api.getStudioMode()).enabled).toBe(false);

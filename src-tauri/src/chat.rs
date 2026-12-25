@@ -841,6 +841,7 @@ mod tests {
     #[test]
     fn twitch_ping_messages_retention_and_disconnect() {
         let engine = StudioEngine::new();
+        engine.apply_preset(flat_core::PresetKind::GameStream).unwrap();
         let server = start(&engine, config(ChatPlatform::Twitch, " #RoOm "));
         let mut socket = irc(&server);
         let mut batch = String::new();

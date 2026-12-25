@@ -214,8 +214,8 @@ it("目隠しを選択した場合はキー合成を追加できない", async (
 });
 
 it("不正なRGB配列と未知の色調を読み込まない", async () => {
-  await resetStudio(createBrowserApi());
-  const project = structuredClone(state().project);
+  const api = createBrowserApi();
+  const project = await api.applyPreset("game_stream");
   const layer = project.slides[0]!.layers[0]!;
   layer.filters = [{ id: "k", enabled: true, kind: { ...filterDefaults.color_key, key_color: [256, 0, 0] } }];
   expect(() => parseProject(JSON.stringify(project))).toThrow(/key_color/);

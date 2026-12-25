@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn run_studio_macro() {
         let engine = StudioEngine::new();
-        let project = engine.get_project();
+        let project = engine.apply_preset(flat_core::PresetKind::GameStream).unwrap();
         let mut slide = Slide::new("target", "Target");
         let mut layer = project.slides[0].layers[0].clone();
         layer.transform.visible = true;

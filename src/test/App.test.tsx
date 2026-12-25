@@ -6,7 +6,12 @@ import App from "../App";
 import { createBrowserApi } from "../lib/browserEngine";
 import { flushWrites, resetStudio, useStudio } from "../store/studio";
 
-const setup = async () => {
+const setup = async (preset?: "game_stream") => {
+  if (preset) {
+    const api = createBrowserApi();
+    await api.applyPreset(preset);
+    await resetStudio(api);
+  }
   const user = userEvent.setup();
   render(<App />);
   await screen.findByRole("button", { name: "ゲーム配信" });
@@ -74,7 +79,7 @@ describe("flat-stream Studio", () => {
 
   it("スライドをクリックして切り替える", async () => {
     const user = await setup();
-    const second = screen.getByRole("button", { name: "スライド 2: Focus" });
+    const second = screen.getByRole("button", { name: "スライド 2: 待機中" });
     await user.click(second);
     expect(second).toHaveAttribute("aria-pressed", "true");
     await user.click(screen.getByRole("button", { name: "Linear" }));
@@ -107,7 +112,7 @@ describe("flat-stream Studio", () => {
   });
 
   it("レイヤーを選んで座標を編集し、矢印キーで動かす", async () => {
-    const user = await setup();
+    const user = await setup("game_stream");
     await user.click(screen.getByRole("button", { name: "Camera" }));
     const x = screen.getByLabelText("X");
     await user.clear(x);
@@ -123,7 +128,7 @@ describe("flat-stream Studio", () => {
   });
 
   it("ドラッグ中にスライドが切り替わっても、切替先の同じ ID の層を上書きしない", async () => {
-    const user = await setup();
+    const user = await setup("game_stream");
     await user.click(screen.getByRole("button", { name: "Camera" }));
     const [a, b] = useStudio.getState().project.slides.map((s) => s.id);
     const cameraOf = (id: string) =>
@@ -432,7 +437,7 @@ it("メディアの再生設定とブラウザの URL・CSS を編集する", as
 });
 
 it("フィルタを追加・調整・並べ替え・無効化・削除できる", async () => {
-  const user = await setup();
+  const user = await setup("game_stream");
   await user.click(screen.getByRole("button", { name: "Camera" }));
   const panel = within(screen.getByRole("region", { name: "フィルタ" }));
   const press = (name: string) => user.click(panel.getByRole("button", { name }));
@@ -459,7 +464,7 @@ it("フィルタを追加・調整・並べ替え・無効化・削除できる"
 });
 
 it("スタジオモードではプレビューだけを操作し、送出とカットで番組を更新する", async () => {
-  const user = await setup();
+  const user = await setup("game_stream");
   const toggle = screen.getByRole("button", { name: "スタジオモード" });
   await user.click(toggle);
   expect(toggle).toHaveAttribute("aria-pressed", "true");

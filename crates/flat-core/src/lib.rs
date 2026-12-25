@@ -14,7 +14,7 @@ pub use magic_move::{
 };
 pub use model::*;
 pub use obs_import::{import_obs_scene_collection, ObsImportReport, ObsImportResult};
-pub use preset::{preset_project, PresetKind};
+pub use preset::{preset_project, starter_project, PresetKind};
 pub use privacy::{redact_sensitive_text, redact_stream_secrets, should_mask_window_title};
 pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};
 

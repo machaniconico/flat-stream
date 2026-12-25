@@ -13,6 +13,7 @@ const pad: SoundPad = {
 
 it("round trips pads and runs all five steps on the selected slide in order", async () => {
   const api = createBrowserApi();
+  await api.applyPreset("game_stream");
   const p = await api.upsertSoundPad(pad);
   expect(p.soundboard?.[0]?.gain_db).toBe(12);
   const slide = p.slides[1]!;

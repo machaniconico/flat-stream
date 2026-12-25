@@ -33,6 +33,11 @@ let api: StudioApi;
 const state = () => useStudio.getState();
 const engine = () => api.getProject();
 
+async function useGameStream() {
+  await api.applyPreset("game_stream");
+  await resetStudio(api);
+}
+
 beforeEach(async () => {
   api = createBrowserApi();
   await resetStudio(api);
@@ -46,14 +51,14 @@ describe("ストア", () => {
     expect(state().currentSlideId).toBe("tech-intro");
 
     state().toasts.find((t) => t.action)!.action!.run();
-    await vi.waitFor(() => expect(state().project.name).toBe("Game Stream"));
+    await vi.waitFor(() => expect(state().project.name).toBe("Flat Stream"));
     expect(state().project.topics.map((t) => t.title)).toEqual(["今日の話"]);
   });
 
   it("録画中はプリセットを切り替えない", async () => {
     await state().toggleRecording();
     await state().applyPreset("talk_camera");
-    expect(state().project.name).toBe("Game Stream");
+    expect(state().project.name).toBe("Flat Stream");
     expect(state().toasts.at(-1)).toMatchObject({ tone: "error" });
     await state().toggleRecording();
     expect(state().output?.recording.live).toBe(false);
@@ -105,6 +110,7 @@ describe("ストア", () => {
   });
 
   it("スライド切替は Magic Move で補間する", async () => {
+    await useGameStream();
     const camera = () => displaySlide(state(), now)!.slide.layers.find((l) => l.id === "camera")!;
     let now = 1000;
     vi.spyOn(performance, "now").mockReturnValue(now);
@@ -124,15 +130,14 @@ describe("ストア", () => {
   it("遷移設定と、スライドの追加・削除", async () => {
     state().updateTransition({ easing: "linear", duration_ms: 800 });
     await state().addSlide();
-    expect(state().project.slides).toHaveLength(3);
+    expect(state().project.slides).toHaveLength(4);
     const added = state().currentSlideId;
     await state().deleteSlide(added);
     await flushWrites();
     const saved = await engine();
-    expect(saved.slides).toHaveLength(2);
+    expect(saved.slides).toHaveLength(3);
     expect(saved.slides[0]!.transition).toEqual({ easing: "linear", duration_ms: 800 });
-    await state().deleteSlide("game-main");
-    await state().deleteSlide(state().currentSlideId);
+    for (const slide of saved.slides) await state().deleteSlide(slide.id);
     expect(state().project.slides).toHaveLength(1);
   });
 
@@ -789,6 +794,7 @@ describe("ストア", () => {
   });
 
   it("生成オーバーレイの z は engine.rs と同じく目隠し・ぼかしの 1 段下", async () => {
+    await useGameStream();
     await state().pushSubtitle({ speaker: "", text: "live", translation: "" });
     const z = () => resolveCurrent().stack.find((i) => i.type === "subtitle")!.layer.transform.z_index;
     expect(z()).toBe(1000);
@@ -799,6 +805,7 @@ describe("ストア", () => {
   });
 
   it("移動の確定は snap_layer_rect を通る", async () => {
+    await useGameStream();
     const snap = vi.spyOn(api, "snapLayerRect");
     await state().commitRect("camera", { x: 6, y: 300, width: 420, height: 280 }, true);
     await flushWrites();
@@ -808,6 +815,8 @@ describe("ストア", () => {
   });
 
   describe("スナップ付き移動の応答待ち中の状態変化(古い応答は捨てる)", () => {
+    beforeEach(useGameStream);
+
     const deferred = <T,>() => {
       let resolve!: (value: T) => void;
       const promise = new Promise<T>((r) => (resolve = r));
@@ -904,6 +913,7 @@ describe("ストア", () => {
     };
 
     it("applyPreset(同じスライド ID のプリセット)後に旧プロジェクトの削除を戻しても混入しない", async () => {
+      await useGameStream();
       const { id, undo } = await deleteText();
       await state().applyPreset("game_stream");
       await expectUndoCleared(id, undo);
@@ -921,7 +931,7 @@ describe("ストア", () => {
       const presetUndo = state().toasts.find((t) => t.message === "プリセットを切り替えました")!;
       const { id, undo } = await deleteText();
       presetUndo.action!.run();
-      await vi.waitFor(() => expect(state().project.name).toBe("Game Stream"));
+      await vi.waitFor(() => expect(state().project.name).toBe("Flat Stream"));
       await expectUndoCleared(id, undo);
     });
 
@@ -1035,7 +1045,7 @@ describe("ストア", () => {
     expect(await state().importJson(json)).toBeNull();
     expect(state().completedTopicIds).toEqual([id]);
     expect(await state().importJson("{")).toMatch(/serialize/);
-    expect(state().project.name).toBe("Game Stream");
+    expect(state().project.name).toBe("Flat Stream");
   });
 
   it("配信キーはプロジェクトに保存しない", async () => {
@@ -1070,6 +1080,7 @@ describe("ストア", () => {
   };
 
   it("非表示の字幕レイヤーがあれば、ライブ字幕のフォールバック生成をしない", async () => {
+    await useGameStream();
     await state().pushSubtitle({ speaker: "", text: "SECRET", translation: "" });
     const { project, slide } = withSubtitleLayer((l) => ({
       ...l,
@@ -1087,6 +1098,7 @@ describe("ストア", () => {
   });
 
   it("オーバーレイにも crop のクリップと blur を適用する", async () => {
+    await useGameStream();
     await state().pushSubtitle({ speaker: "", text: "切り抜き", translation: "" });
     const { project, slide } = withSubtitleLayer((l) => ({
       ...l,
@@ -1115,6 +1127,7 @@ describe("ストア", () => {
   };
 
   it("既存レイヤーが目隠しの固定 z を超えていても、目隠しは最前面になる", async () => {
+    await useGameStream();
     await importWithMaxZ(100001);
     await state().addLayer("privacy");
     const id = state().selectedLayerId!;
@@ -1126,6 +1139,7 @@ describe("ストア", () => {
   });
 
   it("目隠しの z は i32 上限でクランプされる", async () => {
+    await useGameStream();
     await importWithMaxZ(2147483647);
     await state().addLayer("privacy");
     const id = state().selectedLayerId!;
@@ -1163,6 +1177,7 @@ describe("ストア", () => {
   });
 
   it("画面外に出た字幕は、crop を元の矩形に適用してから画面と交差させるので描かれない", async () => {
+    await useGameStream();
     await state().pushSubtitle({ speaker: "", text: "画面外", translation: "" });
     const { project, slide } = withSubtitleLayer((l) => ({
       ...l,
@@ -1178,6 +1193,7 @@ describe("ストア", () => {
   });
 
   it("一部が画面外の字幕は、crop 後の矩形と画面の交差でクリップし、内容は元の矩形に配置する", async () => {
+    await useGameStream();
     await state().pushSubtitle({ speaker: "", text: "半分", translation: "" });
     const { project, slide } = withSubtitleLayer((l) => ({
       ...l,
@@ -2143,6 +2159,7 @@ it("映像入力の候補を読み込み、新しいソースをプロジェク�
 });
 
 it("samples Program independently and keeps coalesced edits on their side of the take", async () => {
+  await useGameStream();
   const cameraX = (now?: number) =>
     programSlide(state(), now)!.slide.layers.find((l) => l.id === "camera")!.transform.x;
   const move = (x: number) => state().patchLayer("camera", (l) => ({

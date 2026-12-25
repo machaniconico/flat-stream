@@ -34,7 +34,45 @@ pub fn preset_project(kind: PresetKind) -> Project {
     }
 }
 
+pub fn starter_project() -> Project {
+    let mut project = Project::new("Flat Stream");
+    project.slides = [
+        ("scene-main", "メイン"),
+        ("scene-standby", "待機中"),
+        ("scene-ending", "エンディング"),
+    ]
+    .into_iter()
+    .map(|(id, name)| Slide {
+        background: "#0b0d12".to_string(),
+        ..Slide::new(id, name)
+    })
+    .collect();
+    project.audio_sources = vec![
+        AudioSourceConfig {
+            id: "mic".to_string(),
+            name: "Microphone".to_string(),
+            kind: AudioSourceKind::Microphone,
+            dsp_preset: DspPreset::Talk,
+            noise_gate_db: -45.0,
+            ..AudioSourceConfig::default()
+        },
+        AudioSourceConfig {
+            id: "desktop-audio".to_string(),
+            name: "Desktop Audio".to_string(),
+            kind: AudioSourceKind::SystemAudio,
+            dsp_preset: DspPreset::Game,
+            noise_gate_db: -55.0,
+            ..AudioSourceConfig::default()
+        },
+    ];
+    project
+}
+
 impl Project {
+    pub fn starter() -> Self {
+        starter_project()
+    }
+
     pub fn from_preset(kind: PresetKind) -> Self {
         preset_project(kind)
     }
