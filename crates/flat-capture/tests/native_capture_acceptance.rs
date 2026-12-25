@@ -1537,6 +1537,110 @@ fn wgc_displays_are_ordered_primary_first_then_by_position() {
     assert_eq!(handles, (0..64).collect::<Vec<isize>>());
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn wgc_runtime_lifetime() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+
+    let assert_runtime_loaded = || {
+        let name: Vec<_> = "GraphicsCapture.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: name is NUL-terminated. The borrowed handle is only compared to null.
+        assert!(!unsafe { GetModuleHandleW(name.as_ptr()) }.is_null());
+    };
+
+    // Exercise probe-only shutdown in a fresh process without a capture worker.
+    const PROBE_ONLY: &str = "FLAT_STREAM_TEST_WGC_PROBE_ONLY";
+    if std::env::var_os(PROBE_ONLY).is_some() {
+        let cap = detect_native_capture_capability_with(NativeCapturePolicy::Auto);
+        assert_honest(&cap);
+        assert_eq!(
+            cap.backend,
+            Some(NativeCaptureBackend::WindowsGraphicsCapture)
+        );
+        assert!(cap.available && cap.screen && cap.window, "{cap:?}");
+        assert_runtime_loaded();
+        return;
+    }
+    let probe = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args(["--exact", "wgc_runtime_lifetime"])
+        .env(PROBE_ONLY, "1")
+        .output()
+        .expect("run WGC probe-only process");
+    assert!(
+        probe.status.success(),
+        "WGC probe-only process exited with {}\n{}\n{}",
+        probe.status,
+        String::from_utf8_lossy(&probe.stdout),
+        String::from_utf8_lossy(&probe.stderr)
+    );
+
+    let open = |cfg, fallback| {
+        HybridCaptureSource::open_with_policy(cfg, fallback, NativeCapturePolicy::Auto)
+            .expect("open WGC source")
+    };
+    let display = NativeCaptureConfig::new(
+        NativeCaptureTarget::PrimaryDisplay {
+            backend: NativeCaptureBackend::WindowsGraphicsCapture,
+        },
+        320,
+        180,
+        30,
+    );
+    let capture_and_stop = |cycle| {
+        let mut source = open(display.clone(), None);
+        let frame = source
+            .capture_frame()
+            .unwrap_or_else(|err| panic!("WGC cycle {cycle}: {err}"));
+        assert_eq!(source.state(), HybridState::Native, "WGC cycle {cycle}");
+        assert_eq!((frame.width, frame.height), (display.width, display.height));
+        assert_eq!(
+            frame.data.len(),
+            (display.width * display.height * 4) as usize
+        );
+        source.stop_handle().stop();
+        assert_eq!(source.state(), HybridState::Stopped);
+        drop(source);
+        assert_runtime_loaded();
+    };
+
+    capture_and_stop(0);
+    let source = open(display.clone(), None);
+    let stop = source.stop_handle();
+    drop(source);
+    assert!(stop.is_stopped());
+    for cycle in 1..=20 {
+        capture_and_stop(cycle);
+    }
+
+    for target in [
+        NativeCaptureTarget::WgcWindow { hwnd: 0 },
+        NativeCaptureTarget::WgcDisplay { index: 64 },
+    ] {
+        let expected = NativeCaptureError::InvalidTarget(target.to_spec()).to_string();
+        let cfg = NativeCaptureConfig::new(target, 4, 2, 30);
+        let mut source = open(cfg.clone(), None);
+        assert_eq!(unavailable_message(source.capture_frame()), expected);
+        assert_eq!(source.state(), HybridState::Failed);
+        drop(source);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut source = open(cfg, Some(fallback_factory(&calls, None)));
+        assert!(is_solid(
+            &source.capture_frame().expect("fallback frame"),
+            FALLBACK_RGB
+        ));
+        assert_eq!(source.state(), HybridState::Fallback);
+        assert_eq!(
+            source.stats().fallback_reason.as_deref(),
+            Some(expected.as_str())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[test]
 fn portal_response_codes_map_to_errors() {
     assert!(matches!(portal_response_result(0), Ok(())));

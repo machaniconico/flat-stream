@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::StudioEngine;
-use flat_core::{
-    BusRouting, Easing, Layer, LayerKind, MagicMoveTransition, Project, Slide, Transform,
-};
+#[cfg(unix)]
+use flat_core::{BusRouting, Transform};
+use flat_core::{Easing, Layer, LayerKind, MagicMoveTransition, Project, Slide};
 
 #[test]
 fn chooses_default_and_explicit_devices_but_leaves_virtual_ids_alone() {

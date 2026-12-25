@@ -39,13 +39,15 @@ pub(crate) mod sys {
     };
     use std::{
         ffi::c_void,
+        io,
         panic::{catch_unwind, AssertUnwindSafe},
         ptr::null_mut,
-        sync::Arc,
+        sync::{Arc, OnceLock},
         time::Duration,
     };
     type P = *mut c_void;
     type Result<T> = std::result::Result<T, Error>;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[repr(C)]
     struct Guid(u32, u16, u16, [u8; 8]);
@@ -97,6 +99,10 @@ pub(crate) mod sys {
                 depth: 0,
             }
         }
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: P, flags: u32) -> P;
     }
     #[link(name = "user32")]
     extern "system" {
@@ -203,6 +209,30 @@ pub(crate) mod sys {
             self.0.close()
         }
     }
+    fn load_wgc_runtime() -> io::Result<()> {
+        let name: Vec<_> = "GraphicsCapture.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: name is NUL-terminated and the loader searches System32.
+        let module =
+            unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // Keep this loader reference until process exit so WGC's asynchronous
+        // teardown can finish even after the last WinRT apartment exits.
+        Ok(())
+    }
+    fn ensure_wgc_runtime(
+        runtime: &OnceLock<Result<()>>,
+        load: impl FnOnce() -> io::Result<()>,
+    ) -> Result<()> {
+        runtime
+            .get_or_init(|| {
+                load().map_err(|err| {
+                    Error::Unsupported(format!("loading GraphicsCapture.dll: {err}"))
+                })
+            })
+            .clone()
+    }
     fn factory(class: &str, id: u128) -> Result<Com> {
         let name: Vec<_> = format!("Windows.Graphics.Capture.{class}")
             .encode_utf16()
@@ -221,6 +251,8 @@ pub(crate) mod sys {
         }
     }
     fn factories() -> Result<(Com, Com)> {
+        static RUNTIME: OnceLock<Result<()>> = OnceLock::new();
+        ensure_wgc_runtime(&RUNTIME, load_wgc_runtime)?;
         let session = factory(
             "GraphicsCaptureSession",
             0x2224a540_5974_49aa_b232_0882536f4cb5,
@@ -562,5 +594,28 @@ pub(crate) mod sys {
     }
     fn valid(size: Size) -> bool {
         size.0 > 0 && size.1 > 0 && flat_core::canvas_size_supported(size.0 as u32, size.1 as u32)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wgc_runtime_load_failure_preserves_win32_error() {
+            const ERROR_MOD_NOT_FOUND: i32 = 126;
+            let runtime = OnceLock::new();
+            let result = ensure_wgc_runtime(&runtime, || {
+                Err(io::Error::from_raw_os_error(ERROR_MOD_NOT_FOUND))
+            });
+            assert!(matches!(
+                &result,
+                Err(Error::Unsupported(detail))
+                    if detail.contains("GraphicsCapture.dll") && detail.contains("126")
+            ));
+            assert_eq!(
+                ensure_wgc_runtime(&runtime, || panic!("runtime load result must be cached")),
+                result
+            );
+        }
     }
 }
