@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError},
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod capture;
@@ -59,7 +59,58 @@ fn preview_render_size(size: (u32, u32)) -> (u32, u32) {
     }
 }
 
+struct PreviewTiming {
+    start: Instant,
+    lock_wait: Duration,
+    capture: Duration,
+    packet_start: Instant,
+    renderer: &'static str,
+}
+
+#[derive(Default)]
+struct PreviewProfile {
+    start: Option<Instant>,
+    frames: u64,
+    lock_wait: Duration,
+    capture: Duration,
+    compose: Duration,
+    packet: Duration,
+}
+
+impl PreviewProfile {
+    fn from_env() -> Option<Mutex<Self>> {
+        (std::env::var("FLAT_STREAM_PREVIEW_PROFILE").as_deref() == Ok("1")).then(Mutex::default)
+    }
+
+    fn record(&mut self, timing: PreviewTiming, now: Instant) -> Option<String> {
+        let elapsed = now.duration_since(*self.start.get_or_insert(timing.start));
+        self.frames += 1;
+        self.lock_wait += timing.lock_wait;
+        self.capture += timing.capture;
+        self.compose += timing
+            .packet_start
+            .duration_since(timing.start)
+            .saturating_sub(timing.lock_wait + timing.capture);
+        self.packet += now.duration_since(timing.packet_start);
+        if elapsed < Duration::from_secs(1) {
+            return None;
+        }
+        let mean_ms = |d: Duration| d.as_secs_f64() * 1000.0 / self.frames as f64;
+        let line = format!(
+            "preview renderer_kind={} fps={:.2} scene_lock_ms={:.3} capture_ms={:.3} compose_ms={:.3} packet_ms={:.3}",
+            timing.renderer, self.frames as f64 / elapsed.as_secs_f64(),
+            mean_ms(self.lock_wait), mean_ms(self.capture), mean_ms(self.compose), mean_ms(self.packet),
+        );
+        *self = Self {
+            start: Some(now),
+            ..Self::default()
+        };
+        Some(line)
+    }
+}
+
 pub struct StudioEngine {
+    preview_profile: Option<Mutex<PreviewProfile>>,
     // Keep discovery off the scene lock. Capabilities reuse the latest picker scan.
     video_specs: Mutex<Option<Vec<String>>>,
     pub(crate) os_monitor: Arc<Mutex<OsMonitorManager>>,
@@ -398,6 +449,7 @@ impl StudioEngine {
         let scene = Arc::new(Mutex::new(scene));
         Self {
             os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),
+            preview_profile: PreviewProfile::from_env(),
             video_specs: Mutex::default(),
             whisper: Mutex::default(),
             chat: Mutex::default(),
@@ -672,21 +724,54 @@ impl StudioEngine {
     }
 
     pub fn render_monitor(&self, vertical: bool, program: bool) -> StudioResult<PreviewFrame> {
-        let MonitorFrame { frame, interpolating, privacy_masked, zoom_override } =
-            self.compose_monitor(vertical, program, !program)?;
-        let jpeg = frame.encode_jpeg(if program { 80 } else { 75 }).map_err(err)?;
-        Ok(PreviewFrame {
+        let (monitor, timing) = self.compose_monitor(vertical, program, !program)?;
+        let MonitorFrame {
+            frame,
+            interpolating,
+            privacy_masked,
+            zoom_override,
+        } = monitor;
+        let jpeg = frame
+            .encode_jpeg(if program { 80 } else { 75 })
+            .map_err(err)?;
+        let packet = PreviewFrame {
             data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
             width: frame.width,
             height: frame.height,
             interpolating,
             privacy_masked,
             zoom_override,
-        })
+        };
+        self.finish_preview(timing);
+        Ok(packet)
     }
 
     pub fn render_monitor_raw(&self, vertical: bool, program: bool) -> StudioResult<Vec<u8>> {
-        self.compose_monitor(vertical, program, true)?.into_raw_packet()
+        let (monitor, timing) = self.compose_monitor(vertical, program, true)?;
+        let packet = monitor.into_raw_packet()?;
+        self.finish_preview(timing);
+        Ok(packet)
+    }
+
+    // Both packet encoders finish after compose_monitor releases the scene.
+    fn finish_preview(&self, timing: Option<PreviewTiming>) {
+        use std::io::Write;
+        let (Some(profile), Some(timing)) = (&self.preview_profile, timing) else {
+            return;
+        };
+        let line = lock(profile).record(timing, Instant::now());
+        if let Some(line) = line {
+            let _ = writeln!(std::io::stderr(), "{line}");
+            if let Some(path) = std::env::var_os("FLAT_STREAM_PREVIEW_PROFILE_LOG") {
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+        }
     }
 
     fn compose_monitor(
@@ -694,23 +779,49 @@ impl StudioEngine {
         vertical: bool,
         program: bool,
         scaled: bool,
-    ) -> StudioResult<MonitorFrame> {
+    ) -> StudioResult<(MonitorFrame, Option<PreviewTiming>)> {
+        let start = self.preview_profile.as_ref().map(|_| Instant::now());
         let mut scene = lock(&self.scene);
+        let mut timing = start.map(|start| PreviewTiming {
+            start,
+            lock_wait: start.elapsed(),
+            capture: Duration::ZERO,
+            packet_start: start,
+            renderer: "",
+        });
         let full_size = scene.canvas(vertical);
-        let size = if scaled { preview_render_size(full_size) } else { full_size };
-        let (frame, interpolating) = if size == full_size {
-            if program { scene.render_program(size)? } else { scene.render(size)? }
+        let size = if scaled {
+            preview_render_size(full_size)
         } else {
-            let effect_scale = (size.0 as f32 / full_size.0 as f32)
-                .min(size.1 as f32 / full_size.1 as f32);
-            scene.render_monitor_scaled(size, program, effect_scale)?
+            full_size
         };
-        Ok(MonitorFrame {
+        let (frame, interpolating) = if size == full_size && timing.is_none() {
+            if program {
+                scene.render_program(size)?
+            } else {
+                scene.render(size)?
+            }
+        } else {
+            let effect_scale = if size == full_size {
+                1.0
+            } else {
+                (size.0 as f32 / full_size.0 as f32).min(size.1 as f32 / full_size.1 as f32)
+            };
+            scene.render_monitor_scaled(size, program, effect_scale, timing.as_mut())?
+        };
+        let monitor = MonitorFrame {
             frame,
             interpolating,
             privacy_masked: scene.os_privacy_masked && scene.project.privacy_guard.enabled,
-            zoom_override: scene.os_smart_zoom_override.filter(|_| scene.project.smart_zoom.enabled),
-        })
+            zoom_override: scene
+                .os_smart_zoom_override
+                .filter(|_| scene.project.smart_zoom.enabled),
+        };
+        if let Some(t) = &mut timing {
+            t.renderer = scene.renderer.backend_kind().as_str();
+            t.packet_start = Instant::now();
+        }
+        Ok((monitor, timing))
     }
 
     pub fn list_video_targets(&self) -> Vec<flat_capture::VideoCaptureTarget> {
@@ -1263,11 +1374,11 @@ impl StudioState {
     }
 
     pub(crate) fn render(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
-        self.render_monitor_scaled(size, false, 1.0)
+        self.render_monitor_scaled(size, false, 1.0, None)
     }
 
     pub(crate) fn render_program(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
-        self.render_monitor_scaled(size, true, 1.0)
+        self.render_monitor_scaled(size, true, 1.0, None)
     }
 
     fn render_monitor_scaled(
@@ -1275,9 +1386,14 @@ impl StudioState {
         size: (u32, u32),
         program: bool,
         effect_scale: f32,
+        timing: Option<&mut PreviewTiming>,
     ) -> StudioResult<(Frame, bool)> {
-        let sample = if program && self.studio_mode { self.sample_program() } else { self.sample_slide() };
-        self.render_transition(size, sample, program, effect_scale)
+        let sample = if program && self.studio_mode {
+            self.sample_program()
+        } else {
+            self.sample_slide()
+        };
+        self.render_transition(size, sample, program, effect_scale, timing)
     }
 
     fn render_transition(
@@ -1286,23 +1402,42 @@ impl StudioState {
         sample: (Slide, bool),
         program: bool,
         effect_scale: f32,
+        mut profile: Option<&mut PreviewTiming>,
     ) -> StudioResult<(Frame, bool)> {
         let target_timing = self.selected_slide().map(|slide| slide.transition);
-        let slot = if self.studio_mode && program { &mut self.program_transition } else { &mut self.transition };
+        let slot = if self.studio_mode && program {
+            &mut self.program_transition
+        } else {
+            &mut self.transition
+        };
         let Some(t) = slot.as_mut() else {
-            return self.render_sample(size, sample, !program, false, effect_scale);
+            return self.render_sample(size, sample, !program, false, effect_scale, profile);
         };
         let timing = t.timing.or(target_timing).unwrap_or_default();
         if timing.kind.is_default() {
-            return self.render_sample(size, sample, !program, false, effect_scale);
+            return self.render_sample(size, sample, !program, false, effect_scale, profile);
         }
         let progress = timing.progress(t.started.elapsed().as_millis() as u64);
         let from = t.from.clone();
-        let (from, _) = self.render_sample(size, (from, true), !program, true, effect_scale)?;
-        let (to, _) = self.render_sample(size, sample, !program, false, effect_scale)?;
-        Ok((flat_render::composite_transition(
-            &from, &to, progress, timing.kind, timing.fade_color.unwrap_or_default(),
-        ), true))
+        let (from, _) = self.render_sample(
+            size,
+            (from, true),
+            !program,
+            true,
+            effect_scale,
+            profile.as_deref_mut(),
+        )?;
+        let (to, _) = self.render_sample(size, sample, !program, false, effect_scale, profile)?;
+        Ok((
+            flat_render::composite_transition(
+                &from,
+                &to,
+                progress,
+                timing.kind,
+                timing.fade_color.unwrap_or_default(),
+            ),
+            true,
+        ))
     }
 
     fn render_sample(
@@ -1312,9 +1447,11 @@ impl StudioState {
         monitor_preview: bool,
         outgoing: bool,
         effect_scale: f32,
+        timing: Option<&mut PreviewTiming>,
     ) -> StudioResult<(Frame, bool)> {
         let preview = self.studio_mode && monitor_preview;
         self.add_overlays(&mut slide);
+        let capture_start = timing.as_ref().map(|_| Instant::now());
         // The outgoing scene can have different sources with identical layer IDs.
         let media = if outgoing {
             let transition = if self.studio_mode && !preview {
@@ -1394,6 +1531,9 @@ impl StudioState {
                 });
                 frame.insert(input.frame().map_err(err)?);
             }
+        }
+        if let (Some(t), Some(start)) = (timing, capture_start) {
+            t.capture += start.elapsed();
         }
         let project = &self.project;
         let canvas = (project.canvas_width, project.canvas_height);
@@ -1758,4 +1898,29 @@ fn chat_widget_sample_is_preview_only() {
         assert!(live.data != program.data && live.data != preview.data);
         assert!(live.data == scene.render((320, 180)).unwrap().0.data);
     }
+}
+
+#[test]
+fn preview_profile_averages_disjoint_phases_and_resets_each_second() {
+    let mut profile = PreviewProfile::default();
+    let origin = Instant::now();
+    let sample = |ms| {
+        let start = origin + Duration::from_millis(ms);
+        PreviewTiming {
+            start,
+            lock_wait: Duration::from_millis(1),
+            capture: Duration::from_millis(2),
+            packet_start: start + Duration::from_millis(7),
+            renderer: "wgpu",
+        }
+    };
+    let end = |ms| origin + Duration::from_millis(ms);
+    assert!(profile.record(sample(0), end(10)).is_none());
+    let line = profile.record(sample(990), end(1000)).unwrap();
+    assert_eq!(
+        line,
+        "preview renderer_kind=wgpu fps=2.00 scene_lock_ms=1.000 capture_ms=2.000 compose_ms=4.000 packet_ms=3.000"
+    );
+    assert!(profile.record(sample(1000), end(1010)).is_none());
+    assert_eq!(profile.frames, 1);
 }

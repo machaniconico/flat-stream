@@ -720,3 +720,153 @@ fn resize_sequence_matches_software_after_each_change() {
         "A -> B -> A -> C touches three distinct sizes"
     );
 }
+
+#[test]
+fn single_submission_reuses_textures_without_mixing_equal_size_uploads() {
+    let Some(gpu) = gpu() else { return };
+    let sizes = [(128, 72), (72, 128)];
+    let mut warm = 0;
+    for (round, colors) in [RGBY, CYAN_SET, MUTED].into_iter().enumerate() {
+        for (w, h) in sizes {
+            let scene = quads(w, h, colors);
+            let got = gpu_render(&gpu, &scene, (w, h));
+            expect_flat("distinct uploads", &got, &sw_render(&scene, (w, h)));
+            assert_eq!(gpu.last_frame_submits_waits(), (1, 1));
+        }
+        if round == 0 {
+            warm = gpu.texture_allocations();
+            assert!(warm > 0);
+        } else {
+            assert_eq!(gpu.texture_allocations(), warm);
+        }
+    }
+    let mut project = project_for(quads(128, 72, RGBY), 128, 72);
+    project.smart_zoom.enabled = true;
+    project.smart_zoom.scale = 2.0;
+    gpu.render_project(&project, 0).unwrap();
+    assert_eq!(gpu.last_frame_submits_waits(), (1, 1));
+    assert_eq!(gpu.texture_allocations(), warm);
+}
+
+#[test]
+fn capture_texel_indices_match_software_for_clipped_odd_and_tiny_layers() {
+    let Some(gpu) = gpu() else { return };
+    let software = sw();
+    for (w, h, size) in [
+        (1, 1, (17, 23)),
+        (31, 19, (1, 1)),
+        (158, 94, (79, 47)),
+        (193, 107, (83, 61)),
+        (17, 37, (101, 75)),
+    ] {
+        let mut input = Frame::new(w, h);
+        for (i, pixel) in input.data.chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[(i * 73) as u8, (i * 137) as u8, (i * 241) as u8, 255]);
+        }
+        let frames = HashMap::from([("source".to_owned(), input)]);
+        for margin in [0., 7.] {
+            let kind = LayerKind::Screen {
+                source_id: "source".into(),
+            };
+            let mut transform = rect(
+                -margin,
+                -margin,
+                size.0 as f32 + margin,
+                size.1 as f32 + 2. * margin,
+            );
+            if margin > 0. {
+                transform.crop.left = 0.25;
+                transform.corner_radius = 5.;
+                transform.opacity = 0.7;
+            }
+            let scene = slide(
+                "#203040",
+                vec![Layer::new("id", "screen", kind).with_transform(transform)],
+            );
+            let expected = software
+                .render_canvas(&scene, size, size, false, &frames)
+                .unwrap();
+            let before = gpu.gpu_frame_count();
+            let got = gpu
+                .render_canvas(&scene, size, size, false, &frames)
+                .unwrap();
+            assert_eq!(gpu.gpu_frame_count(), before + 1);
+            assert_eq!(gpu.last_frame_submits_waits(), (1, 1));
+            expect_flat("capture resize", &got, &expected);
+        }
+    }
+}
+
+#[test]
+fn later_upload_cannot_alias_earlier_blur_target() {
+    let Some(gpu) = gpu() else { return };
+    let mut blurred = card("blur", "#ff0000", rect(8., 8., 32., 32.));
+    blurred.transform.blur_radius = 2.;
+    // With two radii of padding on each side the blur target is 40x40.
+    let solid = card("solid", "#00ff00", rect(48., 4., 40., 40.));
+    let scene = slide("#000000", vec![blurred, solid]);
+    for _ in 0..2 {
+        let got = gpu_render(&gpu, &scene, (96, 48));
+        assert_px(&got, 68, 24, [0, 255, 0, 255], 0);
+        assert_px(&got, 24, 24, [255, 0, 0, 255], 0);
+        assert_eq!(gpu.last_frame_submits_waits(), (1, 1));
+    }
+}
+
+fn screen(id: &str, transform: Transform) -> Layer {
+    let kind = LayerKind::Screen {
+        source_id: "source".into(),
+    };
+    Layer::new(id, id, kind).with_transform(transform)
+}
+
+#[test]
+fn shared_capture_uses_one_upload_texture_across_layer_transforms() {
+    let Some(gpu) = gpu() else { return };
+    let size = (128, 96);
+    let mut layers = vec![
+        screen("a", rect(0., 0., 60., 44.)),
+        screen("b", rect(64., 2., 52., 40.)),
+        screen("c", rect(4., 48., 48., 46.)),
+        screen("d", rect(66., 50., 62., 36.)),
+    ];
+    layers[1].transform.crop.left = 0.25;
+    layers[2].transform.crop.top = 0.2;
+    layers[3].transform.crop.right = 0.3;
+    let scene = slide("#203040", layers);
+    let software = sw();
+    let mut frames = HashMap::new();
+    for (round, colors) in [RGBY, CYAN_SET, MUTED].into_iter().enumerate() {
+        let input = sw_render(&quads(257, 149, colors), (257, 149));
+        frames.insert("source".to_owned(), input);
+        let expected = software
+            .render_canvas(&scene, size, size, false, &frames)
+            .unwrap();
+        let got = gpu
+            .render_canvas(&scene, size, size, false, &frames)
+            .unwrap();
+        assert_eq!(gpu.gpu_frame_count(), round as u64 + 1);
+        assert_bytes_eq("shared capture", &got, &expected);
+        assert_eq!(gpu.texture_allocations(), 3, "canvas, spare and one capture");
+    }
+}
+
+#[test]
+fn blurred_capture_uses_layer_axes_in_preparation_pass() {
+    let Some(gpu) = gpu() else { return };
+    let size = (96, 64);
+    let mut transform = rect(9., 7., 73., 49.);
+    transform.crop.left = 0.2;
+    transform.blur_radius = 3.;
+    let scene = slide("#203040", vec![screen("blur", transform)]);
+    let input = sw_render(&banded_scene(173, 101), (173, 101));
+    let frames = HashMap::from([("source".to_owned(), input)]);
+    let expected = sw()
+        .render_canvas(&scene, size, size, false, &frames)
+        .unwrap();
+    let got = gpu
+        .render_canvas(&scene, size, size, false, &frames)
+        .unwrap();
+    assert_eq!(gpu.gpu_frame_count(), 1);
+    expect_flat("blurred capture", &got, &expected);
+}

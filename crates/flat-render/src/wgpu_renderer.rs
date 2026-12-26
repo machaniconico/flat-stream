@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use wgpu::util::DeviceExt;
+use wgpu::{util::DeviceExt, TextureUsages};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum WgpuInitError {
@@ -43,6 +43,12 @@ pub struct GpuAdapterInfo {
 }
 
 type Size = (u32, u32);
+// Separate usages also prevent an upload from aliasing a scratch texture
+// already written by an earlier pass in this command buffer.
+const UPLOAD: TextureUsages = TextureUsages::TEXTURE_BINDING.union(TextureUsages::COPY_DST);
+const TARGET: TextureUsages = TextureUsages::TEXTURE_BINDING
+    .union(TextureUsages::RENDER_ATTACHMENT)
+    .union(TextureUsages::COPY_SRC);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 #[derive(Default)]
@@ -70,6 +76,50 @@ impl StagingCache {
     }
 }
 
+#[derive(Default)]
+struct RenderCache {
+    staging: StagingCache,
+    // Oldest first. Format is always FORMAT.
+    textures: Vec<wgpu::Texture>,
+    texture_allocations: u64,
+    submits: u64,
+    waits: u64,
+}
+
+impl RenderCache {
+    fn retain_texture(&mut self, texture: wgpu::Texture) {
+        const MAX_BYTES: u64 = 96 * 1024 * 1024;
+        const MAX_COUNT: usize = 32;
+        let bytes = |t: &wgpu::Texture| u64::from(t.width()) * u64::from(t.height()) * 4;
+        if bytes(&texture) > MAX_BYTES {
+            return;
+        }
+        self.textures.push(texture);
+        while self.textures.len() > MAX_COUNT
+            || self.textures.iter().map(bytes).sum::<u64>() > MAX_BYTES
+        {
+            self.textures.remove(0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.staging.buffers.clear();
+        self.textures.clear();
+    }
+}
+
+#[derive(Default)]
+struct DeviceErrors {
+    lost: Option<String>,
+    frame: Option<String>,
+}
+
+enum Pass<'a> {
+    Layer(&'a wgpu::Buffer),
+    Blur,
+    Present,
+}
+
 pub struct WgpuRenderer {
     software: SoftwareRenderer,
     adapter: GpuAdapterInfo,
@@ -79,9 +129,10 @@ pub struct WgpuRenderer {
     blur: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     frames: AtomicU64,
-    // Device error scopes are a stack shared across threads.
-    render_lock: Mutex<StagingCache>,
-    failure: Arc<Mutex<Option<String>>>,
+    identity_axes: wgpu::Buffer,
+    // Serialize submissions, cache access and attribution of device callbacks.
+    render_lock: Mutex<RenderCache>,
+    failure: Arc<Mutex<DeviceErrors>>,
 }
 impl fmt::Debug for WgpuRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -138,7 +189,10 @@ fn pipeline(device: &wgpu::Device, shader: &ShaderSource) -> wgpu::RenderPipelin
     })
 }
 impl WgpuRenderer {
-    pub fn with_segmenter(mut self, backend: std::sync::Arc<dyn crate::segment::Segmenter>) -> Self {
+    pub fn with_segmenter(
+        mut self,
+        backend: std::sync::Arc<dyn crate::segment::Segmenter>,
+    ) -> Self {
         self.software = self.software.with_segmenter(backend);
         self
     }
@@ -150,36 +204,48 @@ impl WgpuRenderer {
     pub const STAGING_BUFFER_CACHE_CAPACITY: usize = 4;
     pub const STAGING_BUFFER_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-    fn check_device(&self, cache: &mut StagingCache) -> Result<(), RenderError> {
-        let failure = self
+    fn check_device(&self) -> Result<(), RenderError> {
+        let mut errors = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        match errors.lost.clone().or_else(|| errors.frame.take()) {
+            Some(error) => Err(RenderError::Gpu(error)),
+            None => Ok(()),
+        }
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, RenderCache> {
+        let mut cache = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self
             .failure
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(error) = failure {
-            cache.buffers.clear();
-            return Err(RenderError::Gpu(error));
+            .lost
+            .is_some()
+        {
+            cache.clear();
         }
-        Ok(())
-    }
-
-    fn staging_cache(&self) -> std::sync::MutexGuard<'_, StagingCache> {
-        let mut cache = self.render_lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Metrics remain available after device loss, with no retained buffers.
-        let _ = self.check_device(&mut cache);
         cache
     }
 
     pub fn staging_buffer_allocations(&self) -> u64 {
-        self.staging_cache().allocations
+        self.cache().staging.allocations
     }
 
     pub fn staging_buffers_cached(&self) -> usize {
-        self.staging_cache().buffers.len()
+        self.cache().staging.buffers.len()
     }
 
     pub fn staging_buffer_bytes_cached(&self) -> u64 {
-        self.staging_cache().bytes()
+        self.cache().staging.bytes()
+    }
+
+    pub fn texture_allocations(&self) -> u64 {
+        self.cache().texture_allocations
+    }
+
+    /// Queue submissions and blocking polls for the last GPU canvas.
+    pub fn last_frame_submits_waits(&self) -> (u64, u64) {
+        let cache = self.cache();
+        (cache.submits, cache.waits)
     }
 
     pub fn try_new() -> Result<Self, WgpuInitError> {
@@ -223,24 +289,33 @@ impl WgpuRenderer {
             ..Default::default()
         }))
         .map_err(|e| WgpuInitError::Device(e.to_string()))?;
-        let failure = Arc::new(Mutex::new(None));
+        let failure = Arc::new(Mutex::new(DeviceErrors::default()));
         let errors = failure.clone();
         device.on_uncaptured_error(Box::new(move |e| {
-            *errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string())
+            errors.lock().unwrap_or_else(|e| e.into_inner()).frame = Some(e.to_string())
         }));
         let lost = failure.clone();
         device.set_device_lost_callback(move |reason, msg| {
-            *lost.lock().unwrap_or_else(|e| e.into_inner()) =
+            lost.lock().unwrap_or_else(|e| e.into_inner()).lost =
                 Some(format!("device lost ({reason:?}): {msg}"))
         });
         let [layer, blur, present] = scoped(&device, || {
             [0, 1, 2].map(|i| pipeline(&device, &SHADER_SOURCES[i]))
         })
         .map_err(WgpuInitError::Device)?;
-        if let Some(e) = failure.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            return Err(WgpuInitError::Device(e));
+        let identity_axes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: &[0; 4],
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        {
+            let errors = failure.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = errors.lost.as_ref().or(errors.frame.as_ref()) {
+                return Err(WgpuInitError::Device(e.clone()));
+            }
         }
         Ok(Self {
+            identity_axes,
             device,
             queue,
             adapter,
@@ -275,7 +350,14 @@ impl WgpuRenderer {
         cover: bool,
         frames: &HashMap<String, Frame>,
     ) -> Result<Frame, RenderError> {
-        self.render_with_widgets(slide, source, target, cover, frames, WidgetSnapshot::new(None))
+        self.render_with_widgets(
+            slide,
+            source,
+            target,
+            cover,
+            frames,
+            WidgetSnapshot::new(None),
+        )
     }
 
     pub fn render_with_widgets(
@@ -307,10 +389,12 @@ impl WgpuRenderer {
             .render_lock
             .lock()
             .map_err(|_| RenderError::Gpu("renderer panicked".into()))?;
-        self.check_device(&mut cache)?;
-        let result = scoped(&self.device, || {
-            let mut canvas = self.texture(target);
-            let mut spare = self.texture(target);
+        cache.submits = 0;
+        cache.waits = 0;
+        let result = (|| {
+            self.check_device()?;
+            let mut canvas = self.texture(&mut cache, target, TARGET);
+            let mut spare = self.texture(&mut cache, target, TARGET);
             let [r, g, b, a] = parse_color(&slide.background).map(|c| f64::from(c) / 255.);
             let mut encoder = self.encoder();
             let view = canvas.create_view(&Default::default());
@@ -318,38 +402,122 @@ impl WgpuRenderer {
                 &view,
                 wgpu::Color { r, g, b, a },
             ))]));
-            self.queue.submit([encoder.finish()]);
+            // write_texture transfers precede the entire command buffer. Keep
+            // each upload checked out until readback, even for equal sizes.
+            let mut uploads = Vec::new();
+            // Only captures have stable identity across layers in this render.
+            let mut capture_indices = HashMap::new();
             let map = SoftwareRenderer::mapping(source.0, source.1, target.0, target.1, cover);
             for layer in draw_order(slide) {
-                if let Some(prepared) =
-                    self.software
-                        .prepare_layer(target, layer, map, capture(layer, frames), widgets)
-                {
-                    self.draw(&mut canvas, &mut spare, prepared)?;
-                }
+                let Some(p) = self.software.prepare_layer(target, layer, map) else {
+                    continue;
+                };
+                let mut upload = |image: &Frame| {
+                    let input = self.texture(&mut cache, (image.width, image.height), UPLOAD);
+                    self.queue.write_texture(
+                        input.as_image_copy(),
+                        &image.data,
+                        wgpu::TexelCopyBufferLayout {
+                            bytes_per_row: Some(image.width * 4),
+                            ..Default::default()
+                        },
+                        input.size(),
+                    );
+                    let index = uploads.len();
+                    uploads.push(input);
+                    index
+                };
+                let axes;
+                let (index, lookup) = if let Some(frame) = capture(layer, frames) {
+                    axes = self.capture_axes(frame, &p);
+                    let index = *capture_indices
+                        .entry(std::ptr::from_ref(frame))
+                        .or_insert_with(|| upload(frame));
+                    (index, &axes)
+                } else {
+                    let painted = p.paint(layer, map, None, widgets);
+                    (upload(&painted), &self.identity_axes)
+                };
+                self.draw(
+                    &mut encoder,
+                    &mut cache,
+                    &mut canvas,
+                    &mut spare,
+                    (&uploads[index], lookup),
+                    &p,
+                );
             }
             if let Some((w, h, x, y)) = zoom.and_then(|z| zoom_region(target, z)) {
                 let params = PresentUniforms {
                     window: [w, h, x, y].map(|v| v as f32),
                 };
-                let mut encoder = self.encoder();
-                self.pass(&mut encoder, &self.present, &canvas, None, &spare, &params);
-                self.queue.submit([encoder.finish()]);
-                canvas = spare;
+                self.pass(&mut encoder, Pass::Present, &canvas, None, &spare, &params);
+                std::mem::swap(&mut canvas, &mut spare);
             }
-            self.readback(&canvas, &mut cache)
-        });
-        self.check_device(&mut cache)?;
-        let (frame, buffer) = result.map_err(RenderError::Gpu)??;
-        cache.put(target, buffer);
-        self.frames.fetch_add(1, Ordering::Relaxed);
-        Ok(frame)
+            let (frame, buffer) = self.readback(encoder, &canvas, &mut cache)?;
+            self.check_device()?;
+            cache.staging.put(target, buffer);
+            for texture in uploads {
+                cache.retain_texture(texture);
+            }
+            cache.retain_texture(canvas);
+            cache.retain_texture(spare);
+            self.frames.fetch_add(1, Ordering::Relaxed);
+            Ok(frame)
+        })();
+        if result.is_err() {
+            cache.clear();
+        }
+        result
     }
 
-    fn texture(&self, (width, height): Size) -> wgpu::Texture {
+    // Match Frame::cover_resize_region's f32 operation order at texel
+    // boundaries, doing O(width + height) work instead of copying pixels.
+    fn capture_axes(&self, frame: &Frame, p: &PreparedLayer<'_>) -> wgpu::Buffer {
+        let (w, h) = p.content_size();
+        let s = p.sample;
+        let scale =
+            (s.full_w as f32 / frame.width as f32).max(s.full_h as f32 / frame.height as f32);
+        let mut axes = Vec::with_capacity((1 + w + h) as usize);
+        axes.push(w);
+        for (source, full, start, count) in [
+            (frame.width, s.full_w, s.x0, w),
+            (frame.height, s.full_h, s.y0, h),
+        ] {
+            let visible = full as f32 / scale;
+            let offset = (source as f32 - visible) * 0.5;
+            axes.extend((0..count).map(|i| {
+                let local = (start + i) % full;
+                let pos = offset + (local as f32 + 0.5) / full as f32 * visible;
+                (pos.floor() as u32).min(source - 1)
+            }));
+        }
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&axes),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+    }
+
+    fn texture(
+        &self,
+        cache: &mut RenderCache,
+        (width, height): Size,
+        usage: TextureUsages,
+    ) -> wgpu::Texture {
+        if let Some(i) = cache
+            .textures
+            .iter()
+            .rposition(|t| t.width() == width && t.height() == height && t.usage() == usage)
+        {
+            return cache.textures.remove(i);
+        }
+        cache.texture_allocations += 1;
         debug_assert!(width.max(height) <= self.limits().effective_max_dim());
-        debug_assert!(u64::from(width) * u64::from(height) <= GPU_MAX_LAYER_PIXELS);
-        use wgpu::TextureUsages as U;
+        debug_assert!(
+            usage == UPLOAD || u64::from(width) * u64::from(height) <= GPU_MAX_LAYER_PIXELS
+        );
         self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -361,7 +529,7 @@ impl WgpuRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: U::TEXTURE_BINDING | U::RENDER_ATTACHMENT | U::COPY_SRC | U::COPY_DST,
+            usage,
             view_formats: &[],
         })
     }
@@ -371,7 +539,7 @@ impl WgpuRenderer {
     fn pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        pipeline: &wgpu::RenderPipeline,
+        kind: Pass<'_>,
         image: &wgpu::Texture,
         background: Option<&wgpu::Texture>,
         out: &wgpu::Texture,
@@ -402,6 +570,17 @@ impl WgpuRenderer {
                 resource: wgpu::BindingResource::TextureView(view),
             })
         }
+        let pipeline = match kind {
+            Pass::Layer(axes) => {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: axes.as_entire_binding(),
+                });
+                &self.layer
+            }
+            Pass::Blur => &self.blur,
+            Pass::Present => &self.present,
+        };
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
@@ -416,23 +595,23 @@ impl WgpuRenderer {
         pass.set_bind_group(0, &group, &[]);
         pass.draw(0..3, 0..1);
     }
-    fn wait(&self) -> Result<(), RenderError> {
-        self.device
-            .poll(wgpu::PollType::Wait)
-            .map_err(|e| RenderError::Gpu(e.to_string()))?;
-        Ok(())
-    }
     fn readback(
         &self,
+        mut encoder: wgpu::CommandEncoder,
         texture: &wgpu::Texture,
-        cache: &mut StagingCache,
+        cache: &mut RenderCache,
     ) -> Result<(Frame, wgpu::Buffer), RenderError> {
         let row = texture.width() * 4;
         let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let stride = row.div_ceil(alignment) * alignment;
         let size = (texture.width(), texture.height());
-        let buffer = if let Some(i) = cache.buffers.iter().position(|(dims, _)| *dims == size) {
-            cache.buffers.remove(i).1
+        let buffer = if let Some(i) = cache
+            .staging
+            .buffers
+            .iter()
+            .position(|(dims, _)| *dims == size)
+        {
+            cache.staging.buffers.remove(i).1
         } else {
             let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -440,10 +619,9 @@ impl WgpuRenderer {
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            cache.allocations = cache.allocations.saturating_add(1);
+            cache.staging.allocations = cache.staging.allocations.saturating_add(1);
             buffer
         };
-        let mut encoder = self.encoder();
         encoder.copy_texture_to_buffer(
             texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -455,13 +633,20 @@ impl WgpuRenderer {
             },
             texture.size(),
         );
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        self.check_device()?;
+        self.queue.submit([commands]);
+        cache.submits += 1;
+        self.check_device()?;
         let slice = buffer.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.wait()?;
+        cache.waits += 1;
+        let poll = self.device.poll(wgpu::PollType::Wait);
+        self.check_device()?;
+        poll.map_err(|e| RenderError::Gpu(e.to_string()))?;
         rx.try_recv()
             .map_err(|e| RenderError::Gpu(e.to_string()))?
             .map_err(|e| RenderError::Gpu(e.to_string()))?;
@@ -476,58 +661,45 @@ impl WgpuRenderer {
     }
     fn draw(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cache: &mut RenderCache,
         canvas: &mut wgpu::Texture,
         spare: &mut wgpu::Texture,
-        p: PreparedLayer<'_>,
-    ) -> Result<(), RenderError> {
+        (input, axes): (&wgpu::Texture, &wgpu::Buffer),
+        p: &PreparedLayer<'_>,
+    ) {
         let (x, y, right, bottom) = p.work;
         let size = ((right - x) as u32, (bottom - y) as u32);
-        let input = self.texture(size);
-        self.queue.write_texture(
-            input.as_image_copy(),
-            &p.image.data,
-            wgpu::TexelCopyBufferLayout {
-                bytes_per_row: Some(p.image.width * 4),
-                ..Default::default()
-            },
-            wgpu::Extent3d {
-                width: p.image.width,
-                height: p.image.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        let mut encoder = self.encoder();
-        let mut params = layer_params(&p);
+        let mut params = layer_params(p);
         if p.blur > 0 || p.shadow {
-            let prepared = self.texture(size);
+            let prepared = self.texture(cache, size, TARGET);
             params.rect[0] -= x as f32;
             params.rect[1] -= y as f32;
             params.options[1] = 1.;
             params.options[3] = 1.;
             self.pass(
-                &mut encoder,
-                &self.layer,
-                &input,
+                encoder,
+                Pass::Layer(axes),
+                input,
                 Some(canvas),
                 &prepared,
                 &params,
             );
+            // Scratch writes are encoder-ordered, so later passes and layers
+            // can reuse them immediately. Any frame error clears the pool.
             if p.blur > 0 {
-                for (src, dst, dx, dy) in [(&prepared, &input, 1., 0.), (&input, &prepared, 0., 1.)]
-                {
+                let tmp = self.texture(cache, size, TARGET);
+                for (src, dst, dx, dy) in [(&prepared, &tmp, 1., 0.), (&tmp, &prepared, 0., 1.)] {
                     let blur = BlurUniforms {
                         axis: [dx, dy, p.blur as f32, 0.],
                         ..Default::default()
                     };
-                    self.pass(&mut encoder, &self.blur, src, Some(canvas), dst, &blur);
+                    self.pass(encoder, Pass::Blur, src, Some(canvas), dst, &blur);
                 }
+                cache.retain_texture(tmp);
             }
-            drop(input);
             if p.shadow {
-                self.queue.submit([encoder.finish()]);
-                self.wait()?;
-                encoder = self.encoder();
-                self.shadow(&mut encoder, canvas, spare, &prepared, &p);
+                self.shadow(encoder, cache, canvas, spare, &prepared, p);
             }
             let w = size.0 as f32;
             let h = size.1 as f32;
@@ -538,31 +710,30 @@ impl WgpuRenderer {
                 ..Default::default()
             };
             self.pass(
-                &mut encoder,
-                &self.layer,
+                encoder,
+                Pass::Layer(&self.identity_axes),
                 &prepared,
                 Some(canvas),
                 spare,
                 &plain,
             );
+            cache.retain_texture(prepared);
         } else {
             self.pass(
-                &mut encoder,
-                &self.layer,
-                &input,
+                encoder,
+                Pass::Layer(axes),
+                input,
                 Some(canvas),
                 spare,
                 &params,
             );
         }
-        self.queue.submit([encoder.finish()]);
         std::mem::swap(canvas, spare);
-        // Retire this layer before allocating the next pair of work textures.
-        self.wait()
     }
     fn shadow(
         &self,
         encoder: &mut wgpu::CommandEncoder,
+        cache: &mut RenderCache,
         canvas: &mut wgpu::Texture,
         spare: &mut wgpu::Texture,
         src: &wgpu::Texture,
@@ -584,7 +755,7 @@ impl WgpuRenderer {
             } else {
                 ((src.width(), canvas.height()), (0., 1., y), (1., 0., x))
             };
-        let tmp = self.texture(size);
+        let tmp = self.texture(cache, size, TARGET);
         let first_pass = BlurUniforms {
             axis: [first.0, first.1, radius, 1.],
             shadow: [a * p.opacity * 0.65, 0., 0., first.2],
@@ -593,8 +764,9 @@ impl WgpuRenderer {
             axis: [second.0, second.1, radius, 2.],
             shadow: [r, g, b, second.2],
         };
-        self.pass(encoder, &self.blur, src, Some(canvas), &tmp, &first_pass);
-        self.pass(encoder, &self.blur, &tmp, Some(canvas), spare, &second_pass);
+        self.pass(encoder, Pass::Blur, src, Some(canvas), &tmp, &first_pass);
+        self.pass(encoder, Pass::Blur, &tmp, Some(canvas), spare, &second_pass);
+        cache.retain_texture(tmp);
         std::mem::swap(canvas, spare);
     }
 }
@@ -608,8 +780,8 @@ fn layer_params(p: &PreparedLayer<'_>) -> LayerUniforms {
         rect: [
             p.content.0 as f32,
             p.content.1 as f32,
-            p.image.width as f32,
-            p.image.height as f32,
+            p.content_size().0 as f32,
+            p.content_size().1 as f32,
         ],
         region: [region.x0, region.y0, region.full_w, region.full_h].map(|v| v as f32),
         crop: [l, t, r, b].map(|v| v as f32),
@@ -746,6 +918,11 @@ mod tests {
             let actual = gpu
                 .render_canvas(&slide, size, size, false, &frames)
                 .unwrap();
+            let warm = gpu.texture_allocations();
+            gpu.render_canvas(&slide, size, size, false, &frames)
+                .unwrap();
+            assert_eq!(gpu.last_frame_submits_waits(), (1, 1));
+            assert_eq!(gpu.texture_allocations(), warm);
             let max_error = actual
                 .data
                 .iter()
@@ -755,7 +932,54 @@ mod tests {
                 .unwrap();
             assert!(max_error <= 6, "maximum channel difference {max_error}");
         }
-        assert_eq!(gpu.gpu_frame_count(), 2);
+        assert_eq!(gpu.gpu_frame_count(), 4);
+    }
+
+    #[test]
+    fn validation_error_discards_resources_and_device_loss_demotes_after_three() {
+        let gpu = match WgpuRenderer::try_new() {
+            Ok(gpu) => gpu,
+            Err(WgpuInitError::NoAdapter | WgpuInitError::Limits(_)) => return,
+            Err(e) => panic!("{e}"),
+        };
+        let scene = Slide::new("s", "S");
+        let expected = gpu.render_slide(&scene, 16, 16).unwrap();
+        // Force a real uncaptured validation error during the readback copy.
+        let invalid = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        gpu.cache().staging.buffers[0].1 = invalid;
+        assert!(matches!(
+            gpu.render_slide(&scene, 16, 16),
+            Err(RenderError::Gpu(_))
+        ));
+        assert_eq!(gpu.gpu_frame_count(), 1);
+        assert_eq!(gpu.staging_buffers_cached(), 0);
+        assert!(gpu.cache().textures.is_empty());
+        assert_eq!(
+            gpu.render_slide(&scene, 16, 16).unwrap().data,
+            expected.data
+        );
+        gpu.failure.lock().unwrap().lost = Some("device lost".into());
+        assert!(gpu.cache().textures.is_empty());
+        assert_eq!(gpu.staging_buffers_cached(), 0);
+        let adapter = gpu.adapter_info().clone();
+        let compositor =
+            CompositorRenderer::with_gpu_backend(Box::new(gpu), adapter, RenderStyle::default());
+        for n in 1..=3 {
+            assert_eq!(
+                compositor.render_slide(&scene, 16, 16).unwrap().data,
+                expected.data
+            );
+            assert_eq!(compositor.info().gpu_error_count, n);
+            assert_eq!(
+                compositor.backend_kind() == RendererBackendKind::Software,
+                n == 3
+            );
+        }
     }
 
     #[test]

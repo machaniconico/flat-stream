@@ -204,8 +204,12 @@ impl SoftwareRenderer {
         captured: Option<&Frame>,
         widgets: WidgetSnapshot<'_>,
     ) {
-        let Some(PreparedLayer {
-            image: mut temp,
+        let Some(prepared) = self.prepare_layer((frame.width, frame.height), layer, mapping)
+        else {
+            return;
+        };
+        let mut temp = prepared.paint(layer, mapping, captured, widgets);
+        let PreparedLayer {
             filters,
             sample,
             region,
@@ -216,10 +220,7 @@ impl SoftwareRenderer {
             blur,
             work,
             content,
-        }) = self.prepare_layer((frame.width, frame.height), layer, mapping, captured, widgets)
-        else {
-            return;
-        };
+        } = prepared;
         if filters.iter().any(crate::segment::active) {
             let (w, h) = crate::segment::proxy_size(region.full_w, region.full_h);
             let proxy = if let Some(source) = captured {
@@ -274,8 +275,6 @@ impl SoftwareRenderer {
         size: (u32, u32),
         layer: &'a Layer,
         mapping: Mapping,
-        captured: Option<&Frame>,
-        widgets: WidgetSnapshot<'_>,
     ) -> Option<PreparedLayer<'a>> {
         let Geometry {
             t,
@@ -363,36 +362,6 @@ impl SoftwareRenderer {
             &layer.filters
         };
         let sample = region.source_window(filters, content_w, content_h);
-        let paint = |tile: LayerRegion, w, h| {
-            if let Some(captured) = captured {
-                captured.cover_resize_region(tile.full_w, tile.full_h, tile.x0, tile.y0, w, h)
-            } else {
-                let mut temp = Frame::new(w, h);
-                draw_layer_content(&mut temp, layer, mapping.scale, tile, widgets);
-                temp
-            }
-        };
-        // A wrapped source window spans at most four rectangles.
-        let left = content_w.min(sample.full_w - sample.x0);
-        let top = content_h.min(sample.full_h - sample.y0);
-        let temp = if left == content_w && top == content_h {
-            paint(sample, content_w, content_h)
-        } else {
-            let mut image = Frame::new(content_w, content_h);
-            for (x0, dx, w) in [(sample.x0, 0, left), (0, left, content_w - left)] {
-                for (y0, dy, h) in [(sample.y0, 0, top), (0, top, content_h - top)] {
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    let tile = paint(LayerRegion { x0, y0, ..sample }, w, h);
-                    for (row, pixels) in tile.data.chunks_exact(w as usize * 4).enumerate() {
-                        let start = ((dy as usize + row) * content_w as usize + dx as usize) * 4;
-                        image.data[start..start + pixels.len()].copy_from_slice(pixels);
-                    }
-                }
-            }
-            image
-        };
         // crop はクリップ前の元の矩形 (x0, y0)-(x1, y1) に f64 で適用してから、レイヤー局所座標
         // (origin 基準)へ移して可視範囲にクランプする。クリップ後の幅に掛けると、巨大レイヤーで
         // crop の位置が元の矩形とずれる
@@ -416,7 +385,6 @@ impl SoftwareRenderer {
         };
         let radius = t.corner_radius * mapping.scale;
         Some(PreparedLayer {
-            image: temp,
             filters,
             sample,
             region,
@@ -521,10 +489,9 @@ pub(crate) struct Geometry {
 }
 
 pub(crate) struct PreparedLayer<'a> {
-    pub image: Frame,
     pub filters: &'a [flat_core::LayerFilter],
     pub region: LayerRegion,
-    sample: LayerRegion,
+    pub sample: LayerRegion,
     pub crop: Option<(i64, i64, i64, i64)>,
     pub radius: f32,
     pub opacity: f32,
@@ -532,6 +499,54 @@ pub(crate) struct PreparedLayer<'a> {
     pub blur: u32,
     pub work: (i64, i64, i64, i64),
     pub content: (i64, i64, i64, i64),
+}
+
+impl PreparedLayer<'_> {
+    pub fn content_size(&self) -> (u32, u32) {
+        let (x, y, right, bottom) = self.content;
+        ((right - x) as u32, (bottom - y) as u32)
+    }
+
+    pub fn paint(
+        &self,
+        layer: &Layer,
+        mapping: Mapping,
+        captured: Option<&Frame>,
+        widgets: WidgetSnapshot<'_>,
+    ) -> Frame {
+        let sample = self.sample;
+        let (content_w, content_h) = self.content_size();
+        let paint = |tile: LayerRegion, w, h| {
+            if let Some(captured) = captured {
+                captured.cover_resize_region(tile.full_w, tile.full_h, tile.x0, tile.y0, w, h)
+            } else {
+                let mut temp = Frame::new(w, h);
+                draw_layer_content(&mut temp, layer, mapping.scale, tile, widgets);
+                temp
+            }
+        };
+        // A wrapped source window spans at most four rectangles.
+        let left = content_w.min(sample.full_w - sample.x0);
+        let top = content_h.min(sample.full_h - sample.y0);
+        if left == content_w && top == content_h {
+            paint(sample, content_w, content_h)
+        } else {
+            let mut image = Frame::new(content_w, content_h);
+            for (x0, dx, w) in [(sample.x0, 0, left), (0, left, content_w - left)] {
+                for (y0, dy, h) in [(sample.y0, 0, top), (0, top, content_h - top)] {
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    let tile = paint(LayerRegion { x0, y0, ..sample }, w, h);
+                    for (row, pixels) in tile.data.chunks_exact(w as usize * 4).enumerate() {
+                        let start = ((dy as usize + row) * content_w as usize + dx as usize) * 4;
+                        image.data[start..start + pixels.len()].copy_from_slice(pixels);
+                    }
+                }
+            }
+            image
+        }
+    }
 }
 
 pub(crate) fn geometry(layer: &Layer, mapping: Mapping) -> Option<Geometry> {
