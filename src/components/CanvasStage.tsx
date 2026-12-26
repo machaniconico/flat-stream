@@ -22,30 +22,63 @@ type PreviewImage = {
 };
 type PreviewImages = { landscape: PreviewImage | null; portrait: PreviewImage | null };
 
+const PREVIEW_FRAME_INTERVAL = 1000 / 60;
+const PREVIEW_FRAME_MARGIN = 2;
+const PREVIEW_FPS_UPDATE_INTERVAL = 250;
+
 export function previewFrameDelay(elapsed: number): number {
-  return Number.isFinite(elapsed) ? Math.max(0, 1000 / 60 - Math.max(0, elapsed)) : 1000 / 60;
+  return Number.isFinite(elapsed)
+    ? Math.max(0, PREVIEW_FRAME_INTERVAL - Math.max(0, elapsed))
+    : PREVIEW_FRAME_INTERVAL;
+}
+
+export function shouldFetchPreviewFrame(now: number, nextFrameAt: number): boolean {
+  return now + PREVIEW_FRAME_MARGIN >= nextFrameAt;
+}
+
+export function nextPreviewFrameAt(now: number, scheduledAt: number): number {
+  const next = scheduledAt + PREVIEW_FRAME_INTERVAL;
+  // Restart the phase after missing a slot so late frames don't queue a burst.
+  return next > now ? next : now + PREVIEW_FRAME_INTERVAL;
 }
 
 /** Tauri: PREVIEW と PROGRAM はそれぞれフレーム取得を直列に行い、最大 60fps を目指す */
 function useTauriPreview(images: React.RefObject<PreviewImages>, program = false) {
   const [state, setState] = useState<{ fps: number; error: string | null }>({ fps: 0, error: null });
+  // An invoke can outlive its effect when the API or studio mode changes.
+  const inFlight = useRef(false);
   const api = useStudio((s) => s.api);
-  const ready = useStudio((s) => s.status === "ready" && (!program || s.studioMode.enabled));
+  const ready = useStudio((s) => s.status === "ready");
+  const studioEnabled = useStudio((s) => s.studioMode.enabled);
   useEffect(() => {
-    if (api.backend !== "tauri" || !ready) return;
+    setState((s) => s.fps === 0 && s.error === null ? s : { fps: 0, error: null });
+    if (api.backend !== "tauri" || !ready || (program && !studioEnabled)) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let frame: number | undefined;
+    let nextFrameAt = performance.now();
+    let lastFpsUpdate = -Infinity;
+    let lastError: string | null = null;
     let rawAvailable = !!api.renderPreviewRaw;
     const surfaces: Partial<Record<keyof PreviewImages, CanvasRenderingContext2D>> = {};
     const stamps: number[] = [];
     const isCurrent = () => {
       const state = useStudio.getState();
       return !stopped && state.api === api && state.status === "ready" &&
-        (!program || state.studioMode.enabled);
+        state.studioMode.enabled === studioEnabled;
     };
-    const tick = async () => {
+    const onFrame = (now: number) => {
+      frame = undefined;
       if (!isCurrent()) return;
-      const started = performance.now();
+      if (inFlight.current || !shouldFetchPreviewFrame(now, nextFrameAt)) {
+        frame = requestAnimationFrame(onFrame);
+        return;
+      }
+      void tick(now);
+    };
+    const tick = async (started: number) => {
+      inFlight.current = true;
+      nextFrameAt = nextPreviewFrameAt(started, nextFrameAt);
       try {
         const { viewMode, studioMode } = useStudio.getState();
         const mode = studioMode.enabled && viewMode === "dual" ? "landscape" : viewMode;
@@ -92,21 +125,46 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
         const now = performance.now();
         stamps.push(now);
         while (stamps[0]! < now - 1000) stamps.shift();
-        setState((s) => (s.fps === stamps.length && !s.error ? s : { fps: stamps.length, error: null }));
-        timer = setTimeout(() => void tick(), previewFrameDelay(now - started));
+        if (lastError !== null || now - lastFpsUpdate >= PREVIEW_FPS_UPDATE_INTERVAL) {
+          const fps = stamps.length;
+          lastFpsUpdate = now;
+          lastError = null;
+          setState((s) => s.fps === fps && s.error === null ? s : { fps, error: null });
+        }
+        if (shouldFetchPreviewFrame(now, nextFrameAt)) {
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (isCurrent()) void tick(performance.now());
+          }, 0);
+        } else {
+          frame = requestAnimationFrame(onFrame);
+        }
       } catch (error) {
         if (!isCurrent()) return;
-        setState({ fps: 0, error: String(error) });
-        timer = setTimeout(() => void tick(), 2000);
+        const message = String(error);
+        if (lastError !== message) {
+          lastError = message;
+          setState({ fps: 0, error: message });
+        }
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (!isCurrent()) return;
+          nextFrameAt = performance.now();
+          void tick(nextFrameAt);
+        }, 2000);
+      } finally {
+        inFlight.current = false;
       }
     };
-    void tick();
+    if (inFlight.current) frame = requestAnimationFrame(onFrame);
+    else void tick(nextFrameAt);
     return () => {
       stopped = true;
       images.current = { landscape: null, portrait: null };
+      if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
     };
-  }, [api, ready, images, program]);
+  }, [api, ready, images, program, studioEnabled]);
   return state;
 }
 

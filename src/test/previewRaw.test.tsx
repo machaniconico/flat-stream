@@ -193,26 +193,124 @@ describe("Tauri preview loop", () => {
     render(<CanvasStage />);
     await advance(0);
     expect(screen.getByRole("alert")).toHaveTextContent("2 秒ごとに再試行");
+    expect(screen.getByText("0 fps")).toBeInTheDocument();
     await advance(1999);
     expect(raw).toHaveBeenCalledTimes(1);
     await advance(1);
     expect(raw).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText("1 fps")).toBeInTheDocument();
     expect(jpeg).not.toHaveBeenCalled();
   });
 
-  it.each(["unmount", "API switch"])("ignores a pending response after %s", async (event) => {
+  it("starts at least 45 preview requests in one second with 20 ms responses", async () => {
+    useStudio.setState({ viewMode: "landscape" });
+    raw.mockImplementation(() => new Promise((resolve) => {
+      setTimeout(() => resolve(fixture()), 20);
+    }));
+    render(<CanvasStage />);
+    await advance(1000);
+    expect(raw.mock.calls.length).toBeGreaterThanOrEqual(45);
+  });
+
+  it("continues immediately after a late invoke and publishes FPS at 250 ms intervals", async () => {
     let resolve!: (packet: ArrayBuffer) => void;
     const promise = new Promise<ArrayBuffer>((finish) => { resolve = finish; });
     raw.mockReturnValueOnce(promise);
+    const raf = vi.spyOn(globalThis, "requestAnimationFrame");
+    render(<CanvasStage />);
+    const paint = raf.mock.calls[0]![0];
+    await advance(50);
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(raf.mock.calls.every(([callback]) => callback === paint)).toBe(true);
+
+    await act(async () => { resolve(fixture()); });
+    expect(raf.mock.calls.every(([callback]) => callback === paint)).toBe(true);
+    expect(screen.getByText("1 fps")).toBeInTheDocument();
+    await advance(1);
+    expect(raw).toHaveBeenCalledTimes(2);
+    await advance(239);
+    expect(screen.getByText("1 fps")).toBeInTheDocument();
+    await advance(32);
+    expect(screen.queryByText("1 fps")).toBeNull();
+  });
+
+  it.each(["unmount", "API switch", "studio mode switch"])("ignores a pending response after %s", async (event) => {
+    let resolve!: (packet: ArrayBuffer) => void;
+    let finishCurrent!: (packet: ArrayBuffer) => void;
+    raw.mockReturnValueOnce(new Promise((finish) => { resolve = finish; }));
+    const current = vi.fn(() => new Promise<ArrayBuffer>((finish) => { finishCurrent = finish; }));
     const { unmount } = render(<CanvasStage />);
     expect(raw).toHaveBeenCalledTimes(1);
+    if (event === "unmount") {
+      unmount();
+    } else if (event === "API switch") {
+      act(() => useStudio.setState({ api: { ...api, renderPreviewRaw: current } }));
+    } else {
+      raw.mockImplementation((_, program) => program ? new Promise(() => {}) : current());
+      act(() => useStudio.setState(({ studioMode }) => ({ studioMode: { ...studioMode, enabled: true } })));
+    }
+    await advance(32);
+    expect(current).not.toHaveBeenCalled();
+    await act(async () => { resolve(fixture()); });
+    const written = () => offscreen().filter(({ putImageData }) => putImageData.mock.calls.length > 0);
+    expect(written()).toHaveLength(0);
+    if (event !== "unmount") expect(screen.getByText("0 fps")).toBeInTheDocument();
+    await advance(32);
+    const expectedCalls = event === "unmount" ? 0 : 1;
+    expect(current).toHaveBeenCalledTimes(expectedCalls);
+    if (expectedCalls) {
+      await act(async () => { finishCurrent(fixture()); });
+      expect(written()).toHaveLength(1);
+      expect(screen.getByText("1 fps")).toBeInTheDocument();
+    }
+    if (event !== "studio mode switch") expect(raw).toHaveBeenCalledTimes(1);
+    expect(jpeg).not.toHaveBeenCalled();
+  });
+
+  it.each(["unmount", "API switch"])("cancels a queued preview rAF after %s", async (event) => {
+    const raf = vi.spyOn(globalThis, "requestAnimationFrame");
+    const cancel = vi.spyOn(globalThis, "cancelAnimationFrame");
+    const { unmount } = render(<CanvasStage />);
+    await advance(0);
+    const queuedFrame = raf.mock.results.at(-1)?.value;
+    expect(queuedFrame).toBeDefined();
     if (event === "unmount") unmount();
     else act(() => useStudio.setState({ api: { ...api, renderPreviewRaw: () => new Promise(() => {}) } }));
-    await act(async () => { resolve(fixture()); });
-    await advance(2050);
+    expect(cancel).toHaveBeenCalledWith(queuedFrame);
+    await advance(35);
     expect(raw).toHaveBeenCalledTimes(1);
-    expect(jpeg).not.toHaveBeenCalled();
-    expect(offscreen().some(({ putImageData }) => putImageData.mock.calls.length > 0)).toBe(false);
+  });
+
+  it("clears a queued immediate preview continuation on unmount", async () => {
+    const timeout = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    raw.mockImplementationOnce(() => new Promise((resolve) => {
+      setTimeout(() => resolve(fixture()), 20);
+    }));
+    const { unmount } = render(<CanvasStage />);
+    await advance(20);
+    expect(timeout).toHaveBeenLastCalledWith(expect.any(Function), 0);
+    const continuation = timeout.mock.results.at(-1)?.value;
+    unmount();
+    expect(clear).toHaveBeenCalledWith(continuation);
+    await advance(35);
+    expect(raw).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["unmount", "API switch"])("clears a queued error retry after %s", async (event) => {
+    const timeout = vi.spyOn(globalThis, "setTimeout");
+    const clear = vi.spyOn(globalThis, "clearTimeout");
+    raw.mockRejectedValueOnce("Temporary composition failure");
+    const { unmount } = render(<CanvasStage />);
+    await advance(0);
+    const retry = timeout.mock.calls.findIndex(([, delay]) => delay === 2000);
+    expect(retry).toBeGreaterThanOrEqual(0);
+    if (event === "unmount") unmount();
+    else act(() => useStudio.setState({ api: { ...api, renderPreviewRaw: () => new Promise(() => {}) } }));
+    expect(clear).toHaveBeenCalledWith(timeout.mock.results[retry]!.value);
+    await advance(2000);
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
