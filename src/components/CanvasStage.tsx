@@ -1,5 +1,5 @@
 import { ArrowRightLeft } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/compositor";
 import { cropByDrag, hitTest, resizeRect, visibleRect, visibleRectToFullRect, type DragMode } from "../lib/interaction";
 import {
@@ -8,9 +8,11 @@ import {
   resolveOverlays,
   SNAP_THRESHOLD,
   snapRectToCanvas,
+  sortByZ,
 } from "../lib/scene";
 import type { CropRect, Rect, SmartZoomConfig } from "../lib/types";
 import { currentSlide, displaySlide, programSlide, useStudio } from "../store/studio";
+import { LayerContextMenu, layerMoveFlags, type MenuAnchor } from "./LayerContextMenu";
 
 type PreviewImage = { bitmap: HTMLImageElement; masked: boolean; zoom?: SmartZoomConfig | null };
 type PreviewImages = { landscape: PreviewImage | null; portrait: PreviewImage | null };
@@ -129,10 +131,22 @@ function CanvasView({
   const viewMode = useStudio((s) => s.viewMode);
   const [guides, setGuides] = useState<{ x: number | null; y: number | null }>({ x: null, y: null });
   const [settled, setSettled] = useState(true);
+  const [menu, setMenu] = useState<(MenuAnchor & { layerId: string; slideId: string }) | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
   const drag = useRef<Drag | null>(null);
   const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
   const css = width / spec.width;
   const label = vertical ? "縦 9:16" : "横 16:9";
+  const selected = slide?.layers.find((layer) => layer.id === selectedId);
+  const menuLayers = !program && menu && slide && menu.slideId === slide.id
+    ? sortByZ(slide.layers).reverse()
+    : [];
+  const menuIndex = menu ? menuLayers.findIndex((layer) => layer.id === menu.layerId) : -1;
+  const menuLayer = menuLayers[menuIndex];
+
+  useEffect(() => {
+    if (menu && !menuLayer) closeMenu();
+  }, [menu, menuLayer, closeMenu]);
 
   useEffect(() => {
     if (!transition || slide?.transition.kind === "cut") {
@@ -222,7 +236,7 @@ function CanvasView({
     [project, slide, subtitle, subtitleEnabled],
   );
 
-  const toProject = (event: PointerEvent) => {
+  const toProject = (event: MouseEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
     return {
       x: ((event.clientX - box.left) / css - offsetX) / scale,
@@ -230,8 +244,29 @@ function CanvasView({
     };
   };
 
+  const onContextMenu = (event: MouseEvent<HTMLDivElement>) => {
+    if (drag.current) {
+      event.preventDefault();
+      return;
+    }
+    if (!slide) return;
+    const hit = hitTest(slide.layers, toProject(event));
+    const target = hit ?? selected;
+    if (!target) return;
+    event.preventDefault();
+    if (target.id !== selectedId) useStudio.getState().selectLayer(target.id);
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      returnFocusTo: event.currentTarget,
+      layerId: target.id,
+      slideId: slide.id,
+    });
+  };
+
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || !slide || drag.current) return;
+    if (event.ctrlKey && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || "")) return;
     const point = toProject(event);
     const handle = (event.target as HTMLElement).dataset.handle as DragMode | undefined;
     const layer = handle
@@ -346,10 +381,23 @@ function CanvasView({
       .commitRect(current.layerId, current.rect, current.mode === "move" && current.snapping && !current.hasCrop, current.group);
   };
 
-  const onKeyDown = (event: KeyboardEvent) => {
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (onModifierKey(event)) return;
-    const layer = slide?.layers.find((l) => l.id === selectedId);
-    if (!layer) return;
+    const layer = selected;
+    if (!slide || !layer) return;
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      const canvas = event.currentTarget.getBoundingClientRect();
+      const center = selection ? box(selection) : { left: 0, top: 0, width: canvas.width, height: canvas.height };
+      setMenu({
+        x: canvas.left + center.left + center.width / 2,
+        y: canvas.top + center.top + center.height / 2,
+        returnFocusTo: event.currentTarget,
+        layerId: layer.id,
+        slideId: slide.id,
+      });
+      return;
+    }
     const state = useStudio.getState();
     if (event.key === "Escape") return state.selectLayer(null);
     if (layer.transform.locked) return;
@@ -373,7 +421,6 @@ function CanvasView({
     }));
   };
 
-  const selected = slide?.layers.find((l) => l.id === selectedId);
   const bounds = selected?.transform.visible && settled ? visibleRect(selected.transform) : null;
   const selection = bounds && bounds.width > 0 && bounds.height > 0 ? bounds : null;
   const box = (rect: Rect) => ({
@@ -417,7 +464,10 @@ function CanvasView({
         } : {
           role: "application",
           "aria-label": `${pane ? "PREVIEW " : ""}${label} キャンバス。矢印キーで選択レイヤーを移動、Delete で削除`,
+          "aria-haspopup": "menu",
+          "aria-expanded": !!menuLayer,
           tabIndex: 0,
+          onContextMenu,
           onPointerDown,
           onPointerMove,
           onPointerUp: endDrag,
@@ -472,6 +522,19 @@ function CanvasView({
           </div>
         )}
       </div>
+      {menu && menuLayer && (
+        <LayerContextMenu
+          layer={menuLayer}
+          anchor={menu}
+          {...layerMoveFlags(menuLayers, menuIndex)}
+          onClose={closeMenu}
+          onDelete={() => {
+            closeMenu();
+            void useStudio.getState().deleteLayer(menuLayer.id);
+            menu.returnFocusTo.focus({ preventScroll: true });
+          }}
+        />
+      )}
       <ul className="sr-only" aria-label={`${pane ? pane + " " : ""}${label} のオーバーレイ`}>
         {overlays.map((overlay) => (
           <li key={overlay.key}>
