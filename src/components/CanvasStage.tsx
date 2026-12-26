@@ -1,3 +1,4 @@
+import { usePreviewSurface } from "./usePreviewSurface";
 import { ArrowRightLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/compositor";
@@ -43,7 +44,7 @@ export function nextPreviewFrameAt(now: number, scheduledAt: number): number {
 }
 
 /** Tauri: PREVIEW と PROGRAM はそれぞれフレーム取得を直列に行い、最大 60fps を目指す */
-function useTauriPreview(images: React.RefObject<PreviewImages>, program = false) {
+function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean, program = false) {
   const [state, setState] = useState<{ fps: number; error: string | null }>({ fps: 0, error: null });
   // An invoke can outlive its effect when the API or studio mode changes.
   const inFlight = useRef(false);
@@ -52,7 +53,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
   const studioEnabled = useStudio((s) => s.studioMode.enabled);
   useEffect(() => {
     setState((s) => s.fps === 0 && s.error === null ? s : { fps: 0, error: null });
-    if (api.backend !== "tauri" || !ready || (program && !studioEnabled)) return;
+    if (pause || api.backend !== "tauri" || !ready || (program && !studioEnabled)) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let frame: number | undefined;
@@ -164,7 +165,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
     };
-  }, [api, ready, images, program, studioEnabled]);
+  }, [api, ready, images, program, studioEnabled, pause]);
   return state;
 }
 
@@ -208,6 +209,7 @@ const cropEdges = [
 ] as const;
 
 function CanvasView({
+  native,
   vertical,
   width,
   height,
@@ -215,6 +217,7 @@ function CanvasView({
   onFps,
   pane,
 }: {
+  native: boolean;
   pane?: "PREVIEW" | "PROGRAM";
   vertical: boolean;
   width: number;
@@ -291,7 +294,17 @@ function CanvasView({
         canvas.height = ph;
       }
       ctx.setTransform(pw / view.width, 0, 0, ph / view.height, 0, 0);
-      if (state.api.backend === "tauri") {
+      if (native) {
+        ctx.clearRect(0, 0, view.width, view.height);
+        const { stack } = resolveOverlays(state.project, shown.slide, state.subtitle, state.subtitleEnabled);
+        const monitor = state.osMonitorStatus;
+        const focus = monitor?.smartZoomFocus;
+        const zoom = state.project.smart_zoom;
+        const project = focus && zoom?.enabled ? { ...state.project, smart_zoom: {
+          ...zoom, focus_x: focus[0], focus_y: focus[1], scale: monitor.smartZoomScale ?? zoom.scale,
+        } } : state.project;
+        drawOverlaysOnRendered(ctx, stack, project, vertical);
+      } else if (state.api.backend === "tauri") {
         const image = images.current[vertical ? "portrait" : "landscape"];
         ctx.fillStyle = image?.bitmap instanceof HTMLCanvasElement ? "#000" : shown.slide.background;
         ctx.fillRect(0, 0, view.width, view.height);
@@ -331,7 +344,7 @@ function CanvasView({
     };
     frame = requestAnimationFrame(paint);
     return () => cancelAnimationFrame(frame);
-  }, [vertical, width, height, images, onFps, program]);
+  }, [vertical, width, height, images, onFps, program, native]);
 
   const overlays = useMemo(
     () => (slide ? resolveOverlays(project, slide, subtitle, subtitleEnabled).overlays : []),
@@ -556,7 +569,10 @@ function CanvasView({
         </span>
       </figcaption>
       <div
-        className={`relative overflow-hidden bg-black outline select-none ${program
+        data-surface-pane=""
+        data-vertical={vertical}
+        data-program={program}
+        className={`relative overflow-hidden ${native ? "native-pane" : "bg-black"} outline select-none ${program
           ? "outline-rec"
           : pane ? "touch-none outline-select" : "touch-none outline-line-strong"}`}
         style={{ width, height }}
@@ -664,9 +680,10 @@ export function CanvasStage() {
   const backend = useStudio((s) => s.api.backend);
   const subtitle = useStudio((s) => s.subtitle);
   const subtitleEnabled = useStudio((s) => s.subtitleEnabled);
-  const preview = useTauriPreview(images);
+  const surface = usePreviewSurface(stageRef);
+  const preview = useTauriPreview(images, surface.pause);
   const programImages = useRef<PreviewImages>({ landscape: null, portrait: null });
-  const monitor = useTauriPreview(programImages, true);
+  const monitor = useTauriPreview(programImages, surface.pause, true);
   const studio = useStudio((s) => s.studioMode.enabled);
   const take = useStudio((s) => s.programTransition);
   const busy = useStudio((s) => s.pending.studio || s.pending.project);
@@ -720,7 +737,7 @@ export function CanvasStage() {
     );
   }, [backend, project, slide, subtitle, subtitleEnabled]);
 
-  const fps = backend === "tauri" ? preview.fps : browserFps;
+  const fps = surface.native ? surface.fps : backend === "tauri" ? preview.fps : browserFps;
   return (
     <section aria-label="キャンバス" className="flex min-h-0 flex-1 flex-col">
       <div
@@ -732,7 +749,7 @@ export function CanvasStage() {
       >
         {studio ? (
           <>
-            <CanvasView pane="PREVIEW" {...dimensions} images={images} onFps={setBrowserFps} />
+            <CanvasView native={surface.native} pane="PREVIEW" {...dimensions} images={images} onFps={setBrowserFps} />
             <div
               role="group"
               aria-label="番組出力の切り替え"
@@ -758,10 +775,11 @@ export function CanvasStage() {
                 {take ? "送出中 " : ""}{take?.timing.duration_ms ?? slide?.transition.duration_ms ?? 0}ms
               </span>
             </div>
-            <CanvasView pane="PROGRAM" {...dimensions} images={programImages} />
+            <CanvasView native={surface.native} pane="PROGRAM" {...dimensions} images={programImages} />
           </>
         ) : views.map((vertical, index) => (
           <CanvasView
+            native={surface.native}
             key={vertical ? "portrait" : "landscape"}
             vertical={vertical}
             height={viewHeight}

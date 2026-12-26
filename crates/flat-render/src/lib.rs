@@ -39,6 +39,8 @@ pub enum RenderError {
     Io(#[from] std::io::Error),
     #[error("gpu error: {0}")]
     Gpu(String),
+    #[error("surface error: {0}")]
+    Surface(#[from] wgpu::SurfaceError),
 }
 
 #[derive(Debug, Clone)]

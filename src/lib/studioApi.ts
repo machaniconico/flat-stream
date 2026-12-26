@@ -52,6 +52,23 @@ import type {
   WhisperStatus,
 } from "./types";
 
+export interface PreviewSurfaceLayout {
+  generation: number;
+  seq: number;
+  clientWidth: number;
+  clientHeight: number;
+  visible: boolean;
+  panes: Array<Rect & { vertical: boolean; program: boolean }>;
+}
+export interface PreviewSurfaceStats {
+  mode: "native" | "legacy";
+  reason: string | null;
+  generation: number;
+  presentedSeq: number;
+  fps: number;
+  lastPresentAgeMs: number | null;
+}
+
 export interface StudioApi {
   readonly backend: "tauri" | "browser";
   startOsMonitor(): Promise<OsMonitorStatus>;
@@ -113,6 +130,8 @@ export interface StudioApi {
   updateLayer(slideId: string, layer: Layer): Promise<Layer>;
   deleteLayer(slideId: string, layerId: string): Promise<void>;
   snapLayerRect(rect: Rect, vertical: boolean, threshold: number): Promise<SnapResult>;
+  setPreviewSurfaceLayout?(layout: PreviewSurfaceLayout): Promise<PreviewSurfaceStats>;
+  getPreviewSurfaceStats?(): Promise<PreviewSurfaceStats>;
   renderPreviewFrame(vertical: boolean, program?: boolean): Promise<PreviewFrame>;
   renderPreviewRaw?(vertical: boolean, program?: boolean): Promise<ArrayBuffer>;
   getAudioState(): Promise<AudioSourceConfig[]>;
@@ -237,6 +256,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     deleteLayer: (slideId, layerId) => invoke("delete_layer", { slideId, layerId }),
     snapLayerRect: (rect, vertical, threshold) =>
       invoke("snap_layer_rect", { rect, vertical, threshold }),
+    setPreviewSurfaceLayout: (layout) => invoke("set_preview_surface_layout", { layout }),
+    getPreviewSurfaceStats: () => invoke("get_preview_surface_stats"),
     renderPreviewFrame: (vertical, program = false) => invoke("render_preview_frame", { vertical, program }),
     renderPreviewRaw: (vertical, program = false) => invoke<ArrayBuffer>("render_preview_raw", { vertical, program }),
     getAudioState: () => invoke("get_audio_state"),

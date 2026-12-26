@@ -2,6 +2,7 @@ pub mod companion;
 pub mod chat;
 pub mod signaling;
 mod commands;
+mod preview_surface;
 pub mod engine;
 pub use engine::RendererStatus;
 pub mod obs_ws;
@@ -28,11 +29,27 @@ pub fn run() {
     let obs = Arc::new(obs_ws::ObsWsManager::default());
     let companion = Arc::new(companion::CompanionManager::new());
     let oauth = Arc::new(oauth::OAuthManager::new());
+    #[cfg(windows)]
+    wry::enable_windows_composition_preview("main");
     tauri::Builder::default()
         .manage(oauth.clone())
         .manage((studio.clone(), oauth.clone()))
         .setup(|app| {
             use tauri::Manager;
+            let engine = app.state::<Arc<engine::StudioEngine>>().inner().clone();
+            let preview = Arc::new(preview_surface::PreviewSurfaceManager::new(engine.clone()));
+            app.manage((engine, preview.clone()));
+            app.manage(preview.clone());
+            if let Some(window) = app.get_webview_window("main") {
+                let handle = window.clone();
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::Resized(size) => preview.resize(
+                        size.width == 0 || size.height == 0 || handle.is_minimized().unwrap_or(false)
+                    ),
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => preview.stop(),
+                    _ => {}
+                });
+            }
             if let Ok(dir) = app.path().app_config_dir() {
                 let _ = app.state::<Arc<oauth::OAuthManager>>().set_store_dir(dir);
             }
@@ -44,6 +61,8 @@ pub fn run() {
         .manage((studio.clone(), companion.clone()))
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::set_preview_surface_layout,
+            commands::get_preview_surface_stats,
             commands::select_renderer_backend,
             commands::check_for_updates,
             commands::prepare_update_install,
@@ -157,8 +176,10 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the Flat Stream desktop app")
-        .run(move |_, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                app.state::<Arc<preview_surface::PreviewSurfaceManager>>().stop();
                 oauth.shutdown();
                 signaling.stop();
                 obs.stop();

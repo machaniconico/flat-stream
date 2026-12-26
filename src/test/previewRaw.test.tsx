@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Modal } from "../components/ui";
 import { CanvasStage } from "../components/CanvasStage";
 import { createBrowserApi } from "../lib/browserEngine";
 import { decodePreviewRaw } from "../lib/previewRaw";
@@ -134,6 +135,105 @@ describe("Tauri preview loop", () => {
       contexts.set(this, context);
       return context as unknown as CanvasRenderingContext2D;
     });
+  });
+
+  function nativeApi() {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(12, 20, 320, 180),
+    );
+    let current: Awaited<ReturnType<NonNullable<StudioApi["getPreviewSurfaceStats"]>>>;
+    const layout = vi.fn<NonNullable<StudioApi["setPreviewSurfaceLayout"]>>(async (l) => {
+      current = { mode: "native", reason: null, generation: l.generation,
+        presentedSeq: l.visible ? l.seq : 0, fps: 60, lastPresentAgeMs: 4 };
+      return current;
+    });
+    const stats = vi.fn(async () => current);
+    useStudio.setState({ api: { ...api, setPreviewSurfaceLayout: layout, getPreviewSurfaceStats: stats } });
+    return { layout, stats, rect };
+  }
+
+  it("uses only stats IPC after presentation and closes both holes until the last modal closes", async () => {
+    const { layout, stats } = nativeApi();
+    useStudio.setState({ viewMode: "dual" });
+    const view = (count: number) => <><CanvasStage />{Array.from({ length: count }, (_, i) =>
+      <Modal key={i} title={String(i)} onClose={() => {}}>dialog</Modal>)}</>;
+    const { rerender } = render(view(0));
+    await advance(500);
+    expect(layout.mock.calls[0]![0].panes.map((p) => p.vertical)).toEqual([false, true]);
+    expect(stats).toHaveBeenCalledTimes(2);
+    expect(document.body).toHaveClass("native-preview");
+    expect(document.querySelectorAll(".native-pane")).toHaveLength(2);
+    expect(screen.getByText("60 fps")).toBeInTheDocument();
+    rerender(view(2));
+    await advance(10);
+    expect(document.body).not.toHaveClass("native-preview");
+    expect(layout.mock.calls.at(-1)![0].visible).toBe(false);
+    rerender(view(1));
+    expect(layout.mock.calls.at(-1)![0].visible).toBe(false);
+    rerender(view(0));
+    await advance(20);
+    expect(layout.mock.calls.at(-1)![0].visible).toBe(true);
+    expect(document.body).toHaveClass("native-preview");
+    expect(raw).not.toHaveBeenCalled();
+    expect(jpeg).not.toHaveBeenCalled();
+  });
+
+  it("keeps raw preview while a pane overflows and resumes native after resize", async () => {
+    const { layout, rect } = nativeApi();
+    rect.mockReturnValue(new DOMRect(12, 20, 2000, 180));
+    render(<CanvasStage />);
+    await advance(500);
+    expect(layout.mock.calls.at(-1)![0].visible).toBe(false);
+    expect(document.body).not.toHaveClass("native-preview");
+    expect(raw).toHaveBeenCalled();
+    const calls = raw.mock.calls.length;
+    await advance(100);
+    expect(raw.mock.calls.length).toBeGreaterThan(calls);
+
+    rect.mockReturnValue(new DOMRect(12, 20, 320, 180));
+    await advance(50);
+    expect(layout.mock.calls.at(-1)![0].visible).toBe(true);
+    expect(document.body).toHaveClass("native-preview");
+    raw.mockClear();
+    await advance(500);
+    expect(raw).not.toHaveBeenCalled();
+  });
+
+  it("keeps the pane opaque until this layout is presented", async () => {
+    const { layout, stats } = nativeApi();
+    const original = layout.getMockImplementation()!;
+    layout.mockImplementationOnce(async (l) => ({ ...await original(l), presentedSeq: 0 }));
+    render(<CanvasStage />);
+    await advance(100);
+    expect(document.body).not.toHaveClass("native-preview");
+    expect(raw).not.toHaveBeenCalled();
+    await advance(160);
+    expect(stats).toHaveBeenCalledTimes(1);
+    expect(document.body).toHaveClass("native-preview");
+  });
+
+  it("uses raw video when the layout command is unavailable", async () => {
+    const { layout } = nativeApi();
+    layout.mockRejectedValue(new Error("command not found"));
+    render(<CanvasStage />);
+    await advance(50);
+    expect(document.body).not.toHaveClass("native-preview");
+    expect(raw).toHaveBeenCalled();
+  });
+
+  it.each(["legacy", "error", "heartbeat", "timeout"])("returns to opaque raw preview on %s", async (reason) => {
+    const { stats } = nativeApi();
+    render(<CanvasStage />);
+    await advance(20);
+    expect(document.documentElement).toHaveClass("native-preview");
+    const prior = await stats();
+    if (reason === "timeout") stats.mockImplementation(() => new Promise(() => {}));
+    else if (reason === "error") stats.mockRejectedValue(new Error("missing command"));
+    else stats.mockResolvedValue({ ...prior, mode: reason === "legacy" ? "legacy" : "native",
+      lastPresentAgeMs: reason === "heartbeat" ? 2000 : 0 });
+    await advance(1300);
+    expect(document.documentElement).not.toHaveClass("native-preview");
+    expect(raw).toHaveBeenCalled();
   });
 
   it("draws both panes over black and reuses a canvas per pane and orientation", async () => {

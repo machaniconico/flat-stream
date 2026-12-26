@@ -30,3 +30,6 @@ flat-render = { path = "crates/flat-render" }
 flat-capture = { path = "crates/flat-capture" }
 flat-audio = { path = "crates/flat-audio" }
 flat-output = { path = "crates/flat-output" }
+
+[patch.crates-io]
+wry = { path = "patches/wry" }

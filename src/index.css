@@ -277,3 +277,25 @@
 .guest-controls button:active:not(:disabled) {
   background: var(--color-hover);
 }
+
+/* The WebView sits above the swap chain. Keep the studio background opaque
+   everywhere outside the pane boxes, including the gap in Dual/Studio. */
+html.native-preview,
+body.native-preview,
+#root.native-preview,
+.native-preview .native-pane {
+  background: transparent;
+}
+#root.native-preview {
+  isolation: isolate;
+}
+#root.native-preview::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--color-obsidian);
+  mask: var(--preview-mask);
+  mask-composite: exclude;
+}

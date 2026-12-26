@@ -1,5 +1,6 @@
 import { ChevronRight, X } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { suspendPreview } from "./usePreviewSurface";
+import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from "react";
 
 export function Segmented<T extends string>({
   label,
@@ -226,6 +227,7 @@ export function Modal({
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(suspendPreview, []);
   const titleId = useId();
   const close = useRef(onClose);
   close.current = onClose;

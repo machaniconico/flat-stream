@@ -250,6 +250,17 @@ impl SubtitleDisplay {
     }
 }
 
+#[cfg(windows)]
+pub(crate) struct SurfaceSample {
+    pub slide: Slide,
+    pub frames: HashMap<String, Frame>,
+    pub comment: Option<CommentItem>,
+    pub source: (u32, u32),
+    pub target: (u32, u32),
+    pub cover: bool,
+    pub zoom: SmartZoomConfig,
+}
+
 pub(crate) struct StudioState {
     pub(crate) os_evaluator: OsAutomationEvaluator,
     pub(crate) os_simulation_time: (u64, Instant),
@@ -755,21 +766,25 @@ impl StudioEngine {
 
     // Both packet encoders finish after compose_monitor releases the scene.
     fn finish_preview(&self, timing: Option<PreviewTiming>) {
-        use std::io::Write;
         let (Some(profile), Some(timing)) = (&self.preview_profile, timing) else {
             return;
         };
         let line = lock(profile).record(timing, Instant::now());
         if let Some(line) = line {
-            let _ = writeln!(std::io::stderr(), "{line}");
-            if let Some(path) = std::env::var_os("FLAT_STREAM_PREVIEW_PROFILE_LOG") {
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(file, "{line}");
-                }
+            Self::log_preview(&line);
+        }
+    }
+
+    pub(crate) fn log_preview(line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{line}");
+        if let Some(path) = std::env::var_os("FLAT_STREAM_PREVIEW_PROFILE_LOG") {
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{line}");
             }
         }
     }
@@ -1449,8 +1464,55 @@ impl StudioState {
         effect_scale: f32,
         timing: Option<&mut PreviewTiming>,
     ) -> StudioResult<(Frame, bool)> {
-        let preview = self.studio_mode && monitor_preview;
         self.add_overlays(&mut slide);
+        let (frames, comment) = self.capture_sample(&mut slide, monitor_preview, outgoing, timing)?;
+        let project = &self.project;
+        let canvas = (project.canvas_width, project.canvas_height);
+        let mut frame = self
+            .renderer
+            .render_with_widgets(
+                &slide,
+                canvas,
+                size,
+                project.dual_canvas.auto_reframe,
+                &frames,
+                flat_render::WidgetSnapshot::new(comment.as_ref()),
+            )
+            .map_err(err)?;
+        let zoom = self.os_smart_zoom_override.as_ref()
+            .filter(|_| project.smart_zoom.enabled)
+            .unwrap_or(&project.smart_zoom);
+        flat_render::apply_smart_zoom(&mut frame, zoom);
+        if let Some((text, start)) = &self.keystroke {
+            let elapsed = start.elapsed().as_millis() as u64;
+            let cfg = &project.keystroke_overlay;
+            if elapsed >= u64::from(cfg.fade_ms) {
+                self.keystroke = None;
+            } else {
+                flat_render::renderer::draw_scaled_keystroke_hud_at(
+                    &mut frame, text, cfg, elapsed, effect_scale,
+                );
+            }
+        }
+        if self.os_privacy_masked && project.privacy_guard.enabled {
+            flat_render::renderer::apply_scaled_privacy_blur(
+                &mut frame,
+                project.privacy_guard.blur_strength.into(),
+                effect_scale,
+            );
+        }
+        Ok((frame, interpolating))
+    }
+
+    fn capture_sample(
+        &mut self,
+        slide: &mut Slide,
+        monitor_preview: bool,
+        outgoing: bool,
+        timing: Option<&mut PreviewTiming>,
+    ) -> StudioResult<(HashMap<String, Frame>, Option<CommentItem>)> {
+        let preview = self.studio_mode && monitor_preview;
+
         let capture_start = timing.as_ref().map(|_| Instant::now());
         // The outgoing scene can have different sources with identical layer IDs.
         let media = if outgoing {
@@ -1467,7 +1529,7 @@ impl StudioState {
         };
 
         // During a transition the sampled slide can still contain outgoing media.
-        Self::retain_media(media, Some(&slide));
+        Self::retain_media(media, Some(slide));
         let mut frames = HashMap::new();
         self.guest_frames.retain(|_, (at, _)| at.elapsed() <= guest::GUEST_FRAME_STALE);
         let mut bindings = Vec::new();
@@ -1536,44 +1598,44 @@ impl StudioState {
             t.capture += start.elapsed();
         }
         let project = &self.project;
-        let canvas = (project.canvas_width, project.canvas_height);
+
         let sample = (monitor_preview && project.comments.is_empty() && slide.layers.iter().any(|l|
             matches!(l.kind, LayerKind::Widget { widget_kind: flat_core::WidgetKind::ChatAlert, .. })
         )).then(|| CommentItem::new("", "視聴者（見本）", "配信楽しみにしています！"));
-        let mut frame = self
-            .renderer
-            .render_with_widgets(
-                &slide,
-                canvas,
-                size,
-                project.dual_canvas.auto_reframe,
-                &frames,
-                flat_render::WidgetSnapshot::new(project.comments.last().or(sample.as_ref())),
-            )
-            .map_err(err)?;
-        let zoom = self.os_smart_zoom_override.as_ref()
-            .filter(|_| project.smart_zoom.enabled)
-            .unwrap_or(&project.smart_zoom);
-        flat_render::apply_smart_zoom(&mut frame, zoom);
-        if let Some((text, start)) = &self.keystroke {
-            let elapsed = start.elapsed().as_millis() as u64;
-            let cfg = &project.keystroke_overlay;
-            if elapsed >= u64::from(cfg.fade_ms) {
-                self.keystroke = None;
-            } else {
-                flat_render::renderer::draw_scaled_keystroke_hud_at(
-                    &mut frame, text, cfg, elapsed, effect_scale,
-                );
-            }
+        Ok((frames, project.comments.last().cloned().or(sample)))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn surface_sample(&mut self, program: bool, vertical: bool) -> StudioResult<SurfaceSample> {
+        if self.renderer.backend_kind() != flat_render::RendererBackendKind::Wgpu {
+            return Err("software renderer".into());
         }
-        if self.os_privacy_masked && project.privacy_guard.enabled {
-            flat_render::renderer::apply_scaled_privacy_blur(
-                &mut frame,
-                project.privacy_guard.blur_strength.into(),
-                effect_scale,
-            );
+        // Effects applied to CPU pixels after composition must never be bypassed.
+        if self.os_privacy_masked && self.project.privacy_guard.enabled ||
+            self.keystroke.as_ref().is_some_and(|(_, start)| start.elapsed().as_millis()
+                < u128::from(self.project.keystroke_overlay.fade_ms)) {
+            return Err("CPU post-processing".into());
         }
-        Ok((frame, interpolating))
+        let (mut slide, transitioning) = if program && self.studio_mode {
+            self.sample_program()
+        } else {
+            self.sample_slide()
+        };
+        let slot = if program && self.studio_mode { &self.program_transition } else { &self.transition };
+        if transitioning && !slot.as_ref().and_then(|t| t.timing).unwrap_or(slide.transition).kind.is_default() {
+            return Err("CPU transition".into());
+        }
+        // WebView draws comment and subtitle text using the system fonts.
+        slide.layers.retain(|l| !matches!(l.kind, LayerKind::CommentPin { .. } | LayerKind::SubtitleOverlay { .. }));
+        let (frames, comment) = self.capture_sample(&mut slide, !program, false, None)?;
+        Ok(SurfaceSample {
+            slide, frames, comment,
+            source: (self.project.canvas_width, self.project.canvas_height),
+            target: preview_render_size(self.canvas(vertical)),
+            cover: self.project.dual_canvas.auto_reframe,
+            zoom: self.os_smart_zoom_override.filter(|_| self.project.smart_zoom.enabled)
+                .unwrap_or(self.project.smart_zoom),
+        })
     }
 
     fn add_overlays(&self, slide: &mut Slide) {

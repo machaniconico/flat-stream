@@ -9,6 +9,7 @@ use crate::{
         DigestExportResult, OptimizeGoal, OutputOptimization, OutputStatus, PreflightReport,
         SystemCapabilities,
     },
+    preview_surface::{PreviewSurfaceLayout, PreviewSurfaceManager, PreviewSurfaceStats},
     signaling::{SignalRoom, SignalingConfig, SignalingManager, SignalingStatus},
     updater::{UpdateCheckResult, UpdateInstallPlan},
     whisper::{WhisperConfig, WhisperStatus},
@@ -25,6 +26,21 @@ use flat_output::{ExportInfo, OutputStats};
 use flat_render::BackendPreference;
 use std::{path::PathBuf, sync::Arc};
 use tauri::{async_runtime::spawn_blocking, State};
+
+type PreviewStudio<'a> = State<'a, (Arc<StudioEngine>, Arc<PreviewSurfaceManager>)>;
+
+#[tauri::command]
+pub fn set_preview_surface_layout(
+    studio: PreviewStudio<'_>,
+    layout: PreviewSurfaceLayout,
+) -> StudioResult<PreviewSurfaceStats> {
+    studio.1.set_layout(layout)
+}
+
+#[tauri::command]
+pub fn get_preview_surface_stats(studio: PreviewStudio<'_>) -> PreviewSurfaceStats {
+    studio.1.stats()
+}
 
 type Studio<'a> = State<'a, Arc<StudioEngine>>;
 
@@ -47,11 +63,16 @@ fn renderer_preference(value: &str) -> StudioResult<BackendPreference> {
 
 #[tauri::command]
 pub async fn select_renderer_backend(
-    studio: Studio<'_>,
+    studio: PreviewStudio<'_>,
     preference: String,
 ) -> StudioResult<RendererStatus> {
     let preference = renderer_preference(&preference)?;
-    blocking(studio, move |engine| engine.try_select_renderer_backend(preference)).await
+    let (engine, manager) = studio.inner().clone();
+    spawn_blocking(move || {
+        let status = engine.try_select_renderer_backend(preference)?;
+        manager.select(engine, status.backend == "wgpu");
+        Ok(status)
+    }).await.map_err(err)?
 }
 
 #[tauri::command]

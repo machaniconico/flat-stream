@@ -19,3 +19,12 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let p = floor(offset + (pos.xy + u.window.zw) / u.window.xy * visible);
     return textureLoad(image, vec2i(clamp(p, vec2f(0), size - 1.0)), 0);
 }
+
+// Fragment positions include the viewport origin. Convert back to pane UVs.
+@fragment
+fn fs_blit(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let uv = (pos.xy - u.window.zw) / u.window.xy;
+    let size = vec2f(textureDimensions(image));
+    let c = textureLoad(image, vec2i(clamp(uv * size, vec2f(0), size - 1.0)), 0);
+    return vec4f(c.rgb * c.a, 1.0);
+}

@@ -43,6 +43,20 @@ pub struct GpuAdapterInfo {
 }
 
 type Size = (u32, u32);
+mod surface;
+pub use surface::*;
+
+#[derive(Clone, Copy)]
+pub struct SceneDraw<'a> {
+    pub slide: &'a Slide,
+    pub source: Size,
+    pub target: Size,
+    pub cover: bool,
+    pub frames: &'a HashMap<String, Frame>,
+    pub zoom: Option<&'a SmartZoomConfig>,
+    pub widgets: WidgetSnapshot<'a>,
+}
+
 // Separate usages also prevent an upload from aliasing a scratch texture
 // already written by an earlier pass in this command buffer.
 const UPLOAD: TextureUsages = TextureUsages::TEXTURE_BINDING.union(TextureUsages::COPY_DST);
@@ -160,7 +174,12 @@ fn scoped<T>(device: &wgpu::Device, run: impl FnOnce() -> T) -> Result<T, String
     }
     failure.map_or(Ok(result), Err)
 }
-fn pipeline(device: &wgpu::Device, shader: &ShaderSource) -> wgpu::RenderPipeline {
+fn pipeline(
+    device: &wgpu::Device,
+    shader: &ShaderSource,
+    format: wgpu::TextureFormat,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
     let label = Some(shader.name);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label,
@@ -177,9 +196,9 @@ fn pipeline(device: &wgpu::Device, shader: &ShaderSource) -> wgpu::RenderPipelin
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some("fs_main"),
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
-            targets: &[Some(FORMAT.into())],
+            targets: &[Some(format.into())],
         }),
         primitive: Default::default(),
         depth_stencil: None,
@@ -267,6 +286,10 @@ impl WgpuRenderer {
             force_fallback_adapter: false,
         }))
         .map_err(|_| WgpuInitError::NoAdapter)?;
+        Self::from_adapter(style, &gpu)
+    }
+
+    fn from_adapter(style: RenderStyle, gpu: &wgpu::Adapter) -> Result<Self, WgpuInitError> {
         let max_texture_dimension = gpu.limits().max_texture_dimension_2d;
         if max_texture_dimension < GPU_MIN_TEXTURE_DIM {
             return Err(WgpuInitError::Limits(max_texture_dimension.to_string()));
@@ -300,7 +323,7 @@ impl WgpuRenderer {
                 Some(format!("device lost ({reason:?}): {msg}"))
         });
         let [layer, blur, present] = scoped(&device, || {
-            [0, 1, 2].map(|i| pipeline(&device, &SHADER_SOURCES[i]))
+            [0, 1, 2].map(|i| pipeline(&device, &SHADER_SOURCES[i], FORMAT, "fs_main"))
         })
         .map_err(WgpuInitError::Device)?;
         let identity_axes = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -393,67 +416,22 @@ impl WgpuRenderer {
         cache.waits = 0;
         let result = (|| {
             self.check_device()?;
-            let mut canvas = self.texture(&mut cache, target, TARGET);
-            let mut spare = self.texture(&mut cache, target, TARGET);
-            let [r, g, b, a] = parse_color(&slide.background).map(|c| f64::from(c) / 255.);
             let mut encoder = self.encoder();
-            let view = canvas.create_view(&Default::default());
-            encoder.begin_render_pass(&pass_descriptor(&[Some(attachment(
-                &view,
-                wgpu::Color { r, g, b, a },
-            ))]));
-            // write_texture transfers precede the entire command buffer. Keep
-            // each upload checked out until readback, even for equal sizes.
             let mut uploads = Vec::new();
-            // Only captures have stable identity across layers in this render.
-            let mut capture_indices = HashMap::new();
-            let map = SoftwareRenderer::mapping(source.0, source.1, target.0, target.1, cover);
-            for layer in draw_order(slide) {
-                let Some(p) = self.software.prepare_layer(target, layer, map) else {
-                    continue;
-                };
-                let mut upload = |image: &Frame| {
-                    let input = self.texture(&mut cache, (image.width, image.height), UPLOAD);
-                    self.queue.write_texture(
-                        input.as_image_copy(),
-                        &image.data,
-                        wgpu::TexelCopyBufferLayout {
-                            bytes_per_row: Some(image.width * 4),
-                            ..Default::default()
-                        },
-                        input.size(),
-                    );
-                    let index = uploads.len();
-                    uploads.push(input);
-                    index
-                };
-                let axes;
-                let (index, lookup) = if let Some(frame) = capture(layer, frames) {
-                    axes = self.capture_axes(frame, &p);
-                    let index = *capture_indices
-                        .entry(std::ptr::from_ref(frame))
-                        .or_insert_with(|| upload(frame));
-                    (index, &axes)
-                } else {
-                    let painted = p.paint(layer, map, None, widgets);
-                    (upload(&painted), &self.identity_axes)
-                };
-                self.draw(
-                    &mut encoder,
-                    &mut cache,
-                    &mut canvas,
-                    &mut spare,
-                    (&uploads[index], lookup),
-                    &p,
-                );
-            }
-            if let Some((w, h, x, y)) = zoom.and_then(|z| zoom_region(target, z)) {
-                let params = PresentUniforms {
-                    window: [w, h, x, y].map(|v| v as f32),
-                };
-                self.pass(&mut encoder, Pass::Present, &canvas, None, &spare, &params);
-                std::mem::swap(&mut canvas, &mut spare);
-            }
+            let canvas = self.encode_scene_to_texture(
+                &mut encoder,
+                &mut cache,
+                &mut uploads,
+                SceneDraw {
+                    slide,
+                    source,
+                    target,
+                    cover,
+                    frames,
+                    zoom,
+                    widgets,
+                },
+            );
             let (frame, buffer) = self.readback(encoder, &canvas, &mut cache)?;
             self.check_device()?;
             cache.staging.put(target, buffer);
@@ -461,7 +439,7 @@ impl WgpuRenderer {
                 cache.retain_texture(texture);
             }
             cache.retain_texture(canvas);
-            cache.retain_texture(spare);
+
             self.frames.fetch_add(1, Ordering::Relaxed);
             Ok(frame)
         })();
@@ -469,6 +447,87 @@ impl WgpuRenderer {
             cache.clear();
         }
         result
+    }
+
+    fn encode_scene_to_texture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cache: &mut RenderCache,
+        uploads: &mut Vec<wgpu::Texture>,
+        scene: SceneDraw<'_>,
+    ) -> wgpu::Texture {
+        let SceneDraw {
+            slide,
+            source,
+            target,
+            cover,
+            frames,
+            zoom,
+            widgets,
+        } = scene;
+        let mut canvas = self.texture(cache, target, TARGET);
+        let mut spare = self.texture(cache, target, TARGET);
+        let [r, g, b, a] = parse_color(&slide.background).map(|c| f64::from(c) / 255.);
+
+        let view = canvas.create_view(&Default::default());
+        encoder.begin_render_pass(&pass_descriptor(&[Some(attachment(
+            &view,
+            wgpu::Color { r, g, b, a },
+        ))]));
+        // write_texture transfers precede the entire command buffer. Keep
+        // each upload checked out until submit, even for equal sizes.
+
+        // Only captures have stable identity across layers in this render.
+        let mut capture_indices = HashMap::new();
+        let map = SoftwareRenderer::mapping(source.0, source.1, target.0, target.1, cover);
+        for layer in draw_order(slide) {
+            let Some(p) = self.software.prepare_layer(target, layer, map) else {
+                continue;
+            };
+            let mut upload = |image: &Frame| {
+                let input = self.texture(cache, (image.width, image.height), UPLOAD);
+                self.queue.write_texture(
+                    input.as_image_copy(),
+                    &image.data,
+                    wgpu::TexelCopyBufferLayout {
+                        bytes_per_row: Some(image.width * 4),
+                        ..Default::default()
+                    },
+                    input.size(),
+                );
+                let index = uploads.len();
+                uploads.push(input);
+                index
+            };
+            let axes;
+            let (index, lookup) = if let Some(frame) = capture(layer, frames) {
+                axes = self.capture_axes(frame, &p);
+                let index = *capture_indices
+                    .entry(std::ptr::from_ref(frame))
+                    .or_insert_with(|| upload(frame));
+                (index, &axes)
+            } else {
+                let painted = p.paint(layer, map, None, widgets);
+                (upload(&painted), &self.identity_axes)
+            };
+            self.draw(
+                encoder,
+                cache,
+                &mut canvas,
+                &mut spare,
+                (&uploads[index], lookup),
+                &p,
+            );
+        }
+        if let Some((w, h, x, y)) = zoom.and_then(|z| zoom_region(target, z)) {
+            let params = PresentUniforms {
+                window: [w, h, x, y].map(|v| v as f32),
+            };
+            self.pass(encoder, Pass::Present, &canvas, None, &spare, &params);
+            std::mem::swap(&mut canvas, &mut spare);
+        }
+        cache.retain_texture(spare);
+        canvas
     }
 
     // Match Frame::cover_resize_region's f32 operation order at texel
@@ -849,7 +908,14 @@ impl Renderer for WgpuRenderer {
         if plan_frame(slide, size, size, false, &frames, &self.limits())? != FramePath::Gpu {
             return self.software.render_project(p, index);
         }
-        self.render(slide, size, size, false, &frames, (Some(&p.smart_zoom), WidgetSnapshot::new(p.comments.last())))
+        self.render(
+            slide,
+            size,
+            size,
+            false,
+            &frames,
+            (Some(&p.smart_zoom), WidgetSnapshot::new(p.comments.last())),
+        )
     }
     fn render_dual(&self, p: &Project, index: usize) -> Result<DualFrames, RenderError> {
         let slide = project_slide(p, index)?;
@@ -1031,14 +1097,21 @@ fn widget_dual_gpu_matches_software() {
     p.dual_canvas.landscape.height = 360;
     p.dual_canvas.portrait.width = 360;
     p.dual_canvas.portrait.height = 640;
-    p.comments.push(flat_core::CommentItem::new("c", "配信者", "こんにちは"));
-    for kind in [flat_core::WidgetKind::Stopwatch, flat_core::WidgetKind::ChatAlert] {
+    p.comments
+        .push(flat_core::CommentItem::new("c", "配信者", "こんにちは"));
+    for kind in [
+        flat_core::WidgetKind::Stopwatch,
+        flat_core::WidgetKind::ChatAlert,
+    ] {
         if let flat_core::LayerKind::Widget { widget_kind, .. } = &mut p.slides[0].layers[0].kind {
             *widget_kind = kind;
         }
         let actual = gpu.render_dual(&p, 0).unwrap();
         let expected = SoftwareRenderer::new().render_dual(&p, 0).unwrap();
-        for (a, b) in [(actual.landscape, expected.landscape), (actual.portrait, expected.portrait)] {
+        for (a, b) in [
+            (actual.landscape, expected.landscape),
+            (actual.portrait, expected.portrait),
+        ] {
             assert_eq!(a.data.len(), b.data.len());
             assert!(a.data.iter().zip(b.data).all(|(x, y)| x.abs_diff(y) <= 2));
         }

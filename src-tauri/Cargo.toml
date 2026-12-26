@@ -26,3 +26,6 @@ flat-output.workspace = true
 
 [dev-dependencies]
 image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wry = { version = "0.58.2", default-features = false }
