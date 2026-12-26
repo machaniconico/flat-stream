@@ -137,6 +137,7 @@ fn game_stream_preset() -> Project {
             "Topic",
             LayerKind::Text {
                 text: "LIVE NOW".to_string(),
+                font_family: None,
                 font_size: 40.0,
                 color: "#ffffff".to_string(),
             },
@@ -236,6 +237,7 @@ fn talk_camera_preset() -> Project {
             "Title",
             LayerKind::Text {
                 text: "TALK".to_string(),
+                font_family: None,
                 font_size: 56.0,
                 color: "#f6efe6".to_string(),
             },
@@ -339,6 +341,7 @@ fn tech_presentation_preset() -> Project {
             "Heading",
             LayerKind::Text {
                 text: "ARCHITECTURE".to_string(),
+                font_family: None,
                 font_size: 48.0,
                 color: "#111111".to_string(),
             },
@@ -393,6 +396,7 @@ fn tech_presentation_preset() -> Project {
             "Heading",
             LayerKind::Text {
                 text: "MAGIC MOVE".to_string(),
+                font_family: None,
                 font_size: 48.0,
                 color: "#111111".to_string(),
             },

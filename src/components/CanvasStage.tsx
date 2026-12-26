@@ -721,14 +721,10 @@ export function CanvasStage() {
     ),
   );
 
-  // Tauri の出力はビットマップフォントなので、日本語は □ になる。画面と違う点は明示する
-  const tofu = useMemo(() => {
+  const bitmapWarning = useMemo(() => {
     if (backend !== "tauri" || !slide) return false;
-    const { base, overlays } = resolveOverlays(project, slide, subtitle, subtitleEnabled);
+    const { overlays } = resolveOverlays(project, slide, subtitle, subtitleEnabled);
     return (
-      base.layers.some(
-        (l) => l.kind.kind === "text" && l.transform.visible && needsNonAsciiGlyphs(l.kind.text),
-      ) ||
       overlays.some((o) =>
         needsNonAsciiGlyphs(
           o.type === "comment" ? o.comment.author + o.comment.message : (o.translation ?? o.text),
@@ -799,9 +795,9 @@ export function CanvasStage() {
           プレビューを取得できません。2 秒ごとに再試行します: {preview.error}
         </p>
       )}
-      {tofu && (
+      {bitmapWarning && (
         <p role="status" className="border-t border-line px-3 py-1 text-warn">
-          出力側の内蔵フォントは日本語に未対応です。配信・録画では該当する文字が □ になります。
+          字幕やコメントの一部の文字は、配信・録画で代替表示される場合があります。
         </p>
       )}
       <dl className="num flex flex-wrap items-center gap-x-4 border-t border-line px-3 py-1 text-[11px] text-muted [&_dd]:inline [&_dd]:text-ink [&_dt]:mr-1 [&_dt]:inline">

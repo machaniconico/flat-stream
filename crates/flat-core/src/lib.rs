@@ -341,6 +341,7 @@ mod tests {
             }),
             Layer::new("only-b", "Only B", LayerKind::Text {
                 text: "B".to_string(),
+                font_family: None,
                 font_size: 20.0,
                 color: "#ffffff".to_string(),
             }),
@@ -1159,7 +1160,7 @@ mod tests {
         // src/test/scene.test.ts と同じ入力・期待値。両側 privacy で from=空 Text、to=不透明 ColorCard のとき、
         // magic-to- は to の ColorCard(色も to のまま)、union も ColorCard を選ぶ(進捗 99% でも遷移先の遮蔽が残る)
         let mut from_mask = privacy_shape_mask(0.0, 100.0, 0.0);
-        from_mask.kind = LayerKind::Text { text: String::new(), font_size: 32.0, color: "#ffffff".to_string() };
+        from_mask.kind = LayerKind::Text { text: String::new(), font_family: None, font_size: 32.0, color: "#ffffff".to_string() };
         let to_mask = privacy_shape_mask(200.0, 100.0, 0.0);
         let mut from = Slide::new("a", "A");
         from.layers = vec![from_mask.clone()];
@@ -1380,6 +1381,7 @@ mod tests {
     fn empty_text() -> LayerKind {
         LayerKind::Text {
             text: String::new(),
+            font_family: None,
             font_size: 32.0,
             color: "#ffffff".to_string(),
         }
@@ -1556,4 +1558,24 @@ mod filter_tests {
         assert_eq!(interpolate_slides(&from, &to, 0.4).layers[0].filters, from.layers[0].filters);
         assert!(interpolate_slides(&from, &to, 0.5).layers[0].filters.is_empty());
     }
+}
+
+#[test]
+fn text_font_json_and_scalar_limits() {
+    use serde_json::json;
+    let normalize = |value| {
+        let kind = serde_json::from_value(json!({"kind":"text", "font_family":value})).unwrap();
+        let mut layer = Layer::new("a", "A", kind);
+        layer.sanitize();
+        serde_json::to_value(layer.kind).unwrap()
+    };
+    for value in [json!(null), json!(" \u{85}\n　")] {
+        assert!(normalize(value).get("font_family").is_none());
+    }
+    let name = format!("　A\u{7f}{} Z", "𠮷".repeat(126));
+    let saved = normalize(json!(name));
+    assert_eq!(saved["font_family"], format!("A{}", "𠮷".repeat(126)));
+    assert_eq!(normalize(saved["font_family"].clone()), saved);
+    assert_eq!(normalize(json!("𠮷".repeat(129)))["font_family"], "𠮷".repeat(128));
+    assert!(serde_json::from_value::<LayerKind>(json!({"kind":"text","font_family":1})).is_err());
 }

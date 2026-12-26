@@ -893,16 +893,9 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
             let label = if path.is_empty() { "IMAGE" } else { path.as_str() };
             region.draw_text(frame, label, 6, 6, s, [240, 236, 250, 255], 0.9);
         }
-        LayerKind::Text {
-            text,
-            font_size,
-            color,
-        } => {
-            let c = parse_color(color);
-            let fs = finite_or(*font_size, 32.0).max(1.0) * scale_factor;
-            let s = (fs / 8.0).round().clamp(1.0, 32.0) as u32;
-            let pad = 2;
-            region.draw_text(frame, text, pad, pad, s, c, 1.0);
+        LayerKind::Text { text, font_size, font_family, color } => {
+            let size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0) * scale_factor;
+            crate::font::paint(frame, region, text, font_family.as_deref(), size, parse_color(color));
         }
         LayerKind::CommentPin {
             author, message, ..

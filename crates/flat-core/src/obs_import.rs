@@ -57,6 +57,7 @@ fn kind(source: &Value) -> Option<LayerKind> {
         "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" | "text_ft2_source"
         | "text_ft2_source_v2" => LayerKind::Text {
             text: string(&s["text"]).into(),
+            font_family: None,
             font_size: 32.,
             color: "#f5f5f7".into(),
         },

@@ -184,6 +184,7 @@ export interface StudioApi {
   stopWhisperSubtitles(): Promise<WhisperStatus>;
   getWhisperStatus(): Promise<WhisperStatus>;
   listVideoTargets(): Promise<VideoCaptureTarget[]>;
+  listSystemFonts(): Promise<string[]>;
   listAudioTargets(): Promise<AudioCaptureTarget[]>;
 }
 
@@ -319,6 +320,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     stopWhisperSubtitles: () => invoke("stop_whisper_subtitles"),
     getWhisperStatus: () => invoke("get_whisper_status"),
     listVideoTargets: () => invoke("list_video_targets"),
+    listSystemFonts: () => invoke("list_system_fonts"),
     listAudioTargets: () => invoke("list_audio_targets"),
   };
 }

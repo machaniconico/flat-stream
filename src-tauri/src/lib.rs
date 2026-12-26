@@ -23,6 +23,8 @@ pub use output::{
 use std::sync::Arc;
 
 pub fn run() {
+    // Start the shared font index before the first preview asks for a text layer.
+    std::thread::spawn(flat_render::list_system_font_families);
     let studio = Arc::new(engine::StudioEngine::new());
     studio.select_renderer_backend(flat_render::BackendPreference::from_env());
     let signaling = Arc::new(signaling::SignalingManager::default());
@@ -117,6 +119,7 @@ pub fn run() {
             commands::render_preview_frame,
             commands::render_preview_raw,
             commands::list_video_targets,
+            commands::list_system_fonts,
             commands::list_audio_targets,
             commands::get_audio_state,
             commands::set_loudness_target,

@@ -48,7 +48,7 @@ export type LayerKind =
   | { kind: "media"; path: string; looping: boolean; playing: boolean; volume: number; muted: boolean }
   | { kind: "browser"; url: string; width: number; height: number; css: string; fps: number }
   | { kind: "image"; path: string }
-  | { kind: "text"; text: string; font_size: number; color: string }
+  | { kind: "text"; text: string; font_family?: string; font_size: number; color: string }
   | { kind: "color_card"; color: string }
   | { kind: "comment_pin"; comment_id: string; author: string; message: string }
   | { kind: "subtitle_overlay"; text: string; language: string | null };

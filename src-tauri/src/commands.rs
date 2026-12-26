@@ -233,6 +233,11 @@ pub async fn render_preview_raw(
 }
 
 #[tauri::command]
+pub async fn list_system_fonts() -> StudioResult<Vec<String>> {
+    spawn_blocking(flat_render::list_system_font_families).await.map_err(err)
+}
+
+#[tauri::command]
 pub async fn list_video_targets(studio: Studio<'_>) -> StudioResult<Vec<VideoCaptureTarget>> {
     blocking(studio, |engine| Ok(engine.list_video_targets())).await
 }

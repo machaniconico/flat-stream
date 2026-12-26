@@ -436,6 +436,8 @@ pub enum LayerKind {
     Text {
         #[serde(default)]
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_family: Option<String>,
         #[serde(default = "default_font_size")]
         font_size: f32,
         #[serde(default = "default_text_color")]
@@ -1009,7 +1011,15 @@ impl LayerKind {
                 *guest_name = guest_name.chars().filter(|c| !c.is_control()).take(80).collect();
                 sanitize_http_url(invite_url);
             }
-            LayerKind::Text { font_size, .. } => {
+            LayerKind::Text { font_size, font_family, .. } => {
+                if let Some(mut name) = font_family.take() {
+                    name.retain(|c| !c.is_control());
+                    let short: String = name.trim().chars().take(128).collect();
+                    let trimmed = short.trim();
+                    if !trimmed.is_empty() {
+                        *font_family = Some(trimmed.to_owned());
+                    }
+                }
                 *font_size = finite_or(*font_size, 32.0).clamp(1.0, 1024.0);
             }
             LayerKind::Media { path, volume, .. } => {

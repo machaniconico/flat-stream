@@ -1,7 +1,8 @@
+import type { StudioApi } from "../lib/studioApi";
 import { GuestEditor } from "./Guest";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, Frame, MousePointerClick, ShieldCheck } from "lucide-react";
-import { widgetElapsed, widgetLabels, filterDefaults, isPrivacyLayer, needsNonAsciiGlyphs, validBrowserUrl } from "../lib/scene";
+import { widgetElapsed, widgetLabels, filterDefaults, isPrivacyLayer, validBrowserUrl } from "../lib/scene";
 import { colorGradePresets, type ColorGradePreset } from "../lib/types";
 import type { Widget, WidgetKind, Layer, LayerFilter, LayerFilterKind, LayerKind, Transform } from "../lib/types";
 import { currentSlide, makeId, useStudio } from "../store/studio";
@@ -170,9 +171,59 @@ function WidgetEditor({ widget, change }: { widget: Widget; change: (next: Widge
   );
 }
 
+const recommended = [
+  "Yu Gothic", "Meiryo", "BIZ UDPGothic", "Noto Sans CJK JP", "Noto Sans JP", "MS Gothic",
+  "Yu Mincho", "BIZ UDPMincho", "Noto Serif CJK JP", "Noto Serif JP", "MS Mincho",
+  "Arial", "Segoe UI", "Calibri", "Georgia", "Times New Roman", "Consolas", "Verdana",
+  "DejaVu Sans", "Liberation Sans", "Noto Sans", "Geist Variable", "Geist Mono Variable",
+];
+const fontLists = new WeakMap<StudioApi, Promise<string[]>>();
+
+function FontSelector({ value, change }: { value?: string; change: (name?: string) => void }) {
+  const api = useStudio((s) => s.api);
+  const id = useId();
+  const [requested, request] = useState(false);
+  const [fonts, setFonts] = useState<string[] | null>();
+  const load = api.backend === "tauri" || requested || fontLists.has(api);
+  useEffect(() => {
+    if (!load) return;
+    let active = true;
+    const result = fontLists.get(api) ?? api.listSystemFonts();
+    fontLists.set(api, result);
+    result.then((names) => { if (active) setFonts(names); }, () => {
+      fontLists.delete(api);
+      if (active) setFonts(null);
+    });
+    return () => { active = false; };
+  }, [api, load]);
+  const system = (fonts ?? []).filter((name) => !recommended.includes(name));
+  const missing = value && fonts?.length && !fonts.some((name) => name.toLowerCase() === value.toLowerCase());
+  const saved = value && !recommended.includes(value) && !system.includes(value);
+  const option = (name: string) => <option key={name} value={name}>{name}</option>;
+  const status = !load ? "" : fonts === undefined ? "フォントを読み込み中…"
+    : fonts === null ? "フォント一覧を取得できませんでした。"
+    : !fonts.length ? "システムフォントの一覧はありません。" : "";
+  return (
+    <div className="min-w-0 space-y-1">
+      <label htmlFor={id} className="label">フォント</label>
+      <select id={id} className="field max-w-full truncate" aria-describedby={id + "-status"}
+        value={value ?? ""} onChange={(event) => change(event.target.value || undefined)}>
+        <optgroup label="既定"><option value="">自動</option></optgroup>
+        <optgroup label="おすすめ（和文・欧文）">{recommended.map(option)}</optgroup>
+        <optgroup label="システムフォント">{system.map(option)}</optgroup>
+        {saved && <optgroup label="保存済み">{option(value)}</optgroup>}
+      </select>
+      {!load && <button type="button" className="btn max-w-full !whitespace-normal" onClick={() => request(true)}>システムフォントを表示</button>}
+      <p id={id + "-status"} role="status" className="text-[11px] text-muted">
+        {status}{missing ? "一覧にない書体です。利用できない場合は別のフォントで表示します。"
+          : value && "表示できない文字には代替フォントを使います。"}
+      </p>
+    </div>
+  );
+}
+
 function KindEditor({ layer }: { layer: Layer }) {
   const comments = useStudio((s) => s.project.comments);
-  const backend = useStudio((s) => s.api.backend);
   const setKind = (kind: LayerKind) =>
     useStudio.getState().patchLayer(layer.id, (l) => ({ ...l, kind }));
   const { kind } = layer;
@@ -255,11 +306,7 @@ function KindEditor({ layer }: { layer: Layer }) {
               onChange={(event) => setKind({ ...kind, text: event.target.value })}
             />
           </label>
-          {backend === "tauri" && needsNonAsciiGlyphs(kind.text) && (
-            <p role="status" className="text-[11px] text-warn">
-              出力では日本語が □ になります。
-            </p>
-          )}
+          <FontSelector value={kind.font_family} change={(font_family) => setKind({ ...kind, font_family })} />
           <div className="grid grid-cols-2 items-end gap-2">
             <NumberField
               label="文字サイズ"

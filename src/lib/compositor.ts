@@ -17,6 +17,10 @@ import { canvasSizeSupported } from "./projectJson";
 import type { TransitionKind, Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
+function quotedFamily(name: string) {
+  return "'" + name.replace(/['"\\\p{Cc}]/gu, (ch) => "\\" + ch.charCodeAt(0).toString(16) + " ") + "'";
+}
+
 export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
 
 export interface ComposeInput {
@@ -282,10 +286,19 @@ function drawContent(
       }
       break;
     case "text": {
-      const size = kind.font_size * scale;
-      ctx.font = `700 ${size}px ${FONT_STACK}`;
+      const raw = clamp(Number.isFinite(kind.font_size) ? kind.font_size : 32, 1, 1024) * scale;
+      const size = Number.isFinite(raw) ? clamp(raw, 1, 1024) : 32;
+      const family = kind.font_family ? quotedFamily(kind.font_family) + ", " : "";
+      ctx.font = `400 ${size}px ${family}${FONT_STACK}`;
+      ctx.textBaseline = "alphabetic";
       ctx.fillStyle = kind.color;
-      kind.text.split("\n").forEach((line, i) => ctx.fillText(line, r.x + 2, r.y + 2 + i * size * 1.25));
+      // Bound work even for a pasted transcript, without splitting a surrogate pair.
+      const text = kind.text.length <= 4096 ? kind.text : [...kind.text.slice(0, 8192)].slice(0, 4096).join("");
+      for (const [i, line] of text.split(/\r?\n/).entries()) {
+        const top = 2 + i * size * 1.25;
+        if (top > r.height) break;
+        ctx.fillText(line, r.x + 2, r.y + top + size);
+      }
       break;
     }
     default:

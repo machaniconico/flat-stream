@@ -186,6 +186,21 @@ export function formatWidgetClock(widget: Widget, now = Date.now()) {
   return fields.map((value) => String(value).padStart(2, "0")).join(":");
 }
 
+/** Match Rust str::trim (Unicode White_Space, excluding the BOM). */
+export function normalizeFontFamily(value?: string | null): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== "string" || /\p{Cs}/u.test(value)) throw new Error("Invalid font_family");
+  // Stop after 128 retained scalars even for an unusually large import.
+  let clean = "";
+  let count = 0;
+  for (const ch of value) {
+    if (/\p{Cc}/u.test(ch) || (!count && /\p{White_Space}/u.test(ch))) continue;
+    clean += ch;
+    if (++count === 128) break;
+  }
+  return clean.replace(/\p{White_Space}+$/u, "") || undefined;
+}
+
 export function sanitizeLayer(layer: Layer): Layer {
   let { kind } = layer;
   if (kind.kind === "widget") {
@@ -195,7 +210,10 @@ export function sanitizeLayer(layer: Layer): Layer {
       elapsed_ms: clamp(Math.round(finiteOr(kind.elapsed_ms, 0)), 0, 86_400_000),
     };
   } else if (kind.kind === "text") {
+    const family = normalizeFontFamily(kind.font_family);
     kind = { ...kind, font_size: clamp(finiteOr(kind.font_size, 32), 1, 1024) };
+    if (family) kind.font_family = family;
+    else delete kind.font_family;
   } else if (kind.kind === "media") {
     kind = { ...kind, path: kind.path.replace(/\p{Cc}/gu, ""), volume: clamp(finiteOr(kind.volume, 1), 0, 2) };
   } else if (kind.kind === "guest") {
@@ -616,7 +634,7 @@ export function resolveOverlays(
   return { base: { ...slide, layers: base }, overlays, stack };
 }
 
-/** Rust の内蔵ビットマップフォントは ASCII 以外を □ で描画する */
+/** ビットマップ表示のオーバーレイ用 */
 export const needsNonAsciiGlyphs = (value: string) => /[^\x20-\x7e\n]/.test(value);
 
 export const isPrivacyLayer = (layer: Layer) => layer.group_id === PRIVACY_GROUP;

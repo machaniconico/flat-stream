@@ -72,7 +72,12 @@ mod tests {
         assert_eq!((cam_frame.width, cam_frame.height), (128, 96));
         assert!(cam_frame.data.iter().any(|&b| b != 0));
         let cam_frame2 = camera.capture_frame().unwrap();
-        assert_ne!(cam_frame, cam_frame2);
+        for frame in [cam_frame, cam_frame2] {
+            assert_eq!(frame.data.len(), 128 * 96 * 4);
+            for pixel in frame.data.chunks_exact(4) {
+                assert_eq!(pixel, [18, 20, 26, 255]);
+            }
+        }
 
         let mut screen = ScreenMockSource::new(200, 120);
         let scr_frame = screen.capture_frame().unwrap();

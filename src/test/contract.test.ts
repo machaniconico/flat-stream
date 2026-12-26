@@ -55,6 +55,7 @@ describe("Tauri IPC 契約", () => {
     expect([...called].sort()).toEqual([...registered].sort());
     expect(registered.length).toBeGreaterThanOrEqual(44);
     expect(called).toContain("list_video_targets");
+    expect(called).toContain("list_system_fonts");
     expect(called).toEqual(expect.arrayContaining(["get_studio_mode", "set_studio_mode", "transition_to_program"]));
     for (const [command, args] of invoke.mock.calls as [string, object?][]) {
       expect(Object.keys(args ?? {}).sort(), command).toEqual([...parameters.get(command)!].sort());

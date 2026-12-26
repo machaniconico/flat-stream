@@ -1406,7 +1406,9 @@ export const useStudio = create<StudioState>()((set, get) => {
       const current = slide?.layers.find((layer) => layer.id === layerId);
       if (!current || !slide) return;
       const edited = patch(current);
-      const next = edited.kind.kind === "guest" || edited.kind.kind === "media" || edited.kind.kind === "browser" || edited.kind.kind === "widget" ? sanitizeLayer(edited) : edited;
+      const next = ["guest", "media", "browser", "widget", "text"].includes(edited.kind.kind)
+        ? sanitizeLayer(edited)
+        : edited;
       if (sameValue(current, next)) return;
       checkpoint(group);
       layerEditSeq++;

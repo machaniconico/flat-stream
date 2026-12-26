@@ -8,7 +8,7 @@ import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { codecError } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
-import { clamp, finiteOr, initialSubtitle, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
+import { clamp, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import { DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -1261,6 +1261,16 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     getWhisperStatus: () => call(whisperStatus),
     listVideoTargets: () => call(() => clone(VIDEO_TARGETS)),
+    async listSystemFonts() {
+      const local = window as Window & { queryLocalFonts?: () => Promise<{ family: string }[]> };
+      if (!local.queryLocalFonts) return [];
+      const names = new Map<string, string>();
+      for (const { family } of await local.queryLocalFonts()) {
+        const name = normalizeFontFamily(family);
+        if (name) names.set(name.toLowerCase(), name);
+      }
+      return [...names.values()].sort((a, b) => a.localeCompare(b, "ja"));
+    },
     listAudioTargets: () => call(() => clone(DEMO_TARGETS)),
   };
   return api;

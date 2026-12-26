@@ -287,6 +287,7 @@ fn rich_scene() -> Slide {
     )));
     let text = LayerKind::Text {
         text: "HELLO".to_string(),
+        font_family: None,
         font_size: 20.0,
         color: "#ffffff".to_string(),
     };
@@ -1471,4 +1472,25 @@ fn small_canvas_at<R: CanvasRenderer + ?Sized>(
     renderer
         .render_canvas(scene, size, size, false, &no_frames())
         .expect("render_canvas")
+}
+
+#[test]
+fn gpu_japanese_text_matches_software_with_opacity() {
+    let Some(gpu) = gpu() else { return; };
+    let kind = LayerKind::Text {
+        text: "配信・テスト\nか\u{3099} AV".into(),
+        font_family: Some("DejaVu Sans".into()),
+        font_size: 24.0,
+        color: "#ffffff".into(),
+    };
+    let layer = Layer::new("text", "Text", kind).with_transform(Transform {
+        opacity: 0.5,
+        ..rect(0.0, 0.0, 192.0, 80.0)
+    });
+    let scene = slide("#000000", vec![layer]);
+    let size = (192, 80);
+    let out = gpu_render_same(&gpu, &scene, size);
+    assert!(out.data.chunks_exact(4).any(|p| p[0] > 40));
+    assert!(out.data.chunks_exact(4).all(|p| p[0] <= 129));
+    expect_flat("Japanese text", &out, &sw_render_same(&scene, size));
 }

@@ -12,7 +12,7 @@ pub mod font;
 pub mod frame;
 pub mod renderer;
 
-pub use font::{glyph_rows, text_height, text_width};
+pub use font::{glyph_rows, list_system_font_families, text_height, text_width};
 pub use frame::{
     canvas_size_supported, parse_color, Frame, MAX_BLUR_DIM, MAX_BLUR_PIXELS, MAX_BLUR_RADIUS,
     MAX_CANVAS_LONG_SIDE, MAX_CANVAS_SHORT_SIDE,
@@ -272,6 +272,7 @@ mod tests {
                 "Text",
                 LayerKind::Text {
                     text: "HELLO 123".to_string(),
+                    font_family: None,
                     font_size: 28.0,
                     color: "#ffffff".to_string(),
                 },

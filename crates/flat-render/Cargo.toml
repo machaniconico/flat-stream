@@ -8,6 +8,9 @@ authors.workspace = true
 description = "Pure Rust RGBA8888 software renderer with effects and text for flat-stream"
 
 [dependencies]
+fontdb = { version = "0.24", default-features = false, features = ["fs", "fontconfig"] }
+swash = "0.2"
+unicode-segmentation = "1.12"
 flat-core.workspace = true
 png.workspace = true
 image.workspace = true
@@ -18,3 +21,6 @@ bytemuck = { version = "1.22.0", features = ["derive"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"

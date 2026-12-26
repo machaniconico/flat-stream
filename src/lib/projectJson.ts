@@ -2,7 +2,7 @@ import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
-import { defaultWidget, clamp, finiteOr, filterDefaults, sanitizeAudio, sanitizeLayer } from "./scene";
+import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
 import { widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
@@ -205,6 +205,7 @@ function parseLayer(raw: Json, where: string) {
               ? {
                   kind,
                   text: s("text"),
+                  font_family: kindRaw.font_family == null ? undefined : s("font_family"),
                   font_size: num(kindRaw.font_size, `${where}.kind.font_size`, 32),
                   color: s("color", "#f5f5f7"),
                 }
@@ -384,6 +385,7 @@ export function serializeProject(project: Project): string {
   }
   const defaults = defaultDirector();
   return JSON.stringify(Object.fromEntries(entries), (key, value) => {
+    if (key === "font_family") return normalizeFontFamily(value);
     if ((key === "kind" && value === "magic_move") ||
         (key === "video_codec" && value === "h264") ||
         (key === "audio_codec" && value === "aac")) return undefined;
