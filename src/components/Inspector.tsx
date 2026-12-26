@@ -10,7 +10,7 @@ import { NumberField, Slider } from "./ui";
 const KIND_LABEL: Record<LayerKind["kind"], string> = {
   screen: "画面キャプチャ",
   window: "ウィンドウ",
-  guest: "ゲストレイヤー",
+  guest: "ゲストソース",
   camera: "カメラ",
   image: "画像",
   media: "メディア",
@@ -573,7 +573,7 @@ function LayerForm({ layer }: { layer: Layer }) {
               onChange={(corner_radius) => patch({ corner_radius })}
             />
             <Slider
-              label="ぼかし（このレイヤーの中身）"
+              label="ぼかし（このソースの中身）"
               value={t.blur_radius}
               min={0}
               max={128}
@@ -625,12 +625,12 @@ export function Inspector() {
     <div>
       <section aria-labelledby="inspector-layer" className="p-3">
         <h3 id="inspector-layer" className="heading mb-2">
-          レイヤー
+          ソース
         </h3>
         <div className="flex flex-col items-center gap-2 rounded-md border border-dashed border-line-strong px-3 py-5 text-center text-muted">
           <MousePointerClick size={18} aria-hidden />
           <p className="leading-6 text-balance">
-            キャンバスか一覧でレイヤーを選ぶと、<br />
+            キャンバスか一覧でソースを選ぶと、<br />
             位置や見た目を編集できます。
           </p>
         </div>

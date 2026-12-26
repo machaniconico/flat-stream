@@ -1189,9 +1189,9 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           add("audio_stream_bus", "配信音声", "warn", "配信バスへ出力される有効な音声がありません", "音声ミキサーで配信バスを有効にし、ミュートを解除してください");
         }
         if (selected?.layers.some((layer) => layer.transform.visible)) {
-          add("active_scene", "アクティブシーン", "pass", "アクティブシーンに可視レイヤーがあります");
+          add("active_scene", "アクティブシーン", "pass", "アクティブシーンに可視ソースがあります");
         } else {
-          add("active_scene", "アクティブシーン", "warn", "アクティブシーンに可視レイヤーがありません", "シーンを選択し、配信に使うレイヤーを表示してください");
+          add("active_scene", "アクティブシーン", "warn", "アクティブシーンに可視ソースがありません", "シーンを選択し、配信に使うソースを表示してください");
         }
 
         const detail = `${fps} fps / ${video_bitrate_kbps} kbps`;

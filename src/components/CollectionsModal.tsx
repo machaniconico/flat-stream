@@ -95,7 +95,7 @@ export function CollectionsModal({ onClose }: { onClose: () => void }) {
               } else {
                 onClose();
               }
-              return `${report.imported_slides} シーン、${report.imported_layers} レイヤーを読み込みました。`;
+              return `${report.imported_slides} シーン、${report.imported_layers} ソースを読み込みました。`;
             });
           }}
         />

@@ -463,7 +463,7 @@ function CanvasView({
           "aria-label": `PROGRAM ${slide?.name ?? ""} ${label}`,
         } : {
           role: "application",
-          "aria-label": `${pane ? "PREVIEW " : ""}${label} キャンバス。矢印キーで選択レイヤーを移動、Delete で削除`,
+          "aria-label": `${pane ? "PREVIEW " : ""}${label} キャンバス。矢印キーで選択ソースを移動、Delete で削除`,
           "aria-haspopup": "menu",
           "aria-expanded": !!menuLayer,
           tabIndex: 0,

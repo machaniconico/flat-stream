@@ -611,12 +611,12 @@ fn evaluate_preflight(
         if active_slide
             .is_some_and(|slide| slide.layers.iter().any(|layer| layer.transform.visible))
         {
-            (Pass, "アクティブシーンに可視レイヤーがあります", None)
+            (Pass, "アクティブシーンに可視ソースがあります", None)
         } else {
             (
                 Warn,
-                "アクティブシーンに可視レイヤーがありません",
-                Some("シーンを選択し、配信に使うレイヤーを表示してください"),
+                "アクティブシーンに可視ソースがありません",
+                Some("シーンを選択し、配信に使うソースを表示してください"),
             )
         },
     );

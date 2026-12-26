@@ -88,7 +88,7 @@ describe("CollectionsModal の OBS 読み込み", () => {
     expect(alert).toHaveTextContent("未対応のソース「音声」");
     expect(alert).toHaveTextContent("削除済み");
     expect(alert).toHaveFocus();
-    expect(screen.getByRole("status")).toHaveTextContent("2 シーン、9 レイヤー");
+    expect(screen.getByRole("status")).toHaveTextContent("2 シーン、9 ソース");
     expect(state().currentSlideId).toBe(state().project.slides[0]!.id);
     expect(state().project.slides[0]!.name).toBe("本番");
   });

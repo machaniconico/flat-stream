@@ -124,7 +124,7 @@ function Row({ layer, selected, menuOpen, onOpenMenu }: {
           >
             <ChevronDown size={14} />
           </button>
-          <button type="button" className="btn btn-quiet btn-icon" title="レイヤーを複製"
+          <button type="button" className="btn btn-quiet btn-icon" title="ソースを複製"
             aria-label={`${layer.name} を複製`} onClick={() => void useStudio.getState().duplicateLayer(layer.id)}>
             <Copy size={14} />
           </button>
@@ -162,11 +162,11 @@ export function LayerPanel() {
   return (
     <>
       <aside
-        aria-label="レイヤー"
+        aria-label="ソース"
         className="flex min-h-0 w-56 flex-none flex-col overflow-y-auto border-r border-line bg-panel max-[1023px]:w-full max-[1023px]:border-r-0 max-[1023px]:border-t"
       >
         <div className="section">
-          <h2 className="heading mb-2">レイヤーを追加</h2>
+          <h2 className="heading mb-2">ソースを追加</h2>
           <div className="grid grid-cols-2 gap-1.5">
             {ADD.map(({ type, label, Icon }, index) => (
               <button
@@ -197,7 +197,7 @@ export function LayerPanel() {
           </button>
         </div>
         <div className="min-h-24 flex-1 overflow-y-auto p-2">
-          <h2 className="heading px-1.5 pb-1">レイヤー一覧</h2>
+          <h2 className="heading px-1.5 pb-1">ソース一覧</h2>
           {slide && layers.length ? (
             <ul className="space-y-0.5">
               {layers.map((layer) => (
@@ -214,7 +214,7 @@ export function LayerPanel() {
               ))}
             </ul>
           ) : (
-            <p className="px-1.5 text-muted">レイヤーがありません。上のボタンから追加します。</p>
+            <p className="px-1.5 text-muted">ソースがありません。上のボタンから追加します。</p>
           )}
         </div>
       </aside>

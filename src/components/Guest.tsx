@@ -326,7 +326,7 @@ function GuestRow({ id, guest }: { id: string; guest: Guest }) {
         onClick={() => patchLayer(id, (l) => ({ ...l, kind: { ...guest, muted: !guest.muted } }))}>
         {guest.muted ? "ミュート解除" : "ミュート"}
       </button>
-      <button type="button" className="btn" aria-label={name + " のレイヤーを削除して切断"} onClick={() => void deleteLayer(id)}>削除</button>
+      <button type="button" className="btn" aria-label={name + " のソースを削除して切断"} onClick={() => void deleteLayer(id)}>削除</button>
     </div>
     {hasMix && <GuestMix guest={guest} />}
   </li>;

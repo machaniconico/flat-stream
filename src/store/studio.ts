@@ -664,7 +664,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     // 追加した層の z が既存の目隠し以上なら目隠しを繰り上げる
     if (!privacy) keepPrivacyOnTop(group);
     set({ selectedLayerId: layer.id, tab: "inspector" });
-    await write("レイヤーの追加に失敗しました", async () => {
+    await write("ソースの追加に失敗しました", async () => {
       for (const slideId of targets) await api().addLayer(slideId, layer);
     });
   };
@@ -1401,7 +1401,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           ...s,
           layers: s.layers.map((l) => (l.id === layerId ? layer : l)),
         }));
-        coalesced(`layer:${slideId}:${layerId}`, "レイヤーの更新に失敗しました", () =>
+        coalesced(`layer:${slideId}:${layerId}`, "ソースの更新に失敗しました", () =>
           api().updateLayer(slideId, layer),
         );
       }
@@ -1478,7 +1478,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         selectedLayerId: s.selectedLayerId === layerId ? null : s.selectedLayerId,
       }));
       await writeWithUndo(
-        "レイヤーの削除に失敗しました",
+        "ソースの削除に失敗しました",
         async () => {
           for (const slideId of targets) await api().deleteLayer(slideId, layerId);
         },

@@ -198,7 +198,7 @@ it("invites, recovers from invalid answers, keeps the peer across tabs and relea
   fireEvent.click(button("Alice のミュート"));
   expect(remote.audio.enabled).toBe(false);
   expect(getGuestVideo(room)?.muted).toBe(true);
-  fireEvent.click(button("Alice のレイヤーを削除して切断"));
+  fireEvent.click(button("Alice のソースを削除して切断"));
   await waitFor(() => expect(Peer.last.close).toHaveBeenCalledOnce());
   expect(getGuestVideo(room)).toBeUndefined();
   expect(currentSlide(state())!.layers.some((l) => l.kind.kind === "guest")).toBe(false);
