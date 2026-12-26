@@ -199,6 +199,19 @@ pub async fn render_preview_frame(
 }
 
 #[tauri::command]
+pub async fn render_preview_raw(
+    studio: Studio<'_>,
+    vertical: bool,
+    program: Option<bool>,
+) -> StudioResult<tauri::ipc::Response> {
+    let bytes = blocking(studio, move |engine| {
+        engine.render_monitor_raw(vertical, program.unwrap_or(false))
+    })
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 pub async fn list_video_targets(studio: Studio<'_>) -> StudioResult<Vec<VideoCaptureTarget>> {
     blocking(studio, |engine| Ok(engine.list_video_targets())).await
 }

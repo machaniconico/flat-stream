@@ -7,11 +7,11 @@ it("uses the remaining 60 fps frame budget after rendering and decoding", () => 
   expect(previewFrameDelay(-1)).toBeCloseTo(16.667);
 });
 
-it("yields for at least 4 ms when the frame budget runs out or timing is invalid", () => {
-  expect(previewFrameDelay(15)).toBe(4);
-  expect(previewFrameDelay(1000 / 60)).toBe(4);
-  expect(previewFrameDelay(25)).toBe(4);
-  expect(previewFrameDelay(NaN)).toBe(4);
-  expect(previewFrameDelay(Infinity)).toBe(4);
-  expect(previewFrameDelay(-Infinity)).toBe(4);
+it("waits 0 ms when over budget and uses the full budget when timing is invalid", () => {
+  expect(previewFrameDelay(15)).toBeCloseTo(1.667);
+  expect(previewFrameDelay(1000 / 60)).toBe(0);
+  expect(previewFrameDelay(25)).toBe(0);
+  expect(previewFrameDelay(NaN)).toBe(1000 / 60);
+  expect(previewFrameDelay(Infinity)).toBe(1000 / 60);
+  expect(previewFrameDelay(-Infinity)).toBe(1000 / 60);
 });

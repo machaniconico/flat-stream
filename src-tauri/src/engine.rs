@@ -12,7 +12,7 @@ use flat_core::{
     interpolate_at_elapsed, interpolate_with_transition, snap_rect_to_canvas, AudioSourceConfig,
     CommentItem, Easing,
     DualCanvasConfig, HighlightMarker, Layer, LayerKind, MagicMoveTransition, OutputConfig,
-    PresetKind, Project, Rect, Slide, SnapResult, SubtitleEntry, TopicItem, Transform,
+    PresetKind, Project, Rect, Slide, SmartZoomConfig, SnapResult, SubtitleEntry, TopicItem, Transform,
 };
 use flat_output::SubtitleCue;
 use flat_render::{BackendPreference, CompositorRenderer, Frame, GpuDeviceType, RendererInfo};
@@ -39,6 +39,7 @@ pub type StudioResult<T> = Result<T, String>;
 const SUBTITLE_HISTORY_CAPACITY: usize = 200;
 const SUBTITLE_DISPLAY_MS: u64 = 3500;
 const PREVIEW_MAX_EDGE: u32 = 960;
+const RAW_PREVIEW_HEADER_LEN: u16 = 36;
 
 fn preview_render_size(size: (u32, u32)) -> (u32, u32) {
     let (width, height) = size;
@@ -78,6 +79,60 @@ pub struct PreviewFrame {
     pub interpolating: bool,
     pub privacy_masked: bool,
     pub zoom_override: Option<flat_core::SmartZoomConfig>,
+}
+
+struct MonitorFrame {
+    frame: Frame,
+    interpolating: bool,
+    privacy_masked: bool,
+    zoom_override: Option<SmartZoomConfig>,
+}
+
+impl MonitorFrame {
+    fn into_raw_packet(self) -> StudioResult<Vec<u8>> {
+        let Frame { width, height, data } = self.frame;
+        if !(1..=PREVIEW_MAX_EDGE).contains(&width) || !(1..=PREVIEW_MAX_EDGE).contains(&height) {
+            return Err("Invalid raw preview dimensions".into());
+        }
+        let payload_len = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("Raw preview payload length overflow")?;
+        let packet_len = (payload_len as usize)
+            .checked_add(usize::from(RAW_PREVIEW_HEADER_LEN))
+            .ok_or("Raw preview packet length overflow")?;
+        if data.len() != payload_len as usize {
+            return Err("Invalid raw preview payload length".into());
+        }
+
+        let mut flags = u8::from(self.interpolating) | (u8::from(self.privacy_masked) << 1);
+        let zoom = if let Some(zoom) = self.zoom_override {
+            if !(1.0..=3.0).contains(&zoom.scale)
+                || !(0.0..=1.0).contains(&zoom.focus_x)
+                || !(0.0..=1.0).contains(&zoom.focus_y)
+                || !(0.05..=1.0).contains(&zoom.smoothing)
+            {
+                return Err("Invalid raw preview zoom override".into());
+            }
+            flags |= (1 << 2) | (u8::from(zoom.enabled) << 3);
+            [zoom.scale, zoom.focus_x, zoom.focus_y, zoom.smoothing]
+        } else {
+            [0.0; 4]
+        };
+
+        let mut packet = Vec::with_capacity(packet_len);
+        packet.extend_from_slice(b"FSPR");
+        packet.extend_from_slice(&[1, flags]);
+        packet.extend_from_slice(&RAW_PREVIEW_HEADER_LEN.to_le_bytes());
+        packet.extend_from_slice(&width.to_le_bytes());
+        packet.extend_from_slice(&height.to_le_bytes());
+        packet.extend_from_slice(&payload_len.to_le_bytes());
+        for value in zoom {
+            packet.extend_from_slice(&value.to_le_bytes());
+        }
+        packet.extend_from_slice(&data);
+        Ok(packet)
+    }
 }
 
 #[derive(Serialize)]
@@ -617,28 +672,8 @@ impl StudioEngine {
     }
 
     pub fn render_monitor(&self, vertical: bool, program: bool) -> StudioResult<PreviewFrame> {
-        let ((frame, interpolating), privacy_masked, zoom_override) = {
-            let mut scene = lock(&self.scene);
-            let full_size = scene.canvas(vertical);
-            let rendered = if program {
-                scene.render_program(full_size)?
-            } else {
-                let render_size = preview_render_size(full_size);
-                if render_size == full_size {
-                    scene.render(full_size)?
-                } else {
-                    let effect_scale = (render_size.0 as f32 / full_size.0 as f32)
-                        .min(render_size.1 as f32 / full_size.1 as f32);
-                    let sample = scene.sample_slide();
-                    scene.render_transition(render_size, sample, false, effect_scale)?
-                }
-            };
-            (
-                rendered,
-                scene.os_privacy_masked && scene.project.privacy_guard.enabled,
-                scene.os_smart_zoom_override.filter(|_| scene.project.smart_zoom.enabled),
-            )
-        };
+        let MonitorFrame { frame, interpolating, privacy_masked, zoom_override } =
+            self.compose_monitor(vertical, program, !program)?;
         let jpeg = frame.encode_jpeg(if program { 80 } else { 75 }).map_err(err)?;
         Ok(PreviewFrame {
             data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
@@ -647,6 +682,34 @@ impl StudioEngine {
             interpolating,
             privacy_masked,
             zoom_override,
+        })
+    }
+
+    pub fn render_monitor_raw(&self, vertical: bool, program: bool) -> StudioResult<Vec<u8>> {
+        self.compose_monitor(vertical, program, true)?.into_raw_packet()
+    }
+
+    fn compose_monitor(
+        &self,
+        vertical: bool,
+        program: bool,
+        scaled: bool,
+    ) -> StudioResult<MonitorFrame> {
+        let mut scene = lock(&self.scene);
+        let full_size = scene.canvas(vertical);
+        let size = if scaled { preview_render_size(full_size) } else { full_size };
+        let (frame, interpolating) = if size == full_size {
+            if program { scene.render_program(size)? } else { scene.render(size)? }
+        } else {
+            let effect_scale = (size.0 as f32 / full_size.0 as f32)
+                .min(size.1 as f32 / full_size.1 as f32);
+            scene.render_monitor_scaled(size, program, effect_scale)?
+        };
+        Ok(MonitorFrame {
+            frame,
+            interpolating,
+            privacy_masked: scene.os_privacy_masked && scene.project.privacy_guard.enabled,
+            zoom_override: scene.os_smart_zoom_override.filter(|_| scene.project.smart_zoom.enabled),
         })
     }
 
@@ -1200,17 +1263,21 @@ impl StudioState {
     }
 
     pub(crate) fn render(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
-        let sample = self.sample_slide();
-        self.render_transition(size, sample, false, 1.0)
+        self.render_monitor_scaled(size, false, 1.0)
     }
 
     pub(crate) fn render_program(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
-        if !self.studio_mode {
-            let sample = self.sample_slide();
-            return self.render_transition(size, sample, true, 1.0);
-        }
-        let sample = self.sample_program();
-        self.render_transition(size, sample, true, 1.0)
+        self.render_monitor_scaled(size, true, 1.0)
+    }
+
+    fn render_monitor_scaled(
+        &mut self,
+        size: (u32, u32),
+        program: bool,
+        effect_scale: f32,
+    ) -> StudioResult<(Frame, bool)> {
+        let sample = if program && self.studio_mode { self.sample_program() } else { self.sample_slide() };
+        self.render_transition(size, sample, program, effect_scale)
     }
 
     fn render_transition(

@@ -2,6 +2,7 @@ import { ArrowRightLeft } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from "react";
 import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/compositor";
 import { cropByDrag, hitTest, resizeRect, visibleRect, visibleRectToFullRect, type DragMode } from "../lib/interaction";
+import { decodePreviewRaw } from "../lib/previewRaw";
 import {
   isPrivacyLayer,
   needsNonAsciiGlyphs,
@@ -14,11 +15,15 @@ import type { CropRect, Rect, SmartZoomConfig } from "../lib/types";
 import { currentSlide, displaySlide, programSlide, useStudio } from "../store/studio";
 import { LayerContextMenu, layerMoveFlags, type MenuAnchor } from "./LayerContextMenu";
 
-type PreviewImage = { bitmap: HTMLImageElement; masked: boolean; zoom?: SmartZoomConfig | null };
+type PreviewImage = {
+  bitmap: HTMLImageElement | HTMLCanvasElement;
+  masked: boolean;
+  zoom?: SmartZoomConfig | null;
+};
 type PreviewImages = { landscape: PreviewImage | null; portrait: PreviewImage | null };
 
 export function previewFrameDelay(elapsed: number): number {
-  return Number.isFinite(elapsed) ? Math.max(4, 1000 / 60 - Math.max(0, elapsed)) : 4;
+  return Number.isFinite(elapsed) ? Math.max(0, 1000 / 60 - Math.max(0, elapsed)) : 1000 / 60;
 }
 
 /** Tauri: PREVIEW と PROGRAM はそれぞれフレーム取得を直列に行い、最大 60fps を目指す */
@@ -29,21 +34,60 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
   useEffect(() => {
     if (api.backend !== "tauri" || !ready) return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let rawAvailable = !!api.renderPreviewRaw;
+    const surfaces: Partial<Record<keyof PreviewImages, CanvasRenderingContext2D>> = {};
     const stamps: number[] = [];
+    const isCurrent = () => {
+      const state = useStudio.getState();
+      return !stopped && state.api === api && state.status === "ready" &&
+        (!program || state.studioMode.enabled);
+    };
     const tick = async () => {
+      if (!isCurrent()) return;
       const started = performance.now();
       try {
         const { viewMode, studioMode } = useStudio.getState();
         const mode = studioMode.enabled && viewMode === "dual" ? "landscape" : viewMode;
         for (const vertical of [false, true]) {
           if (mode === (vertical ? "landscape" : "portrait")) continue;
+          const orientation = vertical ? "portrait" : "landscape";
+          if (rawAvailable && api.renderPreviewRaw) {
+            let packet: ArrayBuffer | undefined;
+            try {
+              packet = await api.renderPreviewRaw(vertical, program);
+            } catch (error) {
+              if (!isCurrent()) return;
+              // Tauri's invoke rejection for an unregistered app command.
+              const message = error instanceof Error ? error.message : error;
+              if (message !== "Command render_preview_raw not found") throw error;
+            }
+            if (!isCurrent()) return;
+            if (packet instanceof ArrayBuffer) {
+              const { image, masked, zoom } = decodePreviewRaw(packet);
+              let surface = surfaces[orientation];
+              if (!surface) {
+                const canvas = document.createElement("canvas");
+                const context = canvas.getContext("2d");
+                if (!context) throw new Error("Raw preview canvas is unavailable");
+                surfaces[orientation] = surface = context;
+              }
+              const canvas = surface.canvas;
+              if (canvas.width !== image.width) canvas.width = image.width;
+              if (canvas.height !== image.height) canvas.height = image.height;
+              surface.putImageData(image, 0, 0);
+              images.current[orientation] = { bitmap: canvas, masked, zoom };
+              continue;
+            }
+            rawAvailable = false;
+          }
           const frame = await api.renderPreviewFrame(vertical, program);
+          if (!isCurrent()) return;
           const image = new Image();
           image.src = frame.dataUrl;
           await image.decode();
-          if (stopped) return;
-          images.current[vertical ? "portrait" : "landscape"] = { bitmap: image, masked: !!frame.privacyMasked, zoom: frame.zoomOverride };
+          if (!isCurrent()) return;
+          images.current[orientation] = { bitmap: image, masked: !!frame.privacyMasked, zoom: frame.zoomOverride };
         }
         const now = performance.now();
         stamps.push(now);
@@ -51,7 +95,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
         setState((s) => (s.fps === stamps.length && !s.error ? s : { fps: stamps.length, error: null }));
         timer = setTimeout(() => void tick(), previewFrameDelay(now - started));
       } catch (error) {
-        if (stopped) return;
+        if (!isCurrent()) return;
         setState({ fps: 0, error: String(error) });
         timer = setTimeout(() => void tick(), 2000);
       }
@@ -191,7 +235,7 @@ function CanvasView({
       ctx.setTransform(pw / view.width, 0, 0, ph / view.height, 0, 0);
       if (state.api.backend === "tauri") {
         const image = images.current[vertical ? "portrait" : "landscape"];
-        ctx.fillStyle = shown.slide.background;
+        ctx.fillStyle = image?.bitmap instanceof HTMLCanvasElement ? "#000" : shown.slide.background;
         ctx.fillRect(0, 0, view.width, view.height);
         if (image) {
           ctx.drawImage(image.bitmap, 0, 0, view.width, view.height);

@@ -1,0 +1,218 @@
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CanvasStage } from "../components/CanvasStage";
+import { createBrowserApi } from "../lib/browserEngine";
+import { decodePreviewRaw } from "../lib/previewRaw";
+import { createTauriApi, type StudioApi } from "../lib/studioApi";
+import { resetStudio, useStudio } from "../store/studio";
+
+// Same bytes as the fixture in engine/tests.rs.
+const bytes = [
+  70, 83, 80, 82, 1, 15, 36, 0, 2, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0,
+  0, 0, 0, 64, 0, 0, 128, 62, 0, 0, 64, 63, 0, 0, 0, 63,
+  255, 0, 0, 128, 0, 255, 0, 255,
+];
+const fixture = () => new Uint8Array(bytes).buffer;
+
+beforeEach(() => {
+  vi.stubGlobal("ImageData", class {
+    constructor(
+      readonly data: Uint8ClampedArray,
+      readonly width: number,
+      readonly height: number,
+    ) {}
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+it("invokes the binary command with the requested orientation and pane", async () => {
+  const invoke = vi.fn((_command: string, _args?: Record<string, unknown>) => fixture());
+  const api = createTauriApi(async <T,>(command: string, args?: Record<string, unknown>) =>
+    invoke(command, args) as T);
+  expect(await api.renderPreviewRaw!(true, true)).toEqual(fixture());
+  expect(invoke).toHaveBeenCalledWith("render_preview_raw", { vertical: true, program: true });
+});
+
+it("decodes the Rust fixture with a zero-copy RGBA view and all metadata", () => {
+  const packet = fixture();
+  const { image, interpolating, masked, zoom } = decodePreviewRaw(packet);
+  expect([image.width, image.height]).toEqual([2, 1]);
+  expect(image.data.buffer).toBe(packet);
+  expect(image.data.byteOffset).toBe(36);
+  expect([...image.data]).toEqual(bytes.slice(36));
+  expect(interpolating).toBe(true);
+  expect(masked).toBe(true);
+  expect(zoom).toEqual({ enabled: true, scale: 2, focus_x: 0.25, focus_y: 0.75, smoothing: 0.5 });
+
+  const header = new DataView(packet);
+  header.setUint8(5, 4);
+  header.setFloat32(32, 0.05, true);
+  expect(decodePreviewRaw(packet).zoom).toMatchObject({ enabled: false, smoothing: Math.fround(0.05) });
+  new Uint8Array(packet).fill(0, 20, 36);
+  header.setUint8(5, 0);
+  expect(decodePreviewRaw(packet)).toMatchObject({ interpolating: false, masked: false, zoom: null });
+});
+
+it.each([
+  ["empty", new ArrayBuffer(0)],
+  ["short header", fixture().slice(0, 35)],
+  ["truncated payload", fixture().slice(0, -1)],
+  ["extra byte", new Uint8Array([...bytes, 0]).buffer],
+])("rejects a packet with %s", (_label, packet) => {
+  expect(() => decodePreviewRaw(packet)).toThrow();
+});
+
+it.each<[string, (header: DataView) => void]>([
+  ["magic", (h) => h.setUint8(0, 0)],
+  ["version", (h) => h.setUint8(4, 2)],
+  ["header length", (h) => h.setUint16(6, 37, true)],
+  ["reserved flags", (h) => h.setUint8(5, 0x8f)],
+  ["enabled bit without zoom", (h) => h.setUint8(5, 8)],
+  ["zero width", (h) => h.setUint32(8, 0, true)],
+  ["zero height", (h) => h.setUint32(12, 0, true)],
+  ["oversized width", (h) => h.setUint32(8, 961, true)],
+  ["oversized height", (h) => h.setUint32(12, 961, true)],
+  ["payload length", (h) => h.setUint32(16, 4, true)],
+  ["NaN scale", (h) => h.setFloat32(20, NaN, true)],
+  ["scale below range", (h) => h.setFloat32(20, 0.9, true)],
+  ["scale above range", (h) => h.setFloat32(20, 3.1, true)],
+  ["focus x", (h) => h.setFloat32(24, -0.1, true)],
+  ["focus y", (h) => h.setFloat32(28, 1.1, true)],
+  ["infinite smoothing", (h) => h.setFloat32(32, Infinity, true)],
+  ["smoothing below range", (h) => h.setFloat32(32, 0.049, true)],
+  ["smoothing above range", (h) => h.setFloat32(32, 1.1, true)],
+  ["nonzero zoom fields without the flag", (h) => h.setUint8(5, 0)],
+])("rejects an invalid %s", (_field, change) => {
+  const packet = fixture();
+  change(new DataView(packet));
+  expect(() => decodePreviewRaw(packet)).toThrow();
+});
+
+function canvasContext(canvas: HTMLCanvasElement) {
+  return {
+    canvas,
+    putImageData: vi.fn(),
+    setTransform: vi.fn(),
+    resetTransform: vi.fn(),
+    clearRect: vi.fn(),
+    fillStyle: "",
+    fillRect: vi.fn(),
+    drawImage: vi.fn(),
+  };
+}
+
+describe("Tauri preview loop", () => {
+  const contexts = new Map<HTMLCanvasElement, ReturnType<typeof canvasContext>>();
+  const decode = vi.fn(async () => {});
+  const jpeg = vi.fn(async () => ({ dataUrl: "data:image/jpeg;base64,AA==", width: 2, height: 1, interpolating: false, privacyMasked: true }));
+  const raw = vi.fn<NonNullable<StudioApi["renderPreviewRaw"]>>();
+  let api: StudioApi;
+
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const offscreen = () => [...contexts.values()].filter(({ canvas }) => !canvas.isConnected);
+
+  beforeEach(async () => {
+    contexts.clear();
+    decode.mockClear();
+    jpeg.mockClear();
+    raw.mockReset().mockImplementation(async () => fixture());
+    const browser = createBrowserApi();
+    await resetStudio(browser);
+    api = { ...browser, backend: "tauri", renderPreviewFrame: jpeg, renderPreviewRaw: raw };
+    useStudio.setState({ api });
+    vi.useFakeTimers();
+    vi.stubGlobal("Image", function () {
+      return Object.assign(document.createElement("img"), { decode });
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+      const context = canvasContext(this);
+      contexts.set(this, context);
+      return context as unknown as CanvasRenderingContext2D;
+    });
+  });
+
+  it("draws both panes over black and reuses a canvas per pane and orientation", async () => {
+    const state = useStudio.getState();
+    const slide = state.project.slides[0]!;
+    useStudio.setState({ studioMode: { ...state.studioMode, enabled: true, programSlide: slide } });
+    const width = vi.spyOn(HTMLCanvasElement.prototype, "width", "set");
+    render(<CanvasStage />);
+    await advance(35);
+
+    const preview = contexts.get(screen.getByRole("application", { name: /^PREVIEW/ }).querySelector("canvas")!)!;
+    const program = contexts.get(screen.getByRole("img", { name: /^PROGRAM/ }).querySelector("canvas")!)!;
+    const first = offscreen();
+    expect(first).toHaveLength(2);
+    for (const [i, context] of [preview, program].entries()) {
+      expect(context.fillStyle).toBe("#000");
+      expect(context.fillRect.mock.invocationCallOrder[0]).toBeLessThan(context.drawImage.mock.invocationCallOrder[0]!);
+      expect(context.drawImage.mock.calls[0]?.[0]).toBe(first[i]!.canvas);
+      expect(first[i]!.putImageData.mock.calls.length).toBeGreaterThan(1);
+    }
+    expect(width.mock.contexts.filter((canvas) => canvas === first[0]!.canvas)).toHaveLength(1);
+    expect(raw).toHaveBeenCalledWith(false, false);
+    expect(raw).toHaveBeenCalledWith(false, true);
+
+    act(() => useStudio.setState({ viewMode: "portrait" }));
+    await advance(35);
+    expect(raw).toHaveBeenCalledWith(true, false);
+    expect(raw).toHaveBeenCalledWith(true, true);
+    expect(offscreen()).toHaveLength(4);
+    const counts = first.map(({ putImageData }) => putImageData.mock.calls.length);
+
+    act(() => useStudio.setState({ viewMode: "landscape" }));
+    await advance(35);
+    expect(offscreen()).toHaveLength(4);
+    first.forEach(({ putImageData }, i) => {
+      expect(putImageData.mock.calls.length).toBeGreaterThan(counts[i]!);
+    });
+    expect(jpeg).not.toHaveBeenCalled();
+    expect(decode).not.toHaveBeenCalled();
+  });
+
+  it.each(["non-binary response", "unregistered command", "missing method"])("falls back on a %s", async (failure) => {
+    if (failure === "non-binary response") raw.mockResolvedValue([] as unknown as ArrayBuffer);
+    if (failure === "unregistered command") raw.mockRejectedValue("Command render_preview_raw not found");
+    if (failure === "missing method") useStudio.setState({ api: { ...api, renderPreviewRaw: undefined } });
+    render(<CanvasStage />);
+    await advance(35);
+    expect(raw).toHaveBeenCalledTimes(failure === "missing method" ? 0 : 1);
+    expect(jpeg.mock.calls.length).toBeGreaterThan(1);
+    expect(decode).toHaveBeenCalledTimes(jpeg.mock.calls.length);
+    expect(offscreen()).toHaveLength(0);
+  });
+
+  it.each(["bad packet", "composition failure"])("retries a %s after two seconds without fallback", async (failure) => {
+    if (failure === "bad packet") raw.mockResolvedValueOnce(new ArrayBuffer(0));
+    else raw.mockRejectedValueOnce("Temporary composition failure");
+    render(<CanvasStage />);
+    await advance(0);
+    expect(screen.getByRole("alert")).toHaveTextContent("2 秒ごとに再試行");
+    await advance(1999);
+    expect(raw).toHaveBeenCalledTimes(1);
+    await advance(1);
+    expect(raw).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(jpeg).not.toHaveBeenCalled();
+  });
+
+  it.each(["unmount", "API switch"])("ignores a pending response after %s", async (event) => {
+    let resolve!: (packet: ArrayBuffer) => void;
+    const promise = new Promise<ArrayBuffer>((finish) => { resolve = finish; });
+    raw.mockReturnValueOnce(promise);
+    const { unmount } = render(<CanvasStage />);
+    expect(raw).toHaveBeenCalledTimes(1);
+    if (event === "unmount") unmount();
+    else act(() => useStudio.setState({ api: { ...api, renderPreviewRaw: () => new Promise(() => {}) } }));
+    await act(async () => { resolve(fixture()); });
+    await advance(2050);
+    expect(raw).toHaveBeenCalledTimes(1);
+    expect(jpeg).not.toHaveBeenCalled();
+    expect(offscreen().some(({ putImageData }) => putImageData.mock.calls.length > 0)).toBe(false);
+  });
+});

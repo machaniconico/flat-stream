@@ -178,6 +178,152 @@ fn fullhd_project_renders_a_smaller_preview_and_keeps_fullhd_output() {
 }
 
 #[test]
+fn raw_monitor_packet_matches_frontend_fixture() {
+    let zoom = SmartZoomConfig {
+        enabled: true,
+        scale: 2.0,
+        focus_x: 0.25,
+        focus_y: 0.75,
+        smoothing: 0.5,
+    };
+    let frame = Frame::from_rgba(2, 1, vec![255, 0, 0, 128, 0, 255, 0, 255]).unwrap();
+    let packet = MonitorFrame {
+        frame: frame.clone(),
+        interpolating: true,
+        privacy_masked: true,
+        zoom_override: Some(zoom),
+    }
+    .into_raw_packet()
+    .unwrap();
+    // Same bytes as the fixture in previewRaw.test.tsx.
+    assert_eq!(
+        packet,
+        [
+            70, 83, 80, 82, 1, 15, 36, 0, 2, 0, 0, 0, 1, 0, 0, 0, 8, 0, 0, 0,
+            0, 0, 0, 64, 0, 0, 128, 62, 0, 0, 64, 63, 0, 0, 0, 63,
+            255, 0, 0, 128, 0, 255, 0, 255,
+        ],
+    );
+    let packet = MonitorFrame {
+        frame,
+        interpolating: false,
+        privacy_masked: false,
+        zoom_override: None,
+    }
+    .into_raw_packet()
+    .unwrap();
+    assert_eq!(packet[5], 0);
+    assert_eq!(&packet[20..36], &[0; 16]);
+}
+
+#[test]
+fn raw_monitor_packet_rejects_invalid_frame_and_zoom_fields() {
+    let packet = |frame, zoom_override| {
+        MonitorFrame { frame, zoom_override, interpolating: false, privacy_masked: false }
+            .into_raw_packet()
+    };
+    for (width, height, len) in [
+        (0, 1, 0), (1, 0, 0), (961, 1, 0), (1, 961, 0), (u32::MAX, u32::MAX, 0),
+        (2, 1, 7), (2, 1, 9),
+    ] {
+        assert!(packet(Frame { width, height, data: vec![0; len] }, None).is_err());
+    }
+    let zoom = SmartZoomConfig::default();
+    for invalid in [
+        SmartZoomConfig { scale: f32::NAN, ..zoom },
+        SmartZoomConfig { scale: 3.1, ..zoom },
+        SmartZoomConfig { focus_x: -0.1, ..zoom },
+        SmartZoomConfig { focus_y: f32::INFINITY, ..zoom },
+        SmartZoomConfig { smoothing: 0.01, ..zoom },
+    ] {
+        assert!(packet(Frame::new(1, 1), Some(invalid)).is_err());
+    }
+}
+
+#[test]
+fn raw_monitor_renders_both_orientations_and_keeps_program_output_fullhd() {
+    let engine = StudioEngine::with_capture_devices(Default::default());
+    let mut on_air = Slide::new("on-air", "On air");
+    on_air.background = "#ff0000".into();
+    let mut preview = Slide::new("preview", "Preview");
+    preview.background = "#0000ff".into();
+    preview.transition.duration_ms = 0;
+    engine.replace_slides(vec![on_air, preview], "on-air").unwrap();
+    engine.set_studio_mode(true);
+    engine.select_slide("preview").unwrap();
+
+    for (program, color) in [(false, [0, 0, 255, 255]), (true, [255, 0, 0, 255])] {
+        for (vertical, (width, height)) in [(false, (960u32, 540u32)), (true, (540, 960))] {
+            let packet = engine.render_monitor_raw(vertical, program).unwrap();
+            assert_eq!(&packet[8..12], &width.to_le_bytes());
+            assert_eq!(&packet[12..16], &height.to_le_bytes());
+            assert_eq!(packet.len(), 36 + (width * height * 4) as usize);
+            assert_eq!(&packet[36..40], &color);
+        }
+    }
+
+    let config = OutputPipeline::config(&engine.get_project().output).unwrap();
+    assert_eq!((config.width, config.height, config.fps), (1920, 1080, 60));
+    // Recording and streaming use the full-size PROGRAM compositor.
+    let (output, _) = lock(&engine.scene)
+        .render_program_dual(Some((config.width, config.height)), None)
+        .unwrap();
+    let output = output.unwrap();
+    assert_eq!((output.width, output.height), (1920, 1080));
+    assert_eq!(output.pixel(0, 0), Some([255, 0, 0, 255]));
+    let jpeg = engine.render_monitor(false, true).unwrap();
+    assert_eq!((jpeg.width, jpeg.height), (1920, 1080));
+    let expected = STANDARD.encode(output.encode_jpeg(80).unwrap());
+    assert!(jpeg.data_url == format!("data:image/jpeg;base64,{expected}"));
+}
+
+#[test]
+fn raw_monitors_carry_transition_mask_and_zoom_metadata() {
+    let engine = effect_test_engine();
+    small_preview(&engine);
+    engine.set_studio_mode(true);
+    let mut target = Slide::new("target", "Target");
+    target.transition = MagicMoveTransition::new(30_000, Easing::Linear);
+    engine.add_slide(target).unwrap();
+    engine.select_slide("target").unwrap();
+    assert!(engine.transition_to_program(None, None).transitioning);
+    {
+        let mut scene = lock(&engine.scene);
+        scene.os_privacy_masked = true;
+        scene.project.smart_zoom.enabled = true;
+        scene.os_smart_zoom_override = Some(SmartZoomConfig::default());
+    }
+    for program in [false, true] {
+        let packet = engine.render_monitor_raw(false, program).unwrap();
+        assert_eq!(packet[5], 0b0111);
+        assert_eq!(&packet[20..24], &2.0f32.to_le_bytes());
+    }
+    {
+        let mut scene = lock(&engine.scene);
+        scene.program_transition.as_mut().unwrap().started -= std::time::Duration::from_secs(31);
+        scene.project.smart_zoom.enabled = false;
+        scene.project.privacy_guard.enabled = false;
+    }
+    let packet = engine.render_monitor_raw(false, true).unwrap();
+    assert_eq!(packet[5], 0);
+    assert_eq!(&packet[20..36], &[0; 16]);
+}
+
+#[test]
+fn raw_monitors_scale_privacy_blur_for_fullhd_projects() {
+    let engine = effect_test_engine();
+    engine.set_studio_mode(true);
+    let mut expected = lock(&engine.scene).render((960, 540)).unwrap().0;
+    flat_render::renderer::apply_scaled_privacy_blur(&mut expected, 4, 0.5);
+    lock(&engine.scene).os_privacy_masked = true;
+    for program in [false, true] {
+        let packet = engine.render_monitor_raw(false, program).unwrap();
+        assert_eq!(packet[5], 2);
+        assert!(&packet[36..] == expected.data.as_slice(), "program={program}");
+    }
+}
+
+#[test]
 fn preview_encodes_both_canvas_sizes_and_live_capture() {
     let engine = StudioEngine::new();
     small_preview(&engine);

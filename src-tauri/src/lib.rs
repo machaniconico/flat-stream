@@ -96,6 +96,7 @@ pub fn run() {
             commands::stop_guest_audio,
             commands::set_guest_frame,
             commands::render_preview_frame,
+            commands::render_preview_raw,
             commands::list_video_targets,
             commands::list_audio_targets,
             commands::get_audio_state,
