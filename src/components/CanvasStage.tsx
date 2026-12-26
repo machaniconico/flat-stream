@@ -1,14 +1,15 @@
 import { ArrowRightLeft } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/compositor";
-import { hitTest, resizeRect, type DragMode } from "../lib/interaction";
+import { cropByDrag, hitTest, resizeRect, visibleRect, visibleRectToFullRect, type DragMode } from "../lib/interaction";
 import {
+  isPrivacyLayer,
   needsNonAsciiGlyphs,
   resolveOverlays,
   SNAP_THRESHOLD,
   snapRectToCanvas,
 } from "../lib/scene";
-import type { Rect, SmartZoomConfig } from "../lib/types";
+import type { CropRect, Rect, SmartZoomConfig } from "../lib/types";
 import { currentSlide, displaySlide, programSlide, useStudio } from "../store/studio";
 
 type PreviewImage = { bitmap: HTMLImageElement; masked: boolean; zoom?: SmartZoomConfig | null };
@@ -71,10 +72,36 @@ interface Drag {
   group: symbol;
   pointerId: number;
   start: { x: number; y: number };
+  point: Drag["start"];
   origin: Rect;
+  originCrop: CropRect;
+  hasCrop: boolean;
+  canCrop: boolean;
   rect: Rect;
   moved: boolean;
+  cropping: boolean;
+  snapping: boolean;
 }
+
+type Modifiers = Pick<PointerEvent, "altKey" | "shiftKey" | "ctrlKey" | "metaKey">;
+
+const handles = {
+  nw: "left-0 top-0 cursor-nwse-resize",
+  n: "left-1/2 top-0 cursor-ns-resize",
+  ne: "left-full top-0 cursor-nesw-resize",
+  e: "left-full top-1/2 cursor-ew-resize",
+  se: "left-full top-full cursor-nwse-resize",
+  s: "left-1/2 top-full cursor-ns-resize",
+  sw: "left-0 top-full cursor-nesw-resize",
+  w: "left-0 top-1/2 cursor-ew-resize",
+};
+
+const cropEdges = [
+  ["top", "border-t"],
+  ["right", "border-r"],
+  ["bottom", "border-b"],
+  ["left", "border-l"],
+] as const;
 
 function CanvasView({
   vertical,
@@ -204,7 +231,7 @@ function CanvasView({
   };
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || !slide) return;
+    if (event.button !== 0 || !slide || drag.current) return;
     const point = toProject(event);
     const handle = (event.target as HTMLElement).dataset.handle as DragMode | undefined;
     const layer = handle
@@ -213,7 +240,8 @@ function CanvasView({
     useStudio.getState().selectLayer(layer?.id ?? null);
     event.currentTarget.focus();
     if (!layer || layer.transform.locked) return;
-    const { x, y, width: w, height: h } = layer.transform;
+    const { x, y, width: w, height: h, crop } = layer.transform;
+    const origin = { x, y, width: w, height: h };
     drag.current = {
       mode: handle ?? "move",
       layerId: layer.id,
@@ -221,56 +249,89 @@ function CanvasView({
       group: Symbol(),
       pointerId: event.pointerId,
       start: point,
-      origin: { x, y, width: w, height: h },
-      rect: { x, y, width: w, height: h },
+      point,
+      origin,
+      originCrop: crop,
+      hasCrop: Object.values(crop).some((side) => side !== 0),
+      canCrop: !isPrivacyLayer(layer),
+      rect: origin,
       moved: false,
+      cropping: false,
+      snapping: true,
     };
     event.currentTarget.setPointerCapture?.(event.pointerId);
   };
 
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    const current = drag.current;
-    if (!current || current.pointerId !== event.pointerId) return;
+  const updateDrag = (current: Drag, point: Drag["point"], modifiers: Modifiers) => {
     // 開始後にスライドが切り替わった(遷移再生など)ら、同じ ID の別スライドの層を上書きしないよう中止する
     if (useStudio.getState().currentSlideId !== current.startSlideId) {
       drag.current = null;
       setGuides({ x: null, y: null });
       return;
     }
-    const point = toProject(event);
+    current.point = point;
     const dx = point.x - current.start.x;
     const dy = point.y - current.start.y;
     if (!current.moved && Math.hypot(dx, dy) * scale * css < 3) return;
     current.moved = true;
-    const snapping = !event.altKey;
-    let preview: Rect;
+    current.snapping = !(modifiers.ctrlKey || modifiers.metaKey);
+    current.cropping = false;
+    const threshold = current.snapping ? SNAP_THRESHOLD : 0;
+    let preview: Rect & { crop?: CropRect };
     if (current.mode === "move") {
-      current.rect = { ...current.origin, x: current.origin.x + dx, y: current.origin.y + dy };
+      const moved = { ...current.origin, x: current.origin.x + dx, y: current.origin.y + dy };
+      const visible = visibleRect({ ...moved, crop: current.originCrop });
       const snapped = snapRectToCanvas(
-        current.rect,
+        visible,
         project.canvas_width,
         project.canvas_height,
-        snapping ? SNAP_THRESHOLD : 0,
+        threshold,
       );
       setGuides({ x: snapped.guide_x, y: snapped.guide_y });
-      preview = { x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height };
+      preview = {
+        ...moved,
+        x: moved.x + (snapped.x - visible.x),
+        y: moved.y + (snapped.y - visible.y),
+      };
+      current.rect = current.hasCrop ? preview : moved;
+    } else if (modifiers.altKey && current.canCrop) {
+      current.cropping = true;
+      preview = {
+        ...current.origin,
+        crop: cropByDrag(current.origin, current.originCrop, current.mode, dx, dy),
+      };
+      setGuides({ x: null, y: null });
     } else {
       const resized = resizeRect(
-        current.origin,
+        visibleRect({ ...current.origin, crop: current.originCrop }),
         current.mode,
         dx,
         dy,
         project.canvas_width,
         project.canvas_height,
-        snapping ? SNAP_THRESHOLD : 0,
+        threshold,
+        !modifiers.shiftKey,
       );
-      setGuides({ x: resized.guide_x, y: resized.guide_y });
-      current.rect = resized.rect;
-      preview = resized.rect;
+      const full = visibleRectToFullRect(resized.rect, current.originCrop);
+      setGuides({ x: full ? resized.guide_x : null, y: full ? resized.guide_y : null });
+      current.rect = full ?? current.origin;
+      preview = { ...current.rect, crop: current.originCrop };
     }
     useStudio
       .getState()
       .patchLayer(current.layerId, (l) => ({ ...l, transform: { ...l.transform, ...preview } }), undefined, current.group);
+  };
+
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
+    const current = drag.current;
+    if (current?.pointerId === event.pointerId) updateDrag(current, toProject(event), event);
+  };
+
+  const onModifierKey = (event: KeyboardEvent) => {
+    if (!["Alt", "Shift", "Control", "Meta"].includes(event.key)) return false;
+    const current = drag.current;
+    if (current?.moved) updateDrag(current, current.point, event);
+    return true;
   };
 
   const endDrag = (event: PointerEvent<HTMLDivElement>) => {
@@ -278,14 +339,15 @@ function CanvasView({
     if (!current || current.pointerId !== event.pointerId) return;
     drag.current = null;
     setGuides({ x: null, y: null });
-    if (!current.moved) return;
+    if (!current.moved || current.cropping) return;
     if (useStudio.getState().currentSlideId !== current.startSlideId) return;
     void useStudio
       .getState()
-      .commitRect(current.layerId, current.rect, current.mode === "move" && !event.altKey, current.group);
+      .commitRect(current.layerId, current.rect, current.mode === "move" && current.snapping && !current.hasCrop, current.group);
   };
 
   const onKeyDown = (event: KeyboardEvent) => {
+    if (onModifierKey(event)) return;
     const layer = slide?.layers.find((l) => l.id === selectedId);
     if (!layer) return;
     const state = useStudio.getState();
@@ -312,6 +374,8 @@ function CanvasView({
   };
 
   const selected = slide?.layers.find((l) => l.id === selectedId);
+  const bounds = selected?.transform.visible && settled ? visibleRect(selected.transform) : null;
+  const selection = bounds && bounds.width > 0 && bounds.height > 0 ? bounds : null;
   const box = (rect: Rect) => ({
     left: (offsetX + rect.x * scale) * css,
     top: (offsetY + rect.y * scale) * css,
@@ -359,6 +423,7 @@ function CanvasView({
           onPointerUp: endDrag,
           onPointerCancel: endDrag,
           onKeyDown,
+          onKeyUp: onModifierKey,
         })}
       >
         <canvas ref={canvasRef} aria-hidden="true" className="pointer-events-none size-full" />
@@ -380,22 +445,28 @@ function CanvasView({
             style={{ top: (offsetY + guides.y * scale) * css }}
           />
         )}
-        {selected && settled && selected.transform.visible && (
+        {selected && selection && (
           <div
-            className="pointer-events-none absolute border border-select"
-            style={box(selected.transform)}
+            className="pointer-events-none absolute"
+            style={box(selection)}
             data-testid="selection-box"
+            aria-hidden="true"
           >
+            {cropEdges.map(([edge, border]) => (
+              <span
+                key={edge}
+                data-selection-edge={edge}
+                className={`absolute inset-0 ${border} ${selected.transform.crop[edge] > 0
+                  ? "border-rcd border-dashed"
+                  : "border-select border-solid"}`}
+              />
+            ))}
             {!selected.transform.locked &&
-              (["nw", "ne", "sw", "se"] as const).map((handle) => (
+              Object.entries(handles).map(([handle, position]) => (
                 <span
                   key={handle}
                   data-handle={handle}
-                  className={`pointer-events-auto absolute size-2.5 rounded-[2px] border border-select bg-ink before:absolute before:-inset-2 before:content-[''] ${
-                    handle.startsWith("n") ? "-top-[5px]" : "-bottom-[5px]"
-                  } ${handle.endsWith("w") ? "-left-[5px] " : "-right-[5px]"} ${
-                    handle === "nw" || handle === "se" ? "cursor-nwse-resize" : "cursor-nesw-resize"
-                  }`}
+                  className={`pointer-events-auto absolute size-2.5 -translate-1/2 rounded-[2px] border border-select bg-ink before:absolute before:-inset-2 before:content-[''] ${position}`}
                 />
               ))}
           </div>

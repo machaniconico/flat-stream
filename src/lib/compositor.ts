@@ -10,6 +10,7 @@ import {
   type StackItem,
   type SubtitleDisplay,
 } from "./scene";
+import { visibleRect } from "./interaction";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
 import { backgroundMattes, filterPixels, type MatteState, proxySize, sourceWindow } from "./filters";
 import type { Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
@@ -402,13 +403,7 @@ function drawLayer(
     else drawContent(target, layer, rect, scale, time, bounds);
   };
   const t = layer.transform;
-  const { crop } = t;
-  const visible: Rect = {
-    x: r.x + r.width * crop.left,
-    y: r.y + r.height * crop.top,
-    width: r.width * Math.max(0, 1 - crop.left - crop.right),
-    height: r.height * Math.max(0, 1 - crop.top - crop.bottom),
-  };
+  const visible = visibleRect({ ...r, crop: t.crop });
   if (visible.width <= 0 || visible.height <= 0) return;
   // ぼかし半径は出力座標系で MAX_BLUR_RADIUS に頭打ち(元キャンバスが極端に小さく scale が巨大でも膨らまない)
   const blur = outputBlurRadius(t.blur_radius, scale);
