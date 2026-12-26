@@ -1,9 +1,9 @@
 import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
-import { defaultDirector, defaultDualCanvas, defaultOutput, emptyProject } from "./presets";
+import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, emptyProject } from "./presets";
 import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
-import { widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
+import { RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -280,6 +280,36 @@ function parseSlide(raw: Json, index: number): Slide {
   };
 }
 
+export function parseEncoder(raw: RecordingEncoderConfig, path = "output") {
+  const base = defaultRecordingEncoder();
+  const mode = oneOf(raw.rate_control, RATE_CONTROL_MODES, path + ".rate_control", base.rate_control);
+  const preset = str(raw.encoder_preset, path + ".encoder_preset", base.encoder_preset)
+    .replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const unsigned = (key: keyof RecordingEncoderConfig, fallback?: number) =>
+    integer(raw[key], path + "." + key, fallback, key === "crf_or_qp" ? 255 : U32_MAX);
+  const vbr = mode === "vbr";
+  const target = clamp(unsigned("video_bitrate_kbps", base.video_bitrate_kbps), 100, vbr ? 199999 : 200000);
+  return {
+    video_bitrate_kbps: target,
+    audio_bitrate_kbps: clamp(unsigned("audio_bitrate_kbps", base.audio_bitrate_kbps), 16, 2048),
+    keyframe_interval_secs: clamp(unsigned("keyframe_interval_secs", base.keyframe_interval_secs), 1, 10),
+    encoder: oneOf(raw.encoder, ENCODERS, path + ".encoder", base.encoder),
+    encoder_preset: Object.hasOwn(encoderPresets, preset) ? preset : base.encoder_preset,
+    ...(raw.video_codec !== undefined && { video_codec: oneOf(raw.video_codec, VIDEO_CODECS, path + ".video_codec") }),
+    ...(raw.audio_codec !== undefined && { audio_codec: oneOf(raw.audio_codec, AUDIO_CODECS, path + ".audio_codec") }),
+    ...(mode !== "cbr" && { rate_control: mode }),
+    ...(raw.max_bitrate_kbps != null && { max_bitrate_kbps: clamp(unsigned("max_bitrate_kbps"), target + Number(vbr), 200000) }),
+    ...(raw.bufsize_kbps != null && { bufsize_kbps: clamp(unsigned("bufsize_kbps"), 100, 400000) }),
+    ...(raw.crf_or_qp != null && { crf_or_qp: clamp(unsigned("crf_or_qp"), 0, 51) }),
+  };
+}
+
+function sparseRecording(profile: RecordingEncoderConfig): RecordingEncoderConfig {
+  const defaults: RecordingEncoderConfig = defaultRecordingEncoder();
+  return Object.fromEntries(Object.entries(profile).filter(([key, value]) =>
+    value != null && value !== defaults[key as keyof RecordingEncoderConfig]));
+}
+
 /** OutputConfig の型を 1 項目ずつ確認し、flat-core の sanitize と同じ範囲に丸める */
 export function parseOutput(raw: Json): OutputConfig {
   const base = defaultOutput();
@@ -288,10 +318,7 @@ export function parseOutput(raw: Json): OutputConfig {
       | "width"
       | "height"
       | "fps"
-      | "keyframe_interval_secs"
       | "replay_buffer_seconds"
-      | "video_bitrate_kbps"
-      | "audio_bitrate_kbps"
       | "audio_sample_rate"
       | "audio_channels",
     min: number,
@@ -299,7 +326,6 @@ export function parseOutput(raw: Json): OutputConfig {
     typeMax = U32_MAX,
   ) => clamp(integer(raw[key], `output.${key}`, base[key], typeMax), min, max);
   // Rust と同じく型は確認したうえで、録画・配信の状態は引き継がない
-  const preset = str(raw.encoder_preset, "output.encoder_preset", base.encoder_preset).toLowerCase();
   bool(raw.record_enabled, "output.record_enabled", false);
   bool(raw.stream_enabled, "output.stream_enabled", false);
   const [width, height] = clampCanvasSize(u("width", 1, U32_MAX), u("height", 1, U32_MAX));
@@ -311,17 +337,15 @@ export function parseOutput(raw: Json): OutputConfig {
     }),
     record_audio_tracks: (finiteOr(num(raw.record_audio_tracks ?? 1, "output.record_audio_tracks"), 1) & 0x3f) || 1,
     fps: u("fps", 1, 240),
-    video_bitrate_kbps: u("video_bitrate_kbps", 100, 200000),
-    audio_bitrate_kbps: u("audio_bitrate_kbps", 16, 2048),
+    ...parseEncoder(raw),
+    ...(raw.recording_encoder != null && {
+      recording_encoder: sparseRecording(parseEncoder(
+        object(raw.recording_encoder, "output.recording_encoder"), "output.recording_encoder")),
+    }),
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
-    ...(raw.video_codec !== undefined && { video_codec: oneOf(raw.video_codec, VIDEO_CODECS, "output.video_codec") }),
-    ...(raw.audio_codec !== undefined && { audio_codec: oneOf(raw.audio_codec, AUDIO_CODECS, "output.audio_codec") }),
     record_format: oneOf(raw.record_format, RECORD_FORMATS, "output.record_format", base.record_format),
-    encoder_preset: Object.hasOwn(encoderPresets, preset) ? preset : base.encoder_preset,
-    keyframe_interval_secs: u("keyframe_interval_secs", 1, 10),
     replay_buffer_seconds: u("replay_buffer_seconds", 5, 300),
-    encoder: oneOf(raw.encoder, ENCODERS, "output.encoder", base.encoder),
     record_enabled: false,
     stream_enabled: false,
     record_path: str(raw.record_path, "output.record_path", base.record_path),
@@ -377,6 +401,15 @@ export function parseDirector(raw: Json): DirectorConfig {
 /** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
+  rest.output = { ...project.output };
+  if (rest.output.rate_control === "cbr") delete rest.output.rate_control;
+  // Keep explicit streaming codecs when two independent profiles are present.
+  if (rest.output.recording_encoder) {
+    rest.output.recording_encoder = sparseRecording(rest.output.recording_encoder);
+  } else {
+    if (rest.output.video_codec === "h264") delete rest.output.video_codec;
+    if (rest.output.audio_codec === "aac") delete rest.output.audio_codec;
+  }
   const targets = sanitizeTargets(stream_targets);
   const entries: [string, unknown][] = Object.entries(rest);
   if (targets.length) {
@@ -386,9 +419,7 @@ export function serializeProject(project: Project): string {
   const defaults = defaultDirector();
   return JSON.stringify(Object.fromEntries(entries), (key, value) => {
     if (key === "font_family") return normalizeFontFamily(value);
-    if ((key === "kind" && value === "magic_move") ||
-        (key === "video_codec" && value === "h264") ||
-        (key === "audio_codec" && value === "aac")) return undefined;
+    if (key === "kind" && value === "magic_move") return undefined;
     if ((key === "soundboard" || key === "macros") && !value?.length) return undefined;
     if ((key === "record_tracks" || key === "record_audio_tracks") && value === 1) return undefined;
     if (key === "smart_zoom" || key === "keystroke_overlay" || key === "auto_highlight" || key === "privacy_guard") {

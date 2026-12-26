@@ -25,6 +25,17 @@ export const defaultDirector = (): DirectorConfig => ({
   auto_highlight: { enabled: false, audio_peak_db: -6, chat_rate_per_min: 12, cooldown_sec: 30 },
 });
 
+export const defaultRecordingEncoder = () => ({
+  encoder: "auto",
+  video_codec: "h264",
+  audio_codec: "aac",
+  encoder_preset: "veryfast",
+  rate_control: "cbr",
+  video_bitrate_kbps: 6000,
+  audio_bitrate_kbps: 160,
+  keyframe_interval_secs: 2,
+} as const);
+
 export const defaultOutput = (): OutputConfig => ({
   width: 1920,
   height: 1080,

@@ -913,10 +913,7 @@ impl FfmpegOutput {
         if !status.success() {
             return Err(failed(
                 status,
-                match self.target {
-                    OutputTarget::File(_) => stderr.trim().into(),
-                    _ => "Stream output failed".into(),
-                },
+                self.config.failure_detail(&self.target, &stderr),
             ));
         }
         self.session.control.check()?;
@@ -1044,7 +1041,7 @@ mod tests {
     fn win_no_window_flag_on_all_spawns() {
         let dir = tempfile::tempdir().unwrap();
         SPAWNS.with_borrow_mut(Vec::clear);
-        let _ = super::super::usable("ffmpeg", VideoEncoderKind::Nvenc, VideoCodec::H264);
+        let _ = super::super::usable("ffmpeg", VideoEncoderKind::Nvenc, VideoCodec::H264, None);
         let out =
             FfmpegOutput::record_mp4(FfmpegConfig::new(160, 90, 10), dir.path().join("flags.mp4"))
                 .unwrap();

@@ -6,7 +6,7 @@ import { validTranslationEndpoint } from "./translation";
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
-import { codecError } from "./codecs";
+import { codecError, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, canvasSizeSupported, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import { DIGEST_LIMIT, type DigestExportResult } from "./types";
@@ -213,10 +213,14 @@ function browserOptimization(current: OutputConfig, goal: OptimizeGoal): OutputO
     goal, specs: { os: nav?.platform || "browser", cpuCores, totalMemoryMb, tier,
       ffmpegAvailable: false, ffprobeAvailable: false, hardwareEncoder: null, availableEncoders: [] },
     summary: `${width}×${height} · ${fps} fps · ${video_bitrate_kbps} kbps`,
-    recommended: { ...current, width, height, fps, video_bitrate_kbps, encoder_preset,
-      audio_bitrate_kbps: width >= 2560 ? 192 : 160, keyframe_interval_secs: 2 },
+    recommended: parseOutput({ ...current, width, height, fps, video_bitrate_kbps, encoder_preset,
+      audio_bitrate_kbps: width >= 2560 ? 192 : 160, keyframe_interval_secs: 2 }),
     reasons: [reason], warnings,
   };
+}
+
+function validateEncoderRate(profile: OutputConfig) {
+  if (exceedsSvtLimit(profile)) throw "libsvtav1 video_bitrate_kbps exceeds 100000";
 }
 
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
@@ -458,7 +462,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       status: {
         id, platform, orientation, width, height, name: sanitizeTargets([t])[0]!.name,
         endpoint: streamUrlBaseForStorage(url || base),
-        video_bitrate_kbps: t.video_bitrate_kbps ?? project.output.video_bitrate_kbps,
+        video_bitrate_kbps: Math.min(t.video_bitrate_kbps ?? project.output.video_bitrate_kbps,
+          project.output.rate_control === "vbr" ? 199999 : 200000),
         live: true, frames_written: 0, dropped_frames: 0, elapsed_ms: 0, last_error: null,
       },
     };
@@ -1020,17 +1025,21 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     updateOutputConfig: (config) =>
       call(() => {
         requireIdle();
-        project.output = parseOutput({ ...config });
+        const next = parseOutput({ ...config });
+        validateEncoderRate(next);
+        validateEncoderRate(effectiveRecordingConfig(next));
+        project.output = next;
         return clone(project.output);
       }),
     startRecording: (path) =>
       call(() => {
+        validateEncoderRate(effectiveRecordingConfig(project.output));
+        const error = codecError(project.output);
+        if (error) throw error;
         const extension = "." + project.output.record_format;
         if (!(path ?? project.output.record_path).toLowerCase().endsWith(extension)) {
           throw "Select an output path ending in " + extension;
         }
-        const error = codecError(project.output);
-        if (error) throw error;
         return start("recording");
       }),
     pauseRecording: () => call(() => {
@@ -1091,6 +1100,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const target = url ?? project.output.rtmp_url;
         if (!target) throw "An RTMP URL is required";
         if (!validStreamUrl(target)) throw "Invalid RTMP or SRT URL";
+        validateEncoderRate(project.output);
         const error = codecError(project.output, target);
         if (error) throw error;
         targets = [];
@@ -1194,19 +1204,25 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           add("active_scene", "アクティブシーン", "warn", "アクティブシーンに可視ソースがありません", "シーンを選択し、配信に使うソースを表示してください");
         }
 
-        const detail = `${fps} fps / ${video_bitrate_kbps} kbps`;
+        const quality = project.output.rate_control === "cqp";
+        const detail = quality ? `${fps} fps / CQP / CRF` : `${fps} fps / ${video_bitrate_kbps} kbps`;
         const { width, height } = project.output;
         const long = Math.max(width, height);
         const short = Math.min(width, height);
         const hints = [];
-        if (fps < 1 || fps > 120 || video_bitrate_kbps < 500) hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+        if (quality) {
+          if (fps < 1 || fps > 120) hints.push("出力設定を 1〜120 fps に調整してください");
+        } else if (fps < 1 || fps > 120 || video_bitrate_kbps < 500) hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
         if (long >= 3840 && short >= 2160) {
-          if (video_bitrate_kbps < 15000) hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
+          if (!quality && video_bitrate_kbps < 15000) hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
           hints.push("4K は CPU 負荷が高いため、実機で HW エンコーダーを確認してください");
-        } else if (long >= 2560 && short >= 1440 && video_bitrate_kbps < 8000) {
+        } else if (!quality && long >= 2560 && short >= 1440 && video_bitrate_kbps < 8000) {
           hints.push("2K の画質を保つには 8000 kbps 以上を推奨します");
         }
         add("bitrate_fps", "ビットレート / FPS", hints.length ? "warn" : "pass", detail, hints.join("。") || null);
+
+        if (quality) add("stream_rate_control", "配信レート制御", "warn", "配信に CQP / CRF が設定されています",
+          "配信先が固定ビットレートを要求する場合は CBR を選択してください");
 
         const failCount = checks.filter((check) => check.severity === "fail").length;
         const warnCount = checks.filter((check) => check.severity === "warn").length;

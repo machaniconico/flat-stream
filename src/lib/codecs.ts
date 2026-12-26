@@ -1,4 +1,5 @@
-import type { AudioCodec, OutputConfig, VideoCodec } from "./types";
+import { defaultRecordingEncoder } from "./presets";
+import type { AudioCodec, OutputConfig, RecordingEncoderConfig, VideoCodec } from "./types";
 
 export const videoLabels: Record<VideoCodec, string> = {
   h264: "H.264 ｜ RTMP 配信・幅広い機器に対応",
@@ -15,16 +16,38 @@ export const audioLabels: Record<AudioCodec, string> = {
   pcm: "PCM ｜ 無圧縮・MKV での編集向け",
 };
 
+export function isSvt(profile: RecordingEncoderConfig) {
+  return profile.video_codec === "av1" && (profile.encoder === "x264" || profile.encoder === "video_toolbox");
+}
+
+export function exceedsSvtLimit(profile: OutputConfig) {
+  return isSvt(profile) && profile.rate_control !== "cqp" && profile.video_bitrate_kbps > 100000;
+}
+
+export function effectiveRecordingConfig(settings: OutputConfig): OutputConfig {
+  const { recording_encoder, ...output } = settings;
+  if (recording_encoder) {
+    delete output.max_bitrate_kbps;
+    delete output.bufsize_kbps;
+    delete output.crf_or_qp;
+    return { ...output, ...defaultRecordingEncoder(), ...recording_encoder };
+  }
+  if (output.record_format === "webm" && (output.video_codec ?? "h264") === "h264"
+    && (output.audio_codec ?? "aac") === "aac") {
+    return { ...output, video_codec: "vp9", audio_codec: "opus" };
+  }
+  return output;
+}
+
 export function codecError(config: OutputConfig, url?: string) {
-  const { video_codec: video = "h264", audio_codec: audio = "aac" } = config;
-  if (url && /^srt:/i.test(url.trim())) {
+  const { video_codec: video = "h264", audio_codec: audio = "aac" } = url === undefined ? effectiveRecordingConfig(config) : config;
+  if (url !== undefined && /^srt:/i.test(url.trim())) {
     if ((video !== "h264" && video !== "h265") || (audio !== "aac" && audio !== "opus"))
       return "SRT (MPEG-TS) は映像に H.264 または H.265、音声に AAC または Opus を選択してください。";
     return;
   }
-  switch (url ? "flv" : config.record_format) {
+  switch (url !== undefined ? "flv" : config.record_format) {
     case "webm":
-      if (video === "h264" && audio === "aac") return;
       if ((video !== "vp9" && video !== "av1") || audio !== "opus")
         return "WebM は VP9 または AV1 と Opus を選択してください。";
       break;

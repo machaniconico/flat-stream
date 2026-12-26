@@ -629,17 +629,28 @@ fn evaluate_preflight(
         video_bitrate_kbps,
         ..
     } = project.output;
-    let detail = format!("{fps} fps / {video_bitrate_kbps} kbps");
+    let quality = project.output.rate_control == flat_core::RateControlMode::Cqp;
+    let detail = if quality {
+        format!("{fps} fps / CQP / CRF")
+    } else {
+        format!("{fps} fps / {video_bitrate_kbps} kbps")
+    };
     let (w, h) = (project.output.width, project.output.height);
     let uhd = w.max(h) >= 3840 && w.min(h) >= 2160;
     let mut hints = Vec::new();
-    if !(1..=120).contains(&fps) || video_bitrate_kbps < 500 {
-        hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
-    }
-    if uhd && video_bitrate_kbps < 15000 {
-        hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
-    } else if w.max(h) >= 2560 && w.min(h) >= 1440 && video_bitrate_kbps < 8000 {
-        hints.push("2K の画質を保つには 8000 kbps 以上を推奨します");
+    if quality {
+        if !(1..=120).contains(&fps) {
+            hints.push("出力設定を 1〜120 fps に調整してください");
+        }
+    } else {
+        if !(1..=120).contains(&fps) || video_bitrate_kbps < 500 {
+            hints.push("出力設定を 1〜120 fps、500 kbps 以上に調整してください");
+        }
+        if uhd && video_bitrate_kbps < 15000 {
+            hints.push("4K の画質を保つには 15000 kbps 以上を推奨します");
+        } else if w.max(h) >= 2560 && w.min(h) >= 1440 && video_bitrate_kbps < 8000 {
+            hints.push("2K の画質を保つには 8000 kbps 以上を推奨します");
+        }
     }
     if uhd
         && (project.output.encoder == VideoEncoderKind::X264
@@ -659,6 +670,18 @@ fn evaluate_preflight(
             (Warn, detail.as_str(), Some(&hint))
         },
     );
+
+    if quality {
+        add(
+            "stream_rate_control",
+            "配信レート制御",
+            (
+                Warn,
+                "配信に CQP / CRF が設定されています",
+                Some("配信先が固定ビットレートを要求する場合は CBR を選択してください"),
+            ),
+        );
+    }
 
     let fail_count = checks.iter().filter(|check| check.severity == Fail).count();
     let warn_count = checks.iter().filter(|check| check.severity == Warn).count();
@@ -844,7 +867,7 @@ impl StudioEngine {
         if let Some(cleanup) = cleanup {
             let _ = cleanup.join();
         }
-        let config = OutputPipeline::config(&settings)?;
+        let config = OutputPipeline::recording_config(&settings)?;
         let path = path.unwrap_or_else(|| PathBuf::from(&settings.record_path));
         require_format(&path, config.record_format)?;
         let encoder =
@@ -1394,6 +1417,18 @@ impl OutputPipeline {
 
     pub(crate) fn texture_name(&self) -> Option<String> {
         self.live_texture().map(|route| route.name.clone())
+    }
+
+    pub(crate) fn recording_config(settings: &OutputConfig) -> StudioResult<FfmpegConfig> {
+        let mut config = Self::config(&settings.effective_recording_config())?;
+        config.legacy_webm_codec_fallback = false;
+        flat_output::validate_codec_container_compatibility(
+            config.record_format,
+            config.video_codec,
+            config.audio_codec,
+        )
+        .map_err(err)?;
+        Ok(config)
     }
 
     pub(crate) fn config(config: &OutputConfig) -> StudioResult<FfmpegConfig> {
@@ -3091,3 +3126,4 @@ mod windows_output_tests {
         }
     }
 }
+#[path = "output/rate_control_acceptance.rs"] #[cfg(test)] mod rate_control_acceptance;

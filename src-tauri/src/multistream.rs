@@ -310,6 +310,7 @@ impl StreamTargetRequest {
             .video_bitrate_kbps
             .unwrap_or(settings.video_bitrate_kbps);
         bitrate(&id, Some(rate))?;
+        let rate = rate.min(settings.rate_control.target_limit());
         let canvas = match self.orientation {
             StreamOrientation::Landscape => &dual.landscape,
             StreamOrientation::Portrait => &dual.portrait,
@@ -321,12 +322,22 @@ impl StreamTargetRequest {
                 wire(self.orientation)
             )
         };
-        let mut config = OutputPipeline::config(settings).map_err(|_| invalid())?;
+        let mut config = OutputPipeline::config(settings)
+            .map_err(|error| format!("Stream target '{id}': {error}"))?;
         config.validate_stream(&url).map_err(|e| e.to_string())?;
         config.width = width;
         config.height = height;
         config.video_bitrate_kbps = rate;
-        config.validate().map_err(|_| invalid())?;
+        config.max_bitrate_kbps = config
+            .max_bitrate_kbps
+            .map(|peak| peak.clamp(config.rate_control.minimum_peak(rate), 200_000));
+        config.validate().map_err(|error| {
+            if !flat_core::canvas_size_supported(width, height) || width & 1 != 0 || height & 1 != 0 {
+                invalid()
+            } else {
+                format!("Stream target '{id}': {error}")
+            }
+        })?;
         // A separate key can be the very first path segment on a bare host.
         let endpoint = stream_url_base_for_storage(if key.is_empty() { &raw } else { base });
         let mut def = StreamTarget {

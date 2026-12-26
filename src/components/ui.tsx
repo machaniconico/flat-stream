@@ -134,40 +134,61 @@ export function NumberField({
   min = -100000,
   max = 100000,
   disabled,
+  id: suppliedId,
+  integer,
+  automatic,
+  onClear,
+  invalid,
+  describedBy,
 }: {
   label: string;
-  value: number;
+  value: number | undefined;
+  id?: string;
+  integer?: boolean;
+  automatic?: number;
+  onClear?: () => void;
+  invalid?: boolean;
+  describedBy?: string;
   onCommit: (value: number) => void;
   min?: number;
   max?: number;
   disabled?: boolean;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
-  const id = useId();
+  const fallbackId = useId();
+  const id = suppliedId ?? fallbackId;
   const commit = () => {
     if (draft === null) return;
-    const next = Number(draft);
-    if (draft.trim() !== "" && Number.isFinite(next)) {
+    const text = draft.trim();
+    const next = Number(text);
+    if (!text) onClear?.();
+    else if (integer ? /^-?\d+$/.test(text) : Number.isFinite(next)) {
       onCommit(Math.min(max, Math.max(min, next)));
     }
     setDraft(null);
   };
   return (
-    <div>
+    <div className="min-w-0">
       <label className="label" htmlFor={id}>
         {label}
       </label>
       <input
         id={id}
         className="field num"
-        inputMode="decimal"
+        inputMode={integer ? "numeric" : "decimal"}
+        aria-invalid={invalid}
+        aria-describedby={describedBy}
+        placeholder={automatic === undefined ? undefined : disabled ? "指定不可" : `自動 (${automatic})`}
         disabled={disabled}
-        value={draft ?? String(Math.round(value * 10) / 10)}
+        value={draft ?? (value === undefined ? "" : String(Math.round(value * 10) / 10))}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => {
           if (event.key === "Enter") commit();
-          if (event.key === "Escape") setDraft(null);
+          if (event.key === "Escape") {
+            if (integer && draft !== null) event.stopPropagation();
+            setDraft(null);
+          }
         }}
       />
     </div>
@@ -221,10 +242,12 @@ export function Modal({
   title,
   onClose,
   children,
+  fixedControls = false,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
+  fixedControls?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(suspendPreview, []);
@@ -274,7 +297,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        className="enter flex max-h-[90vh] w-full max-w-lg flex-col rounded-lg border border-line-strong bg-panel shadow-2xl shadow-black/60"
+        className="enter flex min-w-0 max-h-[90vh] w-full max-w-lg flex-col rounded-lg border border-line-strong bg-panel shadow-2xl shadow-black/60"
       >
         <header className="flex items-center justify-between border-b border-line px-4 py-2.5">
           <h2 id={titleId} className="text-sm font-semibold">
@@ -284,7 +307,7 @@ export function Modal({
             <X size={16} />
           </button>
         </header>
-        <div className="overflow-y-auto p-4">{children}</div>
+        <div className={fixedControls ? "flex h-[min(90vh,60rem)] min-h-0 flex-col p-4" : "overflow-y-auto p-4"}>{children}</div>
       </div>
     </div>
   );

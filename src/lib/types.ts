@@ -254,7 +254,29 @@ export interface OutputOptimization {
   warnings: string[];
 }
 
+export const RATE_CONTROL_MODES = ["cbr", "vbr", "cqp"] as const;
+export type RateControlMode = typeof RATE_CONTROL_MODES[number];
+
+export interface RecordingEncoderConfig {
+  encoder?: VideoEncoderKind;
+  video_codec?: VideoCodec;
+  audio_codec?: AudioCodec;
+  encoder_preset?: string;
+  rate_control?: RateControlMode;
+  video_bitrate_kbps?: number;
+  max_bitrate_kbps?: number;
+  bufsize_kbps?: number;
+  crf_or_qp?: number;
+  audio_bitrate_kbps?: number;
+  keyframe_interval_secs?: number;
+}
+
 export interface OutputConfig {
+  rate_control?: RateControlMode;
+  max_bitrate_kbps?: number;
+  bufsize_kbps?: number;
+  crf_or_qp?: number;
+  recording_encoder?: RecordingEncoderConfig;
   video_codec?: VideoCodec;
   audio_codec?: AudioCodec;
   loudness_target_lufs?: number;

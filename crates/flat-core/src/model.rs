@@ -1646,6 +1646,190 @@ pub enum VideoEncoderKind {
     VideoToolbox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RateControlMode {
+    #[default]
+    Cbr,
+    Vbr,
+    Cqp,
+}
+
+impl RateControlMode {
+    pub fn target_limit(self) -> u32 {
+        200_000 - u32::from(self == Self::Vbr)
+    }
+
+    pub fn minimum_peak(self, target: u32) -> u32 {
+        target.saturating_add(u32::from(self == Self::Vbr))
+    }
+}
+
+// JS parses integral exponents and signed zero as ordinary numbers. Restrict
+// this conversion to the six unsigned encoder fields at the JSON boundary.
+fn unsigned<T: TryFrom<u32>, E: serde::de::Error>(n: serde_json::Number) -> Result<T, E> {
+    let value = n
+        .as_f64()
+        .filter(|v| v.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(v))
+        .ok_or_else(|| E::custom("expected an unsigned integer"))?;
+    T::try_from(value as u32).map_err(|_| E::custom("encoder value out of range"))
+}
+
+fn encoder_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    unsigned(Deserialize::deserialize(d)?)
+}
+
+fn optional_encoder_number<'de, D: serde::Deserializer<'de>, T: TryFrom<u32>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::<serde_json::Number>::deserialize(d)?
+        .map(unsigned)
+        .transpose()
+}
+
+fn recording_profile<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RecordingEncoderConfig>, D::Error> {
+    Option::<serde_json::Map<String, serde_json::Value>>::deserialize(d)?
+        .map(|map| {
+            serde_json::from_value(serde_json::Value::Object(map)).map_err(serde::de::Error::custom)
+        })
+        .transpose()
+}
+
+const DEFAULT_VIDEO_BITRATE_KBPS: u32 = 6000;
+const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 160;
+const DEFAULT_KEYFRAME_INTERVAL_SECS: u32 = 2;
+
+fn is_default_video_bitrate_kbps(value: &u32) -> bool {
+    *value == DEFAULT_VIDEO_BITRATE_KBPS
+}
+
+fn is_default_audio_bitrate_kbps(value: &u32) -> bool {
+    *value == DEFAULT_AUDIO_BITRATE_KBPS
+}
+
+fn is_default_keyframe_interval_secs(value: &u32) -> bool {
+    *value == DEFAULT_KEYFRAME_INTERVAL_SECS
+}
+
+fn is_default_preset(value: &str) -> bool {
+    value == DEFAULT_ENCODER_PRESET
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingEncoderConfig {
+    #[serde(skip_serializing_if = "is_default")]
+    pub encoder: VideoEncoderKind,
+    #[serde(skip_serializing_if = "is_default")]
+    pub video_codec: VideoCodec,
+    #[serde(skip_serializing_if = "is_default")]
+    pub audio_codec: AudioCodec,
+    #[serde(skip_serializing_if = "is_default_preset")]
+    pub encoder_preset: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub rate_control: RateControlMode,
+    #[serde(
+        skip_serializing_if = "is_default_video_bitrate_kbps",
+        deserialize_with = "encoder_number"
+    )]
+    pub video_bitrate_kbps: u32,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub max_bitrate_kbps: Option<u32>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub bufsize_kbps: Option<u32>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub crf_or_qp: Option<u8>,
+    #[serde(
+        skip_serializing_if = "is_default_audio_bitrate_kbps",
+        deserialize_with = "encoder_number"
+    )]
+    pub audio_bitrate_kbps: u32,
+    #[serde(
+        skip_serializing_if = "is_default_keyframe_interval_secs",
+        deserialize_with = "encoder_number"
+    )]
+    pub keyframe_interval_secs: u32,
+}
+
+impl Default for RecordingEncoderConfig {
+    fn default() -> Self {
+        Self {
+            encoder: VideoEncoderKind::Auto,
+            video_codec: VideoCodec::default(),
+            audio_codec: AudioCodec::default(),
+            encoder_preset: DEFAULT_ENCODER_PRESET.into(),
+            rate_control: RateControlMode::Cbr,
+            video_bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
+            max_bitrate_kbps: None,
+            bufsize_kbps: None,
+            crf_or_qp: None,
+            audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
+            keyframe_interval_secs: DEFAULT_KEYFRAME_INTERVAL_SECS,
+        }
+    }
+}
+
+impl RecordingEncoderConfig {
+    pub fn sanitize(&mut self) {
+        self.video_bitrate_kbps = self
+            .video_bitrate_kbps
+            .clamp(100, self.rate_control.target_limit());
+        let min = self.rate_control.minimum_peak(self.video_bitrate_kbps);
+        self.max_bitrate_kbps = self.max_bitrate_kbps.map(|p| p.clamp(min, 200_000));
+        self.bufsize_kbps = self.bufsize_kbps.map(|b| b.clamp(100, 400_000));
+        self.crf_or_qp = self.crf_or_qp.map(|q| q.min(51));
+        self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(16, 2048);
+        self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
+        self.encoder_preset.make_ascii_lowercase();
+        if !ENCODER_PRESETS.contains(&self.encoder_preset.as_str()) {
+            self.encoder_preset = DEFAULT_ENCODER_PRESET.into();
+        }
+    }
+
+    fn apply(self, output: &mut OutputConfig) {
+        output.encoder = self.encoder;
+        output.video_codec = self.video_codec;
+        output.audio_codec = self.audio_codec;
+        output.encoder_preset = self.encoder_preset;
+        output.rate_control = self.rate_control;
+        output.video_bitrate_kbps = self.video_bitrate_kbps;
+        output.max_bitrate_kbps = self.max_bitrate_kbps;
+        output.bufsize_kbps = self.bufsize_kbps;
+        output.crf_or_qp = self.crf_or_qp;
+        output.audio_bitrate_kbps = self.audio_bitrate_kbps;
+        output.keyframe_interval_secs = self.keyframe_interval_secs;
+    }
+}
+
+impl From<&OutputConfig> for RecordingEncoderConfig {
+    fn from(output: &OutputConfig) -> Self {
+        Self {
+            encoder: output.encoder,
+            video_codec: output.video_codec,
+            audio_codec: output.audio_codec,
+            encoder_preset: output.encoder_preset.clone(),
+            rate_control: output.rate_control,
+            video_bitrate_kbps: output.video_bitrate_kbps,
+            max_bitrate_kbps: output.max_bitrate_kbps,
+            bufsize_kbps: output.bufsize_kbps,
+            crf_or_qp: output.crf_or_qp,
+            audio_bitrate_kbps: output.audio_bitrate_kbps,
+            keyframe_interval_secs: output.keyframe_interval_secs,
+        }
+    }
+}
+
 impl std::fmt::Debug for OutputConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OutputConfig")
@@ -1672,16 +1856,45 @@ pub struct OutputConfig {
         skip_serializing_if = "is_default_record_tracks"
     )]
     pub record_audio_tracks: u8,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "recording_profile"
+    )]
+    pub recording_encoder: Option<RecordingEncoderConfig>,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rate_control: RateControlMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub max_bitrate_kbps: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub bufsize_kbps: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub crf_or_qp: Option<u8>,
+    #[serde(deserialize_with = "encoder_number")]
     pub video_bitrate_kbps: u32,
+    #[serde(deserialize_with = "encoder_number")]
     pub audio_bitrate_kbps: u32,
     pub audio_sample_rate: u32,
     pub audio_channels: u16,
     pub encoder: VideoEncoderKind,
     pub record_format: RecordFormat,
     pub encoder_preset: String,
+    #[serde(deserialize_with = "encoder_number")]
     pub keyframe_interval_secs: u32,
     pub replay_buffer_seconds: u32,
     pub record_enabled: bool,
@@ -1716,17 +1929,22 @@ impl Default for OutputConfig {
             audio_codec: AudioCodec::default(),
             loudness_target_lufs: None,
             record_audio_tracks: default_record_tracks(),
+            recording_encoder: None,
             width: DEFAULT_CANVAS_WIDTH,
             height: DEFAULT_CANVAS_HEIGHT,
             fps: DEFAULT_FPS,
-            video_bitrate_kbps: 6000,
-            audio_bitrate_kbps: 160,
+            rate_control: RateControlMode::Cbr,
+            max_bitrate_kbps: None,
+            bufsize_kbps: None,
+            crf_or_qp: None,
+            video_bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
+            audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             audio_sample_rate: 48_000,
             audio_channels: 2,
             encoder: VideoEncoderKind::Auto,
             record_format: RecordFormat::Mp4,
             encoder_preset: DEFAULT_ENCODER_PRESET.into(),
-            keyframe_interval_secs: 2,
+            keyframe_interval_secs: DEFAULT_KEYFRAME_INTERVAL_SECS,
             replay_buffer_seconds: 30,
             record_enabled: false,
             stream_enabled: false,
@@ -1737,23 +1955,38 @@ impl Default for OutputConfig {
 }
 
 pub fn sanitize_loudness_target(target: Option<f32>) -> Option<f32> {
-    target.filter(|v| v.is_finite()).map(|v| v.clamp(-24.0, -9.0))
+    target
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(-24.0, -9.0))
 }
 
 impl OutputConfig {
+    pub fn effective_recording_config(&self) -> Self {
+        let mut output = self.clone();
+        if let Some(profile) = output.recording_encoder.take() {
+            profile.apply(&mut output);
+        } else if self.record_format == RecordFormat::Webm
+            && self.video_codec == VideoCodec::H264
+            && self.audio_codec == AudioCodec::Aac
+        {
+            output.video_codec = VideoCodec::Vp9;
+            output.audio_codec = AudioCodec::Opus;
+        }
+        output
+    }
+
     pub fn sanitize(&mut self) {
         (self.width, self.height) = clamp_canvas_size(self.width, self.height);
         self.fps = self.fps.clamp(1, 240);
         self.loudness_target_lufs = sanitize_loudness_target(self.loudness_target_lufs);
         self.record_audio_tracks = (self.record_audio_tracks & 0x3f).max(1);
-        self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
         self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);
-        self.encoder_preset.make_ascii_lowercase();
-        if !ENCODER_PRESETS.contains(&self.encoder_preset.as_str()) {
-            self.encoder_preset = DEFAULT_ENCODER_PRESET.into();
+        let mut stream = RecordingEncoderConfig::from(&*self);
+        stream.sanitize();
+        stream.apply(self);
+        if let Some(recording) = &mut self.recording_encoder {
+            recording.sanitize();
         }
-        self.video_bitrate_kbps = self.video_bitrate_kbps.clamp(100, 200_000);
-        self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(16, 2048);
         self.audio_sample_rate = self.audio_sample_rate.clamp(8_000, 192_000);
         self.audio_channels = self.audio_channels.clamp(1, 8);
     }

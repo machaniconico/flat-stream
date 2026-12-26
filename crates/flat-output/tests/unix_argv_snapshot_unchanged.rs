@@ -8,7 +8,7 @@ use flat_output::{FfmpegConfig, FfmpegOutput, OutputTarget};
 
 const STREAM_URL: &str = "rtmp://localhost/live/test-key";
 
-// Captured on 374cffe, with process-assigned audio descriptor numbers replaced.
+// Step 2 CBR update to 374cffe, with process-assigned audio descriptor numbers replaced.
 #[rustfmt::skip]
 const RECORDING_ARGV_BEFORE_PATH: &[&str] = &[
     "-vaapi_device", "/dev/dri/renderD128",
@@ -21,9 +21,11 @@ const RECORDING_ARGV_BEFORE_PATH: &[&str] = &[
     "-map", "0:v:0",
     "-map", "1:a:0", "-metadata:s:a:0", "title=Track 1",
     "-map", "2:a:0", "-metadata:s:a:1", "title=Track 6",
-    "-c:v", "h264_vaapi", "-g", "60", "-b:v", "6000k", "-r", "30",
+    "-c:v", "h264_vaapi", "-g", "60",
+    "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "12000k", "-rc_mode", "CBR",
+    "-r", "30",
     "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-    "-vf", "format=nv12,hwupload", "-rc_mode", "CBR", "-quality", "6",
+    "-vf", "format=nv12,hwupload", "-quality", "6",
     "-f", "matroska",
 ];
 
@@ -34,7 +36,9 @@ const STREAMING_ARGV: &[&str] = &[
     "-probesize", "32", "-analyzeduration", "1",
     "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:<audio-fd-1>",
     "-map", "0:v:0", "-map", "1:a:0",
-    "-c:v", "libx264", "-g", "60", "-b:v", "6000k", "-r", "30",
+    "-c:v", "libx264", "-g", "60",
+    "-b:v", "6000k", "-maxrate", "6000k", "-bufsize", "12000k", "-nal-hrd", "cbr",
+    "-r", "30",
     "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
     "-preset", "veryfast", "-pix_fmt", "yuv420p",
     "-f", "flv", STREAM_URL,

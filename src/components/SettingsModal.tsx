@@ -1,13 +1,14 @@
 import { AccountLinks } from "./AccountLinks";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { CompanionDeck } from "./CompanionDeck";
 import { EngineSummary } from "./EngineSummary";
 import { encoderPresets } from "../lib/encoderPresets";
 import { localSettings, validPort, textureName, textureSettings, validTextureName } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
-import { audioLabels, codecError, videoLabels } from "../lib/codecs";
-import { type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
+import { audioLabels, codecError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, videoLabels } from "../lib/codecs";
+import { parseEncoder, parseOutput } from "../lib/projectJson";
+import { RATE_CONTROL_MODES, type RateControlMode, type RecordingEncoderConfig, type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
 import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
@@ -24,7 +25,7 @@ function setOutputConfig(config: OutputConfig, auto?: boolean) {
   const { project: { dual_canvas, output }, saveSettings } = useStudio.getState();
   const { width, height, fps } = config;
   const resized = width !== output.width || height !== output.height;
-  return saveSettings(config, {
+  return saveSettings(parseOutput({ ...config }), {
     ...dual_canvas,
     auto_reframe: auto ?? dual_canvas.auto_reframe,
     landscape: { ...dual_canvas.landscape, ...(resized && { width, height }), fps },
@@ -66,6 +67,108 @@ function TextureSettings() {
   </section>;
 }
 
+function EncoderFields({ profile, change, targetId, codecId, invalid, advisory }: {
+  profile: OutputConfig;
+  change: (patch: RecordingEncoderConfig) => void;
+  targetId: string;
+  codecId?: string;
+  invalid: boolean;
+  advisory?: string;
+}) {
+  const id = useId();
+  const capabilities = useStudio((s) => s.capabilities);
+  const encodersFor = (codec: VideoCodec) => capabilities?.encodersByCodec?.[codec]
+    ?? (codec === "h264" ? capabilities?.availableEncoders : capabilities?.availableEncoders.filter((k) => k === "x264"));
+  const { encoder, video_codec: video = "h264", audio_codec: audio = "aac", encoder_preset: preset,
+    rate_control: mode = "cbr", video_bitrate_kbps: target, max_bitrate_kbps: peak } = profile;
+  const available = encodersFor(video);
+  const vbr = mode === "vbr";
+  const autoPeak = Math.min(200000, Math.ceil(3 * target / 2));
+  const svt = isSvt(profile);
+  const toolbox = encoder === "video_toolbox" && (video === "h264" || video === "h265");
+  const badTarget = exceedsSvtLimit(profile);
+  const rateHelp = id + "-rate";
+  const codecDescription = [advisory && id + "-advisory", codecId].filter(Boolean).join(" ") || undefined;
+  const backend = encoder === "auto" ? "自動選択されるエンコーダーによって制限が異なります。"
+    : mode === "cqp" ? ""
+    : toolbox ? "VideoToolbox は VBV バッファー容量を指定できません。"
+    : svt && vbr ? "SVT-AV1 の VBR は平均ビットレートを使用します。"
+    : svt ? "SVT-AV1 のバッファーは 20〜10000 ms に調整されます。" : "";
+
+  return <div className="grid min-w-0 grid-cols-1 gap-3 min-[901px]:grid-cols-2 [&>label]:min-w-0">
+    <label className="label col-span-full">映像コーデック
+      <select className="field" value={video} aria-invalid={invalid} aria-describedby={codecDescription}
+        onChange={(e) => {
+          const video_codec = e.target.value as VideoCodec;
+          const options = encodersFor(video_codec);
+          change({ video_codec, encoder: options && !options.includes(encoder) ? "auto" : encoder });
+        }}>
+        {VIDEO_CODECS.map((key) => <option key={key} value={key}>{videoLabels[key]}</option>)}
+      </select>
+    </label>
+    <label className="label col-span-full">音声コーデック
+      <select className="field" value={audio} aria-invalid={invalid} aria-describedby={codecDescription}
+        onChange={(e) => change({ audio_codec: e.target.value as AudioCodec })}>
+        {AUDIO_CODECS.map((key) => <option key={key} value={key}>{audioLabels[key]}</option>)}
+      </select>
+    </label>
+    {advisory && <p id={id + "-advisory"} aria-live="polite" className="col-span-full text-xs text-warn">{advisory}</p>}
+    <label className="label col-span-full">映像エンコーダー
+      <select className="field" value={encoder} disabled={!available || video === "vp9"}
+        onChange={(e) => change({ encoder: e.target.value as VideoEncoderKind })}>
+        <option value="auto">{available ? "自動 (Auto)" : "検出中…"}</option>
+        {encoders.map((kind) => <option key={kind} value={kind} disabled={!available?.includes(kind)}>
+          {kind === "x264" && video !== "h264" ? "ソフトウェア (CPU)" : kind.toUpperCase()}
+        </option>)}
+      </select>
+    </label>
+    {(video === "vp9" || svt) &&
+      <p className="col-span-full text-xs text-muted">この設定では CPU で {video === "vp9" ? "VP9" : "AV1"} をエンコードします。</p>}
+    <label className="label col-span-full">エンコーダープリセット
+      <select className="field" value={preset} aria-describedby={id + "-preset"}
+        onChange={(e) => change({ encoder_preset: e.target.value })}>
+        {Object.entries(encoderPresets).map(([key, description]) =>
+          <option key={key} value={key}>{key} ｜ {description}</option>)}
+      </select>
+    </label>
+    <div id={id + "-preset"} className="col-span-full text-xs leading-relaxed">
+      <strong>{preset} ｜ {encoderPresets[preset]}</strong>
+      <p className="text-muted">遅延を抑えたいときは低負荷、細部を鮮明に残したいときは高画質を選びます。負荷が高すぎるとコマ落ちが発生します。</p>
+    </div>
+    <label className="label col-span-full">レート制御
+      <select className="field" value={mode} onChange={(e) => change({ rate_control: e.target.value as RateControlMode })}>
+        {RATE_CONTROL_MODES.map((key) => <option key={key} value={key}>{key === "cqp" ? "CQP / CRF" : key.toUpperCase()}</option>)}
+      </select>
+    </label>
+    <div className="col-span-full grid grid-cols-1 grid-rows-3 gap-3 min-[901px]:grid-cols-2 min-[901px]:grid-rows-2">
+      {mode === "cqp" ? <NumberField key="quality" integer label="品質 (CRF / QP)" value={profile.crf_or_qp}
+        min={0} max={51} automatic={23} describedBy={rateHelp}
+        onClear={() => change({ crf_or_qp: undefined })} onCommit={(crf_or_qp) => change({ crf_or_qp })} /> : <>
+        <NumberField integer id={targetId} label="映像ビットレート (kbps)" value={target}
+          min={100} max={vbr ? 199999 : 200000} invalid={badTarget} describedBy={badTarget ? rateHelp : undefined}
+          onCommit={(video_bitrate_kbps) => change({ video_bitrate_kbps })} />
+        {vbr && <NumberField integer label="最大ビットレート (kbps)" value={peak}
+          min={target + 1} max={200000} automatic={autoPeak} disabled={svt} describedBy={rateHelp}
+          onClear={() => change({ max_bitrate_kbps: undefined })} onCommit={(max_bitrate_kbps) => change({ max_bitrate_kbps })} />}
+        <NumberField integer label="VBV バッファー (kbit)" value={profile.bufsize_kbps}
+          min={100} max={400000} automatic={2 * (vbr ? peak ?? autoPeak : target)}
+          disabled={toolbox || (svt && vbr)} describedBy={rateHelp}
+          onClear={() => change({ bufsize_kbps: undefined })} onCommit={(bufsize_kbps) => change({ bufsize_kbps })} />
+      </>}
+    </div>
+    <div id={rateHelp} aria-live="polite" className="col-span-full min-h-20 text-xs leading-4 text-muted min-[460px]:min-h-12">
+      {badTarget && <p className="text-rec">SVT-AV1 の映像ビットレートは 100000 kbps 以下にしてください。</p>}
+      空欄は自動設定です。{mode === "cqp" && "値が小さいほど高画質になります。"}{backend}
+    </div>
+    {audio === "aac" || audio === "opus" ? (
+      <NumberField integer label="音声ビットレート (kbps)" value={profile.audio_bitrate_kbps} min={16} max={2048}
+        onCommit={(audio_bitrate_kbps) => change({ audio_bitrate_kbps })} />
+    ) : <p className="self-end text-xs text-muted">音声ビットレートは自動で決まります。</p>}
+    <NumberField integer label="キーフレーム間隔 (秒)" value={profile.keyframe_interval_secs} min={1} max={10}
+      onCommit={(keyframe_interval_secs) => change({ keyframe_interval_secs })} />
+  </div>;
+}
+
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<(typeof sections)[number]>("出力");
   const immediateTab = tab === "診断・最適化" || tab === "スマホ操作" || tab === "外部連携";
@@ -81,30 +184,39 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const active = useStudio((s) => isOnAir(s.output));
   const capabilities = useStudio((s) => s.capabilities);
   const renderer = capabilities?.renderer;
-  const encodersFor = (codec: VideoCodec) => capabilities?.encodersByCodec?.[codec]
-    ?? (codec === "h264" ? capabilities?.availableEncoders : capabilities?.availableEncoders.filter((k) => k === "x264"));
   const size = `${config.width}x${config.height}`;
   const patch = (changes: Partial<OutputConfig>) => {
-    setConfig((current) => ({ ...current, ...changes }));
+    setConfig((current) => {
+      const next = { ...current, ...changes };
+      if (changes.rate_control !== undefined || changes.video_bitrate_kbps !== undefined) {
+        return { ...next, ...parseEncoder(next) };
+      }
+      return next;
+    });
     setError(null);
   };
   const changeFormat = (record_format: RecordFormat) => {
     const stem = config.record_path.replace(/\.[^./\\]+$/, "");
     patch({ record_format, record_path: stem ? `${stem}.${record_format}` : "" });
   };
-  const video = config.video_codec ?? "h264";
-  const audio = config.audio_codec ?? "aac";
-  const available = encodersFor(video);
+  const id = useId();
+  const recording = effectiveRecordingConfig(config);
+  const separate = !!config.recording_encoder;
   const incompatible = codecError(config);
-  const codecDescription = incompatible ? "codec-error" : "codec-hint";
-  const changeVideo = (video_codec: VideoCodec) => {
-    const options = encodersFor(video_codec);
-    const encoder = options && !options.includes(config.encoder) ? "auto" : config.encoder;
-    patch({ video_codec, encoder });
-  };
+  const codecId = incompatible ? id + "-codec-error" : undefined;
+  const [focusId, setFocusId] = useState<string>();
+  useLayoutEffect(() => {
+    if (tab === "出力" && focusId) {
+      document.getElementById(focusId)?.focus();
+      setFocusId(undefined);
+    }
+  }, [focusId, tab]);
   const save = async () => {
-    if (incompatible) {
+    const invalid = incompatible ? "-format" : exceedsSvtLimit(config) ? "-stream-target"
+      : separate && exceedsSvtLimit(recording) ? "-record-target" : undefined;
+    if (invalid) {
       setTab("出力");
+      setFocusId(id + invalid);
       setError(null);
       return;
     }
@@ -124,80 +236,65 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     }
   };
 
+  // A keyboard or assistive-technology click need not move focus. Allow
+  // the active field's blur commit to render before validating the draft.
+  const [saveRequested, setSaveRequested] = useState(false);
+  useLayoutEffect(() => {
+    if (!saveRequested) return;
+    setSaveRequested(false);
+    if (!active && !busy) void save();
+  }, [saveRequested]);
+
   return (
-    <Modal title="設定" onClose={() => !busy && onClose()}>
+    <Modal fixedControls title="設定" onClose={() => !busy && onClose()}>
       <div className="[&_.seg]:grid [&_.seg]:grid-cols-2 min-[460px]:[&_.seg]:grid-cols-4 [&_.seg]:gap-2 [&_.seg>button]:min-h-11 [&_.seg>button]:min-w-11"><Segmented label="設定カテゴリ" value={tab} onChange={setTab} focusFirst
         options={sections.map((value) => ({ value, label: value }))} /></div>
+      <div key={tab} className="my-1 min-h-0 flex-1 overflow-y-auto px-1 [scrollbar-gutter:stable]">
       {tab === "診断・最適化" ? <OptimizationPanel active={active} patch={patch} />
         : tab === "スマホ操作" ? <CompanionDeck />
         : tab === "外部連携" ? <><TextureSettings /><AccountLinks /><ObsWebsocketSettings /></> : <>
-      <fieldset disabled={active || busy} className="my-4 grid min-h-48 grid-cols-2 content-start gap-3">
+      <fieldset disabled={active || busy} aria-describedby={active ? "output-lock" : undefined} className="my-4 grid min-w-0 min-h-48 [&_.field]:pointer-coarse:min-h-11 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>
-          <label className="label">録画形式
-            <select className="field" value={config.record_format} aria-invalid={!!incompatible} aria-describedby={codecDescription}
-              onChange={(e) => changeFormat(e.target.value as RecordFormat)}>
-              {RECORD_FORMATS.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
-            </select>
-          </label>
-          <label className="label">録画先
-            <input className="field" value={config.record_path}
-              onChange={(e) => patch({ record_path: e.target.value })} />
-          </label>
-          <label className="label col-span-2 min-w-0">映像コーデック
-            <select className="field" value={video} aria-invalid={!!incompatible} aria-describedby={codecDescription}
-              onChange={(e) => changeVideo(e.target.value as VideoCodec)}>
-              {VIDEO_CODECS.map((key) => <option key={key} value={key}>{videoLabels[key]}</option>)}
-            </select>
-          </label>
-          <label className="label col-span-2 min-w-0">音声コーデック
-            <select className="field" value={audio} aria-invalid={!!incompatible} aria-describedby={codecDescription}
-              onChange={(e) => patch({ audio_codec: e.target.value as AudioCodec })}>
-              {AUDIO_CODECS.map((key) => <option key={key} value={key}>{audioLabels[key]}</option>)}
-            </select>
-          </label>
-          {incompatible && <p id="codec-error" role="alert" className="col-span-2 text-xs text-warn">{incompatible}</p>}
-          <p id="codec-hint" role="status" className="col-span-2 text-xs text-muted">
-            {config.record_format === "webm" && video === "h264" && audio === "aac"
-              ? "既定の設定では WebM 録画に VP9 と Opus、RTMP 配信に H.264 と AAC を使います。"
-              : "RTMP 配信には H.264 と AAC が必要です。MKV はすべての組み合わせに対応します。"}
-          </p>
-          <label className="label col-span-2">映像エンコーダー
-            <select className="field" value={config.encoder} disabled={!available || video === "vp9"}
-              onChange={(e) => patch({ encoder: e.target.value as VideoEncoderKind })}>
-              <option value="auto">{available ? "自動 (Auto)" : "検出中…"}</option>
-              {encoders.map((kind) => (
-                <option key={kind} value={kind} disabled={!available?.includes(kind)}>
-                  {kind === "x264" && video !== "h264" ? "ソフトウェア (CPU)" : kind.toUpperCase()}
-                </option>
-              ))}
-            </select>
-          </label>
-          {(video === "vp9" || (video === "av1" && config.encoder === "video_toolbox")) &&
-            <p className="col-span-2 text-xs text-muted">この設定では CPU で {video === "vp9" ? "VP9" : "AV1"} をエンコードします。</p>}
-          <label className="label col-span-2 min-w-0">エンコーダープリセット
-            <select className="field" value={config.encoder_preset} aria-describedby="preset-description"
-              onChange={(e) => patch({ encoder_preset: e.target.value })}>
-              {Object.entries(encoderPresets).map(([preset, description]) =>
-                <option key={preset} value={preset}>{preset} ｜ {description}</option>)}
-            </select>
-          </label>
-          <div id="preset-description" className="col-span-2 text-xs leading-relaxed">
-            <strong>{config.encoder_preset} ｜ {encoderPresets[config.encoder_preset]}</strong>
-            <p className="text-muted">遅延を抑えたいときは低負荷、細部を鮮明に残したいときは高画質を選びます。負荷が高すぎるとコマ落ちが発生します。</p>
-          </div>
-
-          <RecordingTracks output mask={config.record_audio_tracks}
-            onChange={(record_audio_tracks) => patch({ record_audio_tracks })} />
-          <NumberField label="映像ビットレート (kbps)" value={config.video_bitrate_kbps} min={100} max={200000}
-            onCommit={(v) => patch({ video_bitrate_kbps: Math.round(v) })} />
-          {audio === "aac" || audio === "opus" ? (
-            <NumberField label="音声ビットレート (kbps)" value={config.audio_bitrate_kbps} min={16} max={2048}
-              onCommit={(v) => patch({ audio_bitrate_kbps: Math.round(v) })} />
-          ) : <p className="self-end text-xs text-muted">音声ビットレートは自動で決まります。</p>}
-          <NumberField label="キーフレーム間隔 (秒)" value={config.keyframe_interval_secs} min={1} max={10}
-            onCommit={(v) => patch({ keyframe_interval_secs: Math.round(v) })} />
-          <p className="self-end text-xs text-muted">標準の録画先では日時をファイル名に使います。指定したファイルは上書きされます。</p>
+          <fieldset className="col-span-full min-w-0">
+            <legend className="mb-3 text-sm font-semibold">配信エンコード</legend>
+            <EncoderFields profile={config} change={patch} targetId={id + "-stream-target"}
+              advisory={codecError(config, config.rtmp_url ?? "")}
+              invalid={!separate && !!incompatible} codecId={separate ? undefined : codecId} />
+          </fieldset>
+          <fieldset className="col-span-full mt-3 grid min-w-0 grid-cols-1 gap-3 border-t border-line pt-3">
+            <legend className="pr-3 text-sm font-semibold">録画エンコード</legend>
+            <label className="label">録画形式
+              <select id={id + "-format"} className="field" value={config.record_format}
+                aria-invalid={!!incompatible} aria-describedby={codecId}
+                onChange={(e) => changeFormat(e.target.value as RecordFormat)}>
+                {RECORD_FORMATS.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
+              </select>
+            </label>
+            {incompatible && <p id={codecId} role="alert" aria-live="polite" className="text-xs text-warn">{incompatible}</p>}
+            <label className="label min-w-0">録画先
+              <input className="field" value={config.record_path} aria-describedby={id + "-path-help"}
+                onChange={(e) => patch({ record_path: e.target.value })} />
+            </label>
+            <p id={id + "-path-help"} className="text-xs text-muted">標準の録画先では日時をファイル名に使います。指定したファイルは上書きされます。</p>
+            <RecordingTracks output mask={config.record_audio_tracks}
+              onChange={(record_audio_tracks) => patch({ record_audio_tracks })} />
+            <label className="flex min-h-11 cursor-pointer items-center gap-2">
+              <input type="checkbox" checked={separate} aria-controls={id + "-editor"}
+                onChange={(e) => patch({ recording_encoder: e.target.checked ? parseEncoder(recording) : undefined })} />
+              録画エンコードを配信と分ける
+            </label>
+            {!separate && <p role="status" className="text-xs text-muted">
+              {recording.video_codec !== config.video_codec
+                ? "既定の設定では WebM 録画に VP9 と Opus、RTMP 配信に H.264 と AAC を使います。"
+                : "配信と同じ設定で録画します。MKV はすべての組み合わせに対応します。"}
+            </p>}
+            <div id={id + "-editor"} hidden={!separate} className="min-w-0">
+              {separate && <EncoderFields profile={recording} targetId={id + "-record-target"}
+                change={(changes) => patch({ recording_encoder: parseEncoder({ ...recording, ...changes }) })}
+                invalid={!!incompatible} codecId={codecId} />}
+            </div>
+          </fieldset>
         </>}
         {tab === "映像" && <>
           <label className="label">キャンバス解像度
@@ -252,10 +349,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       </fieldset>
       {active && <p id="output-lock" className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
       </>}
+      </div>
       {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3 [&>button]:min-h-11">
         <button className="btn" disabled={busy} onClick={onClose}>{immediateTab ? "閉じる" : "キャンセル"}</button>
-        {!immediateTab && <button className="btn btn-primary" disabled={active || busy} onClick={() => void save()}>
+        {!immediateTab && <button className="btn btn-primary" disabled={active || busy} onClick={(event) => {
+          event.currentTarget.focus();
+          setSaveRequested(true);
+        }}>
           {switching ? "切替中…" : busy ? "保存中…" : "設定を保存"}
         </button>}
       </div>

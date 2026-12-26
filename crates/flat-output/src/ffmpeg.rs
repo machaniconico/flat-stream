@@ -16,7 +16,9 @@ type RecordingId = (u64, u64);
 use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
 use crate::OutputError;
-use flat_core::{AudioCodec, OutputConfig, RecordFormat, VideoCodec, VideoEncoderKind};
+use flat_core::{
+    AudioCodec, OutputConfig, RateControlMode, RecordFormat, VideoCodec, VideoEncoderKind,
+};
 use VideoEncoderKind::*;
 
 use flat_render::Frame;
@@ -221,11 +223,12 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
         };
         if !available.contains(&kind) {
             return Err(OutputError::InvalidConfig(format!(
-                "FFmpeg encoder '{}' is unavailable for {video:?}",
-                video_encoder(video, kind)
+                "FFmpeg encoder '{}' is unavailable for {video:?} ({:?})",
+                video_encoder(video, kind),
+                config.rate_control
             )));
         }
-        if requested != Auto || usable(&config.ffmpeg_bin, kind, video)? {
+        if requested != Auto || usable(&config.ffmpeg_bin, kind, video, Some(config))? {
             return Ok(kind);
         }
         available.retain(|&k| k != kind);
@@ -234,11 +237,16 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
 
 pub fn usable_encoders(bin: &str) -> Vec<VideoEncoderKind> {
     let mut available = detect_available_encoders(bin);
-    available.retain(|&kind| usable(bin, kind, VideoCodec::H264).unwrap_or(false));
+    available.retain(|&kind| usable(bin, kind, VideoCodec::H264, None).unwrap_or(false));
     available
 }
 
-fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> Result<bool, OutputError> {
+fn usable(
+    bin: &str,
+    kind: VideoEncoderKind,
+    video: VideoCodec,
+    profile: Option<&FfmpegConfig>,
+) -> Result<bool, OutputError> {
     if kind == X264 {
         return Ok(true);
     }
@@ -260,7 +268,13 @@ fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> Result<bool, 
     if kind == Vaapi {
         probe.args(["-vf", "format=nv12,hwupload"]);
     }
-    probe.args(["-c:v", video_encoder(video, kind), "-f", "null", "-"]);
+    probe.args(["-c:v", video_encoder(video, kind)]);
+    if let Some(profile) = profile {
+        let mut candidate = profile.clone();
+        candidate.encoder = kind;
+        probe.args(candidate.video_rate_control_args()?);
+    }
+    probe.args(["-f", "null", "-"]);
     #[cfg(windows)]
     return match windows::probe(bin, &mut probe) {
         Ok(_) => Ok(true),
@@ -284,6 +298,11 @@ pub struct FfmpegConfig {
     pub sample_rate: u32,
     pub channels: u16,
     pub record_audio_tracks: u8,
+    pub rate_control: RateControlMode,
+    pub max_bitrate_kbps: Option<u32>,
+    pub bufsize_kbps: Option<u32>,
+    pub crf_or_qp: Option<u8>,
+    pub legacy_webm_codec_fallback: bool,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub encoder: VideoEncoderKind,
@@ -305,6 +324,11 @@ impl Default for FfmpegConfig {
             sample_rate: 48_000,
             channels: 2,
             record_audio_tracks: 1,
+            rate_control: RateControlMode::Cbr,
+            max_bitrate_kbps: None,
+            bufsize_kbps: None,
+            crf_or_qp: None,
+            legacy_webm_codec_fallback: true,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             encoder: X264,
@@ -337,6 +361,11 @@ impl FfmpegConfig {
             sample_rate: config.audio_sample_rate,
             channels: config.audio_channels,
             record_audio_tracks: (config.record_audio_tracks & 0x3f).max(1),
+            rate_control: config.rate_control,
+            max_bitrate_kbps: config.max_bitrate_kbps,
+            bufsize_kbps: config.bufsize_kbps,
+            crf_or_qp: config.crf_or_qp,
+            legacy_webm_codec_fallback: true,
             video_bitrate_kbps: config.video_bitrate_kbps,
             audio_bitrate_kbps: config.audio_bitrate_kbps,
             encoder: config.encoder,
@@ -353,7 +382,9 @@ impl FfmpegConfig {
     #[cfg(any(unix, windows))]
     fn recording_codecs(&self) -> (VideoCodec, AudioCodec) {
         match (self.record_format, self.video_codec, self.audio_codec) {
-            (RecordFormat::Webm, VideoCodec::H264, AudioCodec::Aac) => {
+            (RecordFormat::Webm, VideoCodec::H264, AudioCodec::Aac)
+                if self.legacy_webm_codec_fallback =>
+            {
                 (VideoCodec::Vp9, AudioCodec::Opus)
             }
             (_, video, audio) => (video, audio),
@@ -375,6 +406,130 @@ impl FfmpegConfig {
             RecordFormat::Flv,
             self.video_codec,
             self.audio_codec,
+        )
+    }
+
+    fn validate_rates(&self) -> Result<(), OutputError> {
+        let mode = self.rate_control;
+        let target = self.video_bitrate_kbps;
+        let invalid =
+            |field: &str| OutputError::InvalidConfig(format!("invalid {field} for {mode:?}"));
+        if !(100..=mode.target_limit()).contains(&target) {
+            return Err(invalid("video_bitrate_kbps"));
+        }
+        if self
+            .max_bitrate_kbps
+            .is_some_and(|p| !(mode.minimum_peak(target)..=200_000).contains(&p))
+        {
+            return Err(invalid("max_bitrate_kbps"));
+        }
+        if self
+            .bufsize_kbps
+            .is_some_and(|b| !(100..=400_000).contains(&b))
+        {
+            return Err(invalid("bufsize_kbps"));
+        }
+        if self.crf_or_qp.is_some_and(|q| q > 51) {
+            return Err(invalid("crf_or_qp"));
+        }
+        if self.encoder != Auto
+            && mode != RateControlMode::Cqp
+            && target > 100_000
+            && video_encoder(self.video_codec, self.encoder) == "libsvtav1"
+        {
+            return Err(OutputError::InvalidConfig(format!(
+                "libsvtav1 {mode:?} video_bitrate_kbps exceeds 100000"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn video_rate_control_args(&self) -> Result<Vec<String>, OutputError> {
+        use RateControlMode::*;
+        self.validate_rates()?;
+        if self.encoder == Auto {
+            return Err(OutputError::InvalidConfig(
+                "rate control requires a concrete encoder".into(),
+            ));
+        }
+        let name = video_encoder(self.video_codec, self.encoder);
+        let mode = self.rate_control;
+        let target = self.video_bitrate_kbps;
+        let mut args = Vec::new();
+        if mode != Cqp {
+            args.extend(["-b:v".into(), format!("{target}k")]);
+            // SVT's native VBR accepts an average target only.
+            if name != "libsvtav1" || mode != Vbr {
+                let peak = if mode == Cbr {
+                    target
+                } else {
+                    self.max_bitrate_kbps
+                        .unwrap_or((3 * target).div_ceil(2).min(200_000))
+                };
+                args.extend(["-maxrate".into(), format!("{peak}k")]);
+                if !name.ends_with("_videotoolbox") {
+                    let mut buffer = self.bufsize_kbps.unwrap_or(2 * peak);
+                    if name == "libsvtav1" {
+                        buffer = buffer.clamp(target.div_ceil(50), 10 * target);
+                    }
+                    args.extend(["-bufsize".into(), format!("{buffer}k")]);
+                }
+            }
+        }
+
+        let quality = u32::from(self.crf_or_qp.unwrap_or(23));
+        // AV1 hardware uses a 0..255 qindex. Software AV1 still uses CRF.
+        let index = if name.starts_with("av1_") {
+            quality * 5
+        } else {
+            quality
+        };
+        let q = index.to_string();
+        let positive = index.max(1).to_string();
+        let tail: &[&str] = match (name, mode) {
+            ("libx264", Cbr) if self.record_format == RecordFormat::Mp4 => {
+                &["-x264-params", "filler=1"]
+            }
+            ("libx264", Cbr) => &["-nal-hrd", "cbr"],
+            ("libx265", Cbr) => &["-x265-params", "strict-cbr=1:hrd=1"],
+            ("libsvtav1", Cbr) => &["-svtav1-params", "rc=2:pred-struct=1:mbr=0"],
+            ("libsvtav1", Vbr) => &["-svtav1-params", "rc=1"],
+            ("libvpx-vp9", Vbr) => &[],
+            ("libvpx-vp9", Cbr) => &["-minrate", &format!("{target}k")],
+            ("libx264" | "libsvtav1", Cqp) => &["-crf", &positive],
+            ("libx265" | "libvpx-vp9", Cqp) => &["-crf", &q],
+            _ => match (self.encoder, mode) {
+                (Nvenc, Cbr) => &["-rc", "cbr", "-cbr_padding", "1"],
+                (Nvenc, Vbr) => &["-rc", "vbr"],
+                (Nvenc, Cqp) => &["-rc", "constqp", "-qp", &q],
+                (Amf, Cbr) => &["-rc", "cbr", "-enforce_hrd", "1", "-filler_data", "1"],
+                (Amf, Vbr) => &["-rc", "vbr_peak"],
+                (Amf, Cqp) if name == "hevc_amf" => &["-rc", "cqp", "-qp_i", &q, "-qp_p", &q],
+                (Amf, Cqp) => &["-rc", "cqp", "-qp_i", &q, "-qp_p", &q, "-qp_b", &q],
+                (Qsv, Cqp) => &["-q:v", &positive],
+                (Vaapi, Cbr) => &["-rc_mode", "CBR"],
+                (Vaapi, Vbr) => &["-rc_mode", "VBR"],
+                (Vaapi, Cqp) => &["-rc_mode", "CQP", "-global_quality", &positive],
+                (VideoToolbox, Cbr) => &["-constant_bit_rate", "1"],
+                (VideoToolbox, Cqp) => &["-q:v", &(100 - 99 * quality / 51).to_string()],
+                _ => &[],
+            },
+        };
+        args.extend(tail.iter().map(|s| s.to_string()));
+        Ok(args)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn failure_detail(&self, target: &OutputTarget, stderr: &str) -> String {
+        // FFmpeg can repeat individual credentials outside the URL.
+        let reason = match target {
+            OutputTarget::File(_) => stderr.trim(),
+            _ => "Stream output failed",
+        };
+        format!(
+            "{} {:?}: {reason}",
+            video_encoder(self.video_codec, self.encoder),
+            self.rate_control
         )
     }
 
@@ -415,7 +570,8 @@ impl FfmpegConfig {
                 self.channels
             )));
         }
-        if self.video_bitrate_kbps == 0 || self.audio_bitrate_kbps == 0 {
+        self.validate_rates()?;
+        if self.audio_bitrate_kbps == 0 {
             return Err(OutputError::InvalidConfig(
                 "bitrates must be greater than zero".to_string(),
             ));
@@ -449,8 +605,8 @@ impl FfmpegConfig {
     }
 
     #[cfg(any(unix, windows))]
-    fn encoding_args(&self, inputs: &[(u8, String)]) -> Vec<String> {
-        let (video, audio) = self.recording_codecs();
+    fn encoding_args(&self, inputs: &[(u8, String)]) -> Result<Vec<String>, OutputError> {
+        let (video, audio) = (self.video_codec, self.audio_codec);
         let encoder = video_encoder(video, self.encoder);
         let mut args = self.video_input_args();
         for (_, pipe) in inputs {
@@ -492,8 +648,9 @@ impl FfmpegConfig {
             encoder.into(),
             "-g".into(),
             (self.fps * self.keyframe_interval_secs.clamp(1, 10)).to_string(),
-            "-b:v".to_string(),
-            format!("{}k", self.video_bitrate_kbps),
+        ]);
+        args.extend(self.video_rate_control_args()?);
+        args.extend([
             "-r".to_string(),
             self.fps.to_string(),
             "-c:a".to_string(),
@@ -576,8 +733,6 @@ impl FfmpegConfig {
                         "archive_master" => "p7",
                         _ => "p2",
                     },
-                    "-rc",
-                    "cbr",
                     "-pix_fmt",
                     "yuv420p",
                 ],
@@ -588,8 +743,6 @@ impl FfmpegConfig {
                         "medium" | "fast" => "balanced",
                         _ => "speed",
                     },
-                    "-rc",
-                    "cbr",
                     "-pix_fmt",
                     "nv12",
                 ],
@@ -605,9 +758,11 @@ impl FfmpegConfig {
                 Vaapi => &[
                     "-vf",
                     "format=nv12,hwupload",
-                    "-rc_mode",
-                    "CBR",
-                    "-quality",
+                    if video == VideoCodec::H264 {
+                        "-quality"
+                    } else {
+                        "-compression_level"
+                    },
                     match native {
                         "ultrafast" | "superfast" => "7",
                         "veryfast" | "faster" => "6",
@@ -626,7 +781,7 @@ impl FfmpegConfig {
             }
         };
         args.extend(flags.iter().map(|s| s.to_string()));
-        args
+        Ok(args)
     }
 }
 
@@ -828,6 +983,7 @@ impl FfmpegOutput {
             win_plan::validate_record_path(path.to_str().unwrap_or_default())?;
         }
         config.encoder = select_encoder(&config, &encoder_listing(&config.ffmpeg_bin)?)?;
+        config.validate_rates()?;
         let mut command = Command::new(&config.ffmpeg_bin);
         #[cfg(unix)]
         if config.encoder == Vaapi {
@@ -852,7 +1008,7 @@ impl FfmpegOutput {
             read_guards.push(guard);
         }
         command
-            .args(config.encoding_args(&inputs))
+            .args(config.encoding_args(&inputs)?)
             .args(&config.extra_output_args);
         if let Some(filter) = video_filter {
             let chain = if config.encoder == Vaapi {
@@ -1156,11 +1312,7 @@ impl FfmpegOutput {
         if !status.success() {
             return Err(OutputError::FfmpegFailed {
                 status: status.to_string(),
-                stderr: match self.target {
-                    OutputTarget::File(_) => stderr.trim().to_string(),
-                    // FFmpeg can repeat individual credentials outside the URL.
-                    _ => "Stream output failed".into(),
-                },
+                stderr: self.config.failure_detail(&self.target, &stderr),
             });
         }
         video?;
@@ -1351,12 +1503,44 @@ fn encoder_flags_and_gop() {
     config.keyframe_interval_secs = 3;
     for (kind, name) in ENCODERS {
         config.encoder = kind;
-        let args = config.encoding_args(&[(1, "pipe:3".into())]);
+        let args = config.encoding_args(&[(1, "pipe:3".into())]).unwrap();
         assert!(args.windows(2).any(|w| w == ["-c:v", name]));
         assert!(args.windows(2).any(|w| w == ["-g", "72"]));
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["-b:v", "6000k", "-maxrate", "6000k"]));
+        assert_eq!(
+            args.windows(2).any(|w| w == ["-bufsize", "12000k"]),
+            kind != VideoToolbox
+        );
         if kind == Vaapi {
+            assert_eq!(args.iter().filter(|a| *a == "-rc_mode").count(), 1);
             assert!(args.contains(&"format=nv12,hwupload".into()));
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn vaapi_effort_option_depends_on_codec() {
+    for (video_codec, effort) in [
+        (VideoCodec::H264, "-quality"),
+        (VideoCodec::H265, "-compression_level"),
+        (VideoCodec::Av1, "-compression_level"),
+    ] {
+        let config = FfmpegConfig {
+            encoder: Vaapi,
+            video_codec,
+            ..Default::default()
+        };
+        let args = config.encoding_args(&[]).unwrap();
+        assert!(args.windows(2).any(|pair| pair == [effort, "6"]));
+        assert_eq!(
+            args.iter()
+                .filter(|s| matches!(s.as_str(), "-quality" | "-compression_level"))
+                .count(),
+            1
+        );
     }
 }
 
@@ -1390,14 +1574,14 @@ fn auto_encoder_uses_x264_when_either_dimension_is_small() {
 fn record_mapping_preserves_single_and_labels_sparse_tracks() {
     let mut config = FfmpegConfig::new(320, 180, 24);
     let inputs = [(1, "pipe:3".into()), (6, "pipe:5".into())];
-    assert_eq!(config.encoding_args(&inputs[..1]).join(" "),
-        "-hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgba -s 320x180 -r 24 -i pipe:0 -probesize 32 -analyzeduration 1 -f f32le -ar 48000 -ac 2 -i pipe:3 -map 0:v:0 -map 1:a:0 -c:v libx264 -g 48 -b:v 6000k -r 24 -c:a aac -b:a 160k -ar 48000 -ac 2 -preset veryfast -pix_fmt yuv420p");
-    let mp4 = config.encoding_args(&inputs);
+    assert_eq!(config.encoding_args(&inputs[..1]).unwrap().join(" "),
+        "-hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgba -s 320x180 -r 24 -i pipe:0 -probesize 32 -analyzeduration 1 -f f32le -ar 48000 -ac 2 -i pipe:3 -map 0:v:0 -map 1:a:0 -c:v libx264 -g 48 -b:v 6000k -maxrate 6000k -bufsize 12000k -x264-params filler=1 -r 24 -c:a aac -b:a 160k -ar 48000 -ac 2 -preset veryfast -pix_fmt yuv420p");
+    let mp4 = config.encoding_args(&inputs).unwrap();
     assert!(mp4
         .windows(2)
         .any(|w| w == ["-metadata:s:a:1", "handler_name=Track 6"]));
     config.record_format = RecordFormat::Mkv;
-    let args = config.encoding_args(&inputs).join(" ");
+    let args = config.encoding_args(&inputs).unwrap().join(" ");
     assert!(args.contains("-i pipe:5 -map 0:v:0 -map 1:a:0 -metadata:s:a:0 title=Track 1 -map 2:a:0 -metadata:s:a:1 title=Track 6"));
 }
 
@@ -1437,7 +1621,12 @@ fn extended_encoder_flags() {
             let mut config = FfmpegConfig::new(3840, 2160, 60);
             config.encoder = encoder;
             config.preset = preset.into();
-            let args = config.encoding_args(&[(1, "pipe:3".into())]);
+            let args = config.encoding_args(&[(1, "pipe:3".into())]).unwrap();
+            assert!(args.windows(2).any(|w| w == ["-maxrate", "6000k"]));
+            assert_eq!(
+                args.windows(2).any(|w| w == ["-bufsize", "12000k"]),
+                encoder != VideoToolbox
+            );
             let expected = match encoder {
                 X264 => ["-preset", native],
                 Nvenc => ["-preset", p],
@@ -1564,7 +1753,8 @@ mod codec_tests {
                     ..Default::default()
                 };
                 let mut ff = FfmpegConfig::from_output_config(&config, "ffmpeg");
-                let args = ff.encoding_args(&[(1, "pipe:3".into())]).join(" ");
+                ff.encoder = X264;
+                let args = ff.encoding_args(&[(1, "pipe:3".into())]).unwrap().join(" ");
                 assert!(args.contains(&format!("-c:v {name} ")));
                 assert!(args.contains("-b:v 6000k"));
                 assert!(args.contains(&format!("-c:a {sound} ")));
@@ -1586,11 +1776,15 @@ mod codec_tests {
                     );
                     if ok {
                         ff.record_format = container;
-                        let args = ff.encoding_args(&[(1, "pipe:3".into())]).join(" ");
+                        let args = ff.encoding_args(&[(1, "pipe:3".into())]).unwrap().join(" ");
                         assert_eq!(
                             args.contains("-tag:v hvc1"),
                             container == Mp4 && video == H265
                         );
+                        if container == Mp4 && video == H264 {
+                            assert!(args.contains("-x264-params filler=1"));
+                            assert!(!args.contains("-nal-hrd cbr"));
+                        }
                         assert!(args.contains(&format!("-c:v {name} ")));
                         assert!(args.contains(&format!("-c:a {sound} ")));
                     }
