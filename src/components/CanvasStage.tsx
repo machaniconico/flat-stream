@@ -17,7 +17,11 @@ import { LayerContextMenu, layerMoveFlags, type MenuAnchor } from "./LayerContex
 type PreviewImage = { bitmap: HTMLImageElement; masked: boolean; zoom?: SmartZoomConfig | null };
 type PreviewImages = { landscape: PreviewImage | null; portrait: PreviewImage | null };
 
-/** Tauri: render_preview_frame を直列に呼ぶ。送出中だけ PROGRAM を最大 60fps で取得する */
+export function previewFrameDelay(elapsed: number): number {
+  return Number.isFinite(elapsed) ? Math.max(4, 1000 / 60 - Math.max(0, elapsed)) : 4;
+}
+
+/** Tauri: PREVIEW と PROGRAM はそれぞれフレーム取得を直列に行い、最大 60fps を目指す */
 function useTauriPreview(images: React.RefObject<PreviewImages>, program = false) {
   const [state, setState] = useState<{ fps: number; error: string | null }>({ fps: 0, error: null });
   const api = useStudio((s) => s.api);
@@ -45,11 +49,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, program = false
         stamps.push(now);
         while (stamps[0]! < now - 1000) stamps.shift();
         setState((s) => (s.fps === stamps.length && !s.error ? s : { fps: stamps.length, error: null }));
-        const elapsed = now - started;
-        const delay = program && useStudio.getState().studioMode.transitioning
-          ? Math.max(0, 1000 / 60 - elapsed)
-          : Math.max(33, elapsed);
-        timer = setTimeout(() => void tick(), delay);
+        timer = setTimeout(() => void tick(), previewFrameDelay(now - started));
       } catch (error) {
         if (stopped) return;
         setState({ fps: 0, error: String(error) });
@@ -172,7 +172,7 @@ function CanvasView({
     const paint = (now: number) => {
       frame = requestAnimationFrame(paint);
       const state = useStudio.getState();
-      if (!(program && state.programTransition) && now - last < 1000 / 31) return;
+      if (state.api.backend !== "tauri" && !(program && state.programTransition) && now - last < 1000 / 31) return;
       last = now;
       const shown = program ? programSlide(state, now) : displaySlide(state, performance.now());
       if (!shown) {

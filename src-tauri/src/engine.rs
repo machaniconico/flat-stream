@@ -38,6 +38,25 @@ pub type StudioResult<T> = Result<T, String>;
 
 const SUBTITLE_HISTORY_CAPACITY: usize = 200;
 const SUBTITLE_DISPLAY_MS: u64 = 3500;
+const PREVIEW_MAX_EDGE: u32 = 960;
+
+fn preview_render_size(size: (u32, u32)) -> (u32, u32) {
+    let (width, height) = size;
+    let long = width.max(height);
+    let short = width.min(height);
+    if long <= PREVIEW_MAX_EDGE || short == 0 {
+        return size;
+    }
+
+    // Round in two-pixel units so the scaled edge stays even.
+    let half_short = f64::from(short) * f64::from(PREVIEW_MAX_EDGE) / (2.0 * f64::from(long));
+    let scaled_short = 2 * (half_short.round() as u32).max(1);
+    if width >= height {
+        (PREVIEW_MAX_EDGE, scaled_short)
+    } else {
+        (scaled_short, PREVIEW_MAX_EDGE)
+    }
+}
 
 pub struct StudioEngine {
     // Keep discovery off the scene lock. Capabilities reuse the latest picker scan.
@@ -600,11 +619,19 @@ impl StudioEngine {
     pub fn render_monitor(&self, vertical: bool, program: bool) -> StudioResult<PreviewFrame> {
         let ((frame, interpolating), privacy_masked, zoom_override) = {
             let mut scene = lock(&self.scene);
-            let size = scene.canvas(vertical);
+            let full_size = scene.canvas(vertical);
             let rendered = if program {
-                scene.render_program(size)?
+                scene.render_program(full_size)?
             } else {
-                scene.render(size)?
+                let render_size = preview_render_size(full_size);
+                if render_size == full_size {
+                    scene.render(full_size)?
+                } else {
+                    let effect_scale = (render_size.0 as f32 / full_size.0 as f32)
+                        .min(render_size.1 as f32 / full_size.1 as f32);
+                    let sample = scene.sample_slide();
+                    scene.render_transition(render_size, sample, false, effect_scale)?
+                }
             };
             (
                 rendered,
@@ -612,7 +639,7 @@ impl StudioEngine {
                 scene.os_smart_zoom_override.filter(|_| scene.project.smart_zoom.enabled),
             )
         };
-        let jpeg = frame.encode_jpeg(80).map_err(err)?;
+        let jpeg = frame.encode_jpeg(if program { 80 } else { 75 }).map_err(err)?;
         Ok(PreviewFrame {
             data_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg)),
             width: frame.width,
@@ -1174,34 +1201,38 @@ impl StudioState {
 
     pub(crate) fn render(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
         let sample = self.sample_slide();
-        self.render_transition(size, sample, false)
+        self.render_transition(size, sample, false, 1.0)
     }
 
     pub(crate) fn render_program(&mut self, size: (u32, u32)) -> StudioResult<(Frame, bool)> {
         if !self.studio_mode {
             let sample = self.sample_slide();
-            return self.render_transition(size, sample, true);
+            return self.render_transition(size, sample, true, 1.0);
         }
         let sample = self.sample_program();
-        self.render_transition(size, sample, true)
+        self.render_transition(size, sample, true, 1.0)
     }
 
     fn render_transition(
-        &mut self, size: (u32, u32), sample: (Slide, bool), program: bool,
+        &mut self,
+        size: (u32, u32),
+        sample: (Slide, bool),
+        program: bool,
+        effect_scale: f32,
     ) -> StudioResult<(Frame, bool)> {
         let target_timing = self.selected_slide().map(|slide| slide.transition);
         let slot = if self.studio_mode && program { &mut self.program_transition } else { &mut self.transition };
         let Some(t) = slot.as_mut() else {
-            return self.render_sample(size, sample, !program, false);
+            return self.render_sample(size, sample, !program, false, effect_scale);
         };
         let timing = t.timing.or(target_timing).unwrap_or_default();
         if timing.kind.is_default() {
-            return self.render_sample(size, sample, !program, false);
+            return self.render_sample(size, sample, !program, false, effect_scale);
         }
         let progress = timing.progress(t.started.elapsed().as_millis() as u64);
         let from = t.from.clone();
-        let (from, _) = self.render_sample(size, (from, true), !program, true)?;
-        let (to, _) = self.render_sample(size, sample, !program, false)?;
+        let (from, _) = self.render_sample(size, (from, true), !program, true, effect_scale)?;
+        let (to, _) = self.render_sample(size, sample, !program, false, effect_scale)?;
         Ok((flat_render::composite_transition(
             &from, &to, progress, timing.kind, timing.fade_color.unwrap_or_default(),
         ), true))
@@ -1213,6 +1244,7 @@ impl StudioState {
         (mut slide, interpolating): (Slide, bool),
         monitor_preview: bool,
         outgoing: bool,
+        effect_scale: f32,
     ) -> StudioResult<(Frame, bool)> {
         let preview = self.studio_mode && monitor_preview;
         self.add_overlays(&mut slide);
@@ -1297,6 +1329,7 @@ impl StudioState {
             }
         }
         let project = &self.project;
+        let canvas = (project.canvas_width, project.canvas_height);
         let sample = (monitor_preview && project.comments.is_empty() && slide.layers.iter().any(|l|
             matches!(l.kind, LayerKind::Widget { widget_kind: flat_core::WidgetKind::ChatAlert, .. })
         )).then(|| CommentItem::new("", "視聴者（見本）", "配信楽しみにしています！"));
@@ -1304,7 +1337,7 @@ impl StudioState {
             .renderer
             .render_with_widgets(
                 &slide,
-                (project.canvas_width, project.canvas_height),
+                canvas,
                 size,
                 project.dual_canvas.auto_reframe,
                 &frames,
@@ -1321,11 +1354,17 @@ impl StudioState {
             if elapsed >= u64::from(cfg.fade_ms) {
                 self.keystroke = None;
             } else {
-                flat_render::draw_keystroke_hud_at(&mut frame, text, cfg, elapsed);
+                flat_render::renderer::draw_scaled_keystroke_hud_at(
+                    &mut frame, text, cfg, elapsed, effect_scale,
+                );
             }
         }
         if self.os_privacy_masked && project.privacy_guard.enabled {
-            flat_render::apply_privacy_blur(&mut frame, project.privacy_guard.blur_strength.into());
+            flat_render::renderer::apply_scaled_privacy_blur(
+                &mut frame,
+                project.privacy_guard.blur_strength.into(),
+                effect_scale,
+            );
         }
         Ok((frame, interpolating))
     }

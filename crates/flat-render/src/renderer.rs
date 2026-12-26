@@ -1182,10 +1182,15 @@ fn external_frames_override_media_and_browser_cards() {
 /// Two sliding sums keep the work per pixel independent of the blur radius.
 /// Clip the kernel at the edges so a corner pixel is never repeated.
 pub fn apply_privacy_blur(frame: &mut Frame, strength: u32) {
+    apply_scaled_privacy_blur(frame, strength, 1.0);
+}
+
+pub fn apply_scaled_privacy_blur(frame: &mut Frame, strength: u32, effect_scale: f32) {
     if !frame.is_valid() {
         return;
     }
-    let radius = strength.clamp(4, 48) as usize;
+    let radius = ((strength.clamp(4, 48) as f32 * effect_scale).round() as u32)
+        .clamp(1, frame.width.max(frame.height)) as usize;
     let (w, h) = (frame.width as usize, frame.height as usize);
     let mut horizontal = vec![[0u8; 4]; w * h];
     for (row, out) in frame.data.chunks_exact(w * 4).zip(horizontal.chunks_exact_mut(w)) {
@@ -1290,6 +1295,16 @@ pub fn draw_keystroke_hud_at(
     cfg: &flat_core::KeystrokeOverlayConfig,
     elapsed_ms: u64,
 ) {
+    draw_scaled_keystroke_hud_at(frame, text, cfg, elapsed_ms, 1.0);
+}
+
+pub fn draw_scaled_keystroke_hud_at(
+    frame: &mut Frame,
+    text: &str,
+    cfg: &flat_core::KeystrokeOverlayConfig,
+    elapsed_ms: u64,
+    effect_scale: f32,
+) {
     let duration = u64::from(cfg.fade_ms.clamp(500, 5000));
     if !cfg.enabled || elapsed_ms >= duration || !frame.is_valid() {
         return;
@@ -1304,31 +1319,45 @@ pub fn draw_keystroke_hud_at(
         return;
     }
     let opacity = ((duration - elapsed_ms) as f32 * 3.0 / duration as f32).min(1.0);
+    // Scale the bitmap glyphs and their layout together in rendered pixels.
+    let effect_scale = effect_scale.clamp(0.0, frame.width.max(frame.height) as f32);
+    let scaled_px = |px| (px as f32 * effect_scale).round() as u32;
+    let inset = scaled_px(12);
+    let padding_x = scaled_px(12);
+    let padding_y = scaled_px(8);
+    let glyph_scale = u32::from(cfg.font_size.clamp(14, 48)).div_ceil(8);
     let scale = fit_text_scale(
         &text,
-        frame.width.saturating_sub(48),
-        u32::from(cfg.font_size.clamp(14, 48)).div_ceil(8),
+        frame.width.saturating_sub(2 * (inset + padding_x)),
+        scaled_px(glyph_scale).min(frame.width),
     );
     let (tw, th) = frame.text_size(&text, scale);
-    let width = tw + 24;
-    let height = th + 16;
+    let width = tw + 2 * padding_x;
+    let height = th + 2 * padding_y;
     let space = frame.width.saturating_sub(width);
     let x = match cfg.position.as_str() {
-        "bottom_left" => 12.min(space / 2),
-        "bottom_right" => space - 12.min(space / 2),
+        "bottom_left" => inset.min(space / 2),
+        "bottom_right" => space - inset.min(space / 2),
         _ => space / 2,
     };
-    let y = frame.height.saturating_sub(height + 12);
+    let y = frame.height.saturating_sub(height + inset);
     frame.fill_rounded_rect(
         x as f32,
         y as f32,
         width as f32,
         height as f32,
-        9.0,
+        9.0 * effect_scale,
         [16, 20, 28, 220],
         opacity,
     );
-    frame.draw_text(&text, x as i32 + 12, y as i32 + 8, scale, [255; 4], opacity);
+    frame.draw_text(
+        &text,
+        (x + padding_x) as i32,
+        (y + padding_y) as i32,
+        scale,
+        [255; 4],
+        opacity,
+    );
 }
 
 #[test]

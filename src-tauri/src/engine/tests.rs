@@ -139,6 +139,45 @@ fn magic_move_preview_interpolates_and_finishes() {
 }
 
 #[test]
+fn preview_render_size_caps_the_long_edge_and_rounds_the_short_edge() {
+    for (size, expected) in [
+        ((1920, 1080), (960, 540)),
+        ((1080, 1920), (540, 960)),
+        ((320, 180), (320, 180)),
+        ((180, 320), (180, 320)),
+        ((960, 540), (960, 540)),
+        ((959, 539), (959, 539)),
+        ((1920, 1083), (960, 542)),
+        ((1085, 1920), (542, 960)),
+        ((u32::MAX, 1), (960, 2)),
+        ((1, u32::MAX), (2, 960)),
+        ((1920, 0), (1920, 0)),
+        ((0, 1920), (0, 1920)),
+    ] {
+        assert_eq!(preview_render_size(size), expected, "{size:?}");
+    }
+}
+
+#[test]
+fn fullhd_project_renders_a_smaller_preview_and_keeps_fullhd_output() {
+    let engine = StudioEngine::new();
+    let preview = engine.render_preview_frame(false).unwrap();
+    assert_eq!((preview.width, preview.height), (960, 540));
+    let image = decode_preview(&preview);
+    assert_eq!((image.width(), image.height()), (960, 540));
+
+    engine.set_studio_mode(true);
+    let program = engine.render_monitor(false, true).unwrap();
+    assert_eq!((program.width, program.height), (1920, 1080));
+
+    let project = engine.get_project();
+    let canvas = project.dual_canvas.landscape;
+    assert_eq!((canvas.width, canvas.height), (1920, 1080));
+    let output = OutputPipeline::config(&project.output).unwrap();
+    assert_eq!((output.width, output.height), (1920, 1080));
+}
+
+#[test]
 fn preview_encodes_both_canvas_sizes_and_live_capture() {
     let engine = StudioEngine::new();
     small_preview(&engine);
@@ -628,7 +667,12 @@ fn simulated_monitor_masks_program_and_stop_restores_pixels() {
     slide.background = "#ffffff".into();
     engine.replace_slides(vec![slide], "test").unwrap();
     engine.set_studio_mode(true);
-    lock(&engine.scene).project.privacy_guard.enabled = true;
+    {
+        let mut scene = lock(&engine.scene);
+        scene.project.canvas_width = 64;
+        scene.project.canvas_height = 36;
+        scene.project.privacy_guard.enabled = true;
+    }
     let render = || lock(&engine.scene).render_program((64, 36)).unwrap().0;
     let original = render();
     let mut monitor = lock(&engine.os_monitor);
@@ -644,6 +688,74 @@ fn simulated_monitor_masks_program_and_stop_restores_pixels() {
     assert_eq!(render(), expected);
     assert!(!monitor.stop().running);
     assert_eq!(render(), original);
+}
+
+fn effect_test_engine() -> StudioEngine {
+    let engine = StudioEngine::with_capture_devices(Default::default());
+    let mut slide = Slide::new("test", "Test").with_layers(vec![Layer::new(
+        "white",
+        "White",
+        LayerKind::ColorCard { color: "#ffffff".into() },
+    )
+    .with_transform(Transform::new(960.0, 0.0, 960.0, 1080.0))]);
+    slide.background = "#000000".into();
+    engine.replace_slides(vec![slide], "test").unwrap();
+    {
+        let mut scene = lock(&engine.scene);
+        scene.project.privacy_guard.enabled = true;
+        scene.project.privacy_guard.blur_strength = 4;
+        scene.project.keystroke_overlay.enabled = true;
+        scene.project.keystroke_overlay.font_size = 14;
+        scene.project.keystroke_overlay.position = "bottom_left".into();
+        scene.project.keystroke_overlay.fade_ms = 5000;
+    }
+    engine
+}
+
+#[test]
+fn fullhd_preview_halves_privacy_blur_and_keystroke_glyphs() {
+    let engine = effect_test_engine();
+    let expected = {
+        let mut scene = lock(&engine.scene);
+        assert_eq!(scene.canvas(false), (1920, 1080));
+        let mut frame = scene.render((960, 540)).unwrap().0;
+        flat_render::renderer::draw_scaled_keystroke_hud_at(
+            &mut frame,
+            "A",
+            &scene.project.keystroke_overlay,
+            0,
+            0.5,
+        );
+        flat_render::renderer::apply_scaled_privacy_blur(&mut frame, 4, 0.5);
+        scene.os_privacy_masked = true;
+        scene.keystroke = Some(("A".into(), Instant::now()));
+        frame
+    };
+    let preview = engine.render_preview_frame(false).unwrap();
+    assert_eq!((preview.width, preview.height), (960, 540));
+    let encoded = STANDARD.encode(expected.encode_jpeg(75).unwrap());
+    assert!(preview.data_url == format!("data:image/jpeg;base64,{encoded}"));
+}
+
+#[test]
+fn direct_and_program_renders_keep_full_size_effects_at_720p() {
+    let engine = effect_test_engine();
+    let mut scene = lock(&engine.scene);
+    let size = (1280, 720);
+    let mut expected = scene.render(size).unwrap().0;
+    flat_render::renderer::draw_keystroke_hud(&mut expected, "A", &scene.project.keystroke_overlay);
+    flat_render::apply_privacy_blur(&mut expected, 4);
+    scene.os_privacy_masked = true;
+    for program in [false, true] {
+        scene.keystroke = Some(("A".into(), Instant::now()));
+        let (frame, _) = if program {
+            scene.render_program(size)
+        } else {
+            scene.render(size)
+        }
+        .unwrap();
+        assert!(frame == expected, "program={program}");
+    }
 }
 
 fn guest_engine() -> StudioEngine {
