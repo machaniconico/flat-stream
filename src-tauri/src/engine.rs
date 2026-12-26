@@ -1150,9 +1150,7 @@ impl StudioEngine {
         scene.require_idle()?;
         config.sanitize();
         OutputPipeline::config(&config)?;
-        flat_output::FfmpegConfig::from_output_config(&config.effective_recording_config(), "ffmpeg")
-            .validate()
-            .map_err(err)?;
+        OutputPipeline::config(&config.effective_recording_config())?;
         config.record_enabled = false;
         config.stream_enabled = false;
         let sources = scene.project.audio_sources.clone();

@@ -1,3 +1,6 @@
+import { ChevronDown } from "lucide-react";
+import { sparseQuality } from "../lib/presets";
+import type { H264Profile, NvencMultipass } from "../lib/types";
 import { AccountLinks } from "./AccountLinks";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { CompanionDeck } from "./CompanionDeck";
@@ -6,7 +9,7 @@ import { encoderPresets } from "../lib/encoderPresets";
 import { localSettings, validPort, textureName, textureSettings, validTextureName } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
-import { audioLabels, codecError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, videoLabels } from "../lib/codecs";
+import { audioLabels, codecError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, qualityControls, videoLabels } from "../lib/codecs";
 import { parseEncoder, parseOutput } from "../lib/projectJson";
 import { RATE_CONTROL_MODES, type RateControlMode, type RecordingEncoderConfig, type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
@@ -25,11 +28,16 @@ function setOutputConfig(config: OutputConfig, auto?: boolean) {
   const { project: { dual_canvas, output }, saveSettings } = useStudio.getState();
   const { width, height, fps } = config;
   const resized = width !== output.width || height !== output.height;
-  return saveSettings(parseOutput({ ...config }), {
+  const fpsChanged = fps !== output.fps;
+  const next = parseOutput({ ...config });
+  if (!resized && !fpsChanged && (auto === undefined || auto === dual_canvas.auto_reframe)) {
+    return saveSettings(next);
+  }
+  return saveSettings(next, {
     ...dual_canvas,
     auto_reframe: auto ?? dual_canvas.auto_reframe,
-    landscape: { ...dual_canvas.landscape, ...(resized && { width, height }), fps },
-    portrait: { ...dual_canvas.portrait, ...(resized && { width: height, height: width }), fps },
+    landscape: { ...dual_canvas.landscape, ...(resized && { width, height }), ...(fpsChanged && { fps }) },
+    portrait: { ...dual_canvas.portrait, ...(resized && { width: height, height: width }), ...(fpsChanged && { fps }) },
   });
 }
 
@@ -65,6 +73,131 @@ function TextureSettings() {
         : temporary ? "保存できなかったため、このセッションでのみ有効です。" : "次回の共有開始時に使用します。"}
     </p>
   </section>;
+}
+
+const sizes = Object.keys(resolutions);
+const portraitSizes = sizes.map((size) => size.split("x").reverse().join("x"));
+const sizeLabels = ["720p", "1080p", "1440p", "4K"];
+const qualityFields = ["h264_profile", "b_frames", "nvenc_multipass", "nvenc_lookahead",
+  "nvenc_spatial_aq", "nvenc_temporal_aq", "color_metadata"] as const;
+
+function QualityFields({ profile, change, scope, prefix, open, toggle, inherited, invalidId }: {
+  profile: OutputConfig;
+  change: (patch: RecordingEncoderConfig) => void;
+  scope: "stream" | "record";
+  prefix: string;
+  open: boolean;
+  toggle: () => void;
+  inherited?: string;
+  invalidId?: string;
+}) {
+  const id = prefix + "-" + scope + "-";
+  const trigger = useRef<HTMLButtonElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (focused.current && !focused.current.isConnected) {
+      focused.current = null;
+      if (document.activeElement === document.body) trigger.current?.focus({ preventScroll: true });
+    }
+  });
+  const { codec, latency, baseline, bFrames, nvenc, cqp } = qualityControls(profile);
+  const locked = !!inherited;
+  const toolbox = profile.encoder === "video_toolbox";
+  const forced = latency || baseline;
+  const count = forced ? 0 : toolbox && profile.b_frames !== 0 ? "" : profile.b_frames ?? "";
+  const size = profile.output_width == null ? "" : `${profile.output_width}x${profile.output_height}`;
+  const attrs = (key: string, help?: string, disabled = false) => {
+    const invalid = invalidId === id + key;
+    return {
+      id: id + key, disabled: locked || disabled,
+      "aria-invalid": invalid,
+      "aria-describedby": [inherited, help && id + help, invalid && prefix + "-error"].filter(Boolean).join(" ") || undefined,
+    };
+  };
+  const lookahead = attrs("nvenc_lookahead", "nvenc-help", cqp || latency);
+  return <div className="grid min-w-0 grid-cols-1 gap-2 wrap-anywhere [&_label]:min-w-0 [&_.field:disabled]:opacity-60">
+    <label className="label" htmlFor={id + "size"}>出力解像度
+      <select className="field num" {...attrs("size", "size-help")} value={size}
+        onChange={(event) => {
+          const [output_width, output_height] = event.target.value ? event.target.value.split("x").map(Number) : [];
+          change({ output_width, output_height });
+        }}>
+        <option value="">キャンバスに合わせる</option>
+        {[sizes, portraitSizes].map((group, i) => <optgroup key={i} label={i ? "縦向き" : "横向き"}>
+          {group.map((value, j) => <option key={value} value={value}>{sizeLabels[j]}（{value.replace("x", " × ")}）</option>)}
+        </optgroup>)}
+        {size && !sizes.includes(size) && !portraitSizes.includes(size) &&
+          <option value={size}>{size.replace("x", " × ")}</option>}
+      </select>
+    </label>
+    <p id={id + "size-help"} className="text-xs leading-relaxed text-muted">
+      キャンバス（{profile.width} × {profile.height}）を保ち、出力だけを正方形ピクセルで拡大・縮小します。
+      縦横比が違うと映像が伸び縮みします。
+      {scope === "stream" && "マルチ配信では配信先のキャンバスの向きに合わせて長辺と短辺を配置します。"}
+    </p>
+    <button type="button" ref={trigger} aria-expanded={open} aria-controls={id + "panel"}
+      className="btn min-h-11 min-w-0 justify-between whitespace-normal text-left transition-none active:transform-none"
+      onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); toggle(); }}>
+      詳細画質・互換性設定
+      <ChevronDown size={16} aria-hidden="true" className={open ? "rotate-180" : ""} />
+    </button>
+    <div id={id + "panel"} hidden={!open} onFocus={(event) => { focused.current = event.target; }}>
+      {open && <div className="grid min-w-0 grid-cols-1 gap-3 py-1">
+        {codec === "h264" && <label className="label" htmlFor={id + "h264_profile"}>H.264 プロファイル
+          <select className="field" {...attrs("h264_profile")} value={profile.h264_profile ?? ""}
+            onChange={(e) => change({ h264_profile: e.target.value as H264Profile || undefined })}>
+            <option value="">自動</option>
+            <option value="high">High</option><option value="main">Main</option><option value="baseline">Baseline</option>
+          </select>
+        </label>}
+        {bFrames && <div>
+          <label className="label" htmlFor={id + "b_frames"}>最大 B フレーム数
+            <select className="field" {...attrs("b_frames", "b-help", forced)} value={count}
+              onChange={(e) => change({ b_frames: e.target.value ? Number(e.target.value) : undefined })}>
+              <option value="">自動</option>
+              {(toolbox ? [0] : [0, 1, 2, 3]).map((n) => <option key={n}>{n}</option>)}
+            </select>
+          </label>
+          <p id={id + "b-help"} className="mt-1 text-xs text-muted">
+            {forced ? "Baseline または低遅延プリセットでは 0 に固定されます。" : "自動ではエンコーダーが決定します。"}
+            {toolbox && "VideoToolbox では自動と 0 のみ選べます。"}
+            {codec === "av1" && profile.encoder === "auto" && "AV1 では対応するハードウェアエンコーダーに限り適用されます。"}
+          </p>
+        </div>}
+        {nvenc && <>
+          <label className="label" htmlFor={id + "nvenc_multipass"}>NVENC マルチパス
+            <select className="field" {...attrs("nvenc_multipass", "nvenc-help", cqp || latency)}
+              value={profile.nvenc_multipass ?? ""}
+              onChange={(e) => change({ nvenc_multipass: e.target.value as NvencMultipass || undefined })}>
+              <option value="">自動</option><option value="disabled">無効</option>
+              <option value="qres">1/4 解像度</option><option value="fullres">フル解像度</option>
+            </select>
+          </label>
+          <NumberField integer label="NVENC 先読み (フレーム)" id={lookahead.id} min={0} max={32}
+            describedBy={lookahead["aria-describedby"]} invalid={lookahead["aria-invalid"]} disabled={lookahead.disabled}
+            value={profile.nvenc_lookahead} onClear={() => change({ nvenc_lookahead: undefined })}
+            onCommit={(nvenc_lookahead) => change({ nvenc_lookahead })} />
+          {(["nvenc_spatial_aq", "nvenc_temporal_aq"] as const).map((key) =>
+            <label key={key} htmlFor={id + key} className="flex min-h-11 items-center gap-2 has-disabled:text-muted">
+              <input type="checkbox" {...attrs(key, "nvenc-help", cqp || (latency && key === "nvenc_temporal_aq"))}
+                checked={profile[key] ?? false} onChange={(e) => change({ [key]: e.target.checked })} />
+              {key === "nvenc_spatial_aq" ? "NVENC 空間 AQ" : "NVENC 時間 AQ"}
+            </label>)}
+          <p id={id + "nvenc-help"} className="text-xs leading-relaxed text-muted">
+            {profile.encoder === "auto" && "自動選択で NVENC が使われる場合に適用されます。"}
+            {cqp ? "CQP では NVENC の画質設定は無効です。" : latency
+              ? "低遅延プリセットでは空間 AQ のみ使えます。" : "先読みは 0〜32 フレームで、空欄は自動です。"}
+          </p>
+        </>}
+        <label className="label" htmlFor={id + "color_metadata"}>色メタデータ
+          <select className="field" {...attrs("color_metadata")} value={profile.color_metadata ?? "auto"}
+            onChange={(e) => change({ color_metadata: e.target.value === "bt709" ? "bt709" : undefined })}>
+            <option value="auto">自動</option><option value="bt709">BT.709（リミテッド）</option>
+          </select>
+        </label>
+      </div>}
+    </div>
+  </div>;
 }
 
 function EncoderFields({ profile, change, targetId, codecId, invalid, advisory }: {
@@ -175,6 +308,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [initialBindings] = useState(loadHotkeys);
   const [bindings, setBindings] = useState(initialBindings);
   const [config, setConfig] = useState(() => useStudio.getState().project.output);
+  const [streamOpen, setStreamOpen] = useState(false);
+  const [recordOpen, setRecordOpen] = useState(false);
+  const [invalidId, setInvalidId] = useState<string>();
   const [auto, setAuto] = useState(() => useStudio.getState().project.dual_canvas.auto_reframe);
   const [error, setError] = useState<string | null>(null);
   const switching = useStudio((s) => s.pending.renderer);
@@ -187,13 +323,22 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const size = `${config.width}x${config.height}`;
   const patch = (changes: Partial<OutputConfig>) => {
     setConfig((current) => {
-      const next = { ...current, ...changes };
+      const next = sparseQuality({ ...current, ...changes });
+      if (!next.recording_encoder) delete next.recording_encoder;
       if (changes.rate_control !== undefined || changes.video_bitrate_kbps !== undefined) {
         return { ...next, ...parseEncoder(next) };
       }
       return next;
     });
     setError(null);
+    setInvalidId(undefined);
+  };
+  const changeRecording = (changes: RecordingEncoderConfig) => {
+    setConfig((current) => ({
+      ...current, recording_encoder: parseEncoder({ ...effectiveRecordingConfig(current), ...changes }),
+    }));
+    setError(null);
+    setInvalidId(undefined);
   };
   const changeFormat = (record_format: RecordFormat) => {
     const stem = config.record_path.replace(/\.[^./\\]+$/, "");
@@ -206,11 +351,19 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const codecId = incompatible ? id + "-codec-error" : undefined;
   const [focusId, setFocusId] = useState<string>();
   useLayoutEffect(() => {
-    if (tab === "出力" && focusId) {
+    if (focusId) {
       document.getElementById(focusId)?.focus();
       setFocusId(undefined);
     }
   }, [focusId, tab]);
+  const reportError = (message: string, field?: string) => {
+    setError(message);
+    setInvalidId(field);
+    if (field) {
+      setTab(field === id + "-canvas" ? "映像" : "出力");
+      setFocusId(field);
+    }
+  };
   const save = async () => {
     const invalid = incompatible ? "-format" : exceedsSvtLimit(config) ? "-stream-target"
       : separate && exceedsSvtLimit(recording) ? "-record-target" : undefined;
@@ -221,14 +374,24 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       return;
     }
     if (!config.record_path.toLowerCase().endsWith("." + config.record_format)) {
-      setTab("出力");
-      setError(`録画先のファイル名は .${config.record_format} で終わるようにしてください。`);
+      reportError(`録画先のファイル名は .${config.record_format} で終わるようにしてください。`, id + "-path");
       return;
     }
     const { dual_canvas, output } = useStudio.getState().project;
-    const failure = config === output && auto === dual_canvas.auto_reframe ? null : await setOutputConfig(config, auto);
-    if (failure) setError(failure);
-    else {
+    const saveOutput = tab === "出力" || config !== output || auto !== dual_canvas.auto_reframe;
+    const failure = saveOutput ? await setOutputConfig(config, auto) : null;
+    if (failure) {
+      const scope = separate && failure.includes("recording_encoder") ? "record" : "stream";
+      const key = qualityFields.find((key) => failure.includes(key));
+      if (key) {
+        (scope === "stream" ? setStreamOpen : setRecordOpen)(true);
+        reportError(failure, id + "-" + scope + "-" + key);
+      } else if (/output_width|output_height/.test(failure)) {
+        reportError(failure, id + "-" + scope + "-size");
+      } else if (/width and height|output dimensions|解像度/.test(failure)) {
+        reportError(failure, id + "-canvas");
+      } else reportError(failure);
+    } else {
       if (bindings !== initialBindings && !saveHotkeys(bindings)) {
         useStudio.getState().notify("error", "ホットキーはこのセッションでのみ有効です。");
       }
@@ -256,11 +419,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       <fieldset disabled={active || busy} aria-describedby={active ? "output-lock" : undefined} className="my-4 grid min-w-0 min-h-48 [&_.field]:pointer-coarse:min-h-11 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>
-          <fieldset className="col-span-full min-w-0">
+          <fieldset className="col-span-full grid min-w-0 grid-cols-1 gap-3">
             <legend className="mb-3 text-sm font-semibold">配信エンコード</legend>
             <EncoderFields profile={config} change={patch} targetId={id + "-stream-target"}
               advisory={codecError(config, config.rtmp_url ?? "")}
               invalid={!separate && !!incompatible} codecId={separate ? undefined : codecId} />
+            <QualityFields prefix={id} scope="stream" profile={config} change={patch} invalidId={invalidId}
+              open={streamOpen} toggle={() => setStreamOpen(!streamOpen)} />
           </fieldset>
           <fieldset className="col-span-full mt-3 grid min-w-0 grid-cols-1 gap-3 border-t border-line pt-3">
             <legend className="pr-3 text-sm font-semibold">録画エンコード</legend>
@@ -273,7 +438,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             </label>
             {incompatible && <p id={codecId} role="alert" aria-live="polite" className="text-xs text-warn">{incompatible}</p>}
             <label className="label min-w-0">録画先
-              <input className="field" value={config.record_path} aria-describedby={id + "-path-help"}
+              <input className="field" id={id + "-path"} value={config.record_path} aria-invalid={invalidId === id + "-path"}
+                aria-describedby={id + "-path-help" + (invalidId === id + "-path" ? " " + id + "-error" : "")}
                 onChange={(e) => patch({ record_path: e.target.value })} />
             </label>
             <p id={id + "-path-help"} className="text-xs text-muted">標準の録画先では日時をファイル名に使います。指定したファイルは上書きされます。</p>
@@ -284,21 +450,25 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 onChange={(e) => patch({ recording_encoder: e.target.checked ? parseEncoder(recording) : undefined })} />
               録画エンコードを配信と分ける
             </label>
-            {!separate && <p role="status" className="text-xs text-muted">
+            {!separate && <p id={id + "-inherit"} role="status" className="text-xs text-muted">
               {recording.video_codec !== config.video_codec
                 ? "既定の設定では WebM 録画に VP9 と Opus、RTMP 配信に H.264 と AAC を使います。"
                 : "配信と同じ設定で録画します。MKV はすべての組み合わせに対応します。"}
             </p>}
             <div id={id + "-editor"} hidden={!separate} className="min-w-0">
               {separate && <EncoderFields profile={recording} targetId={id + "-record-target"}
-                change={(changes) => patch({ recording_encoder: parseEncoder({ ...recording, ...changes }) })}
+                change={changeRecording}
                 invalid={!!incompatible} codecId={codecId} />}
             </div>
+            <QualityFields prefix={id} scope="record" profile={recording} change={changeRecording}
+              inherited={separate ? undefined : id + "-inherit"} invalidId={invalidId}
+              open={recordOpen} toggle={() => setRecordOpen(!recordOpen)} />
           </fieldset>
         </>}
         {tab === "映像" && <>
           <label className="label">キャンバス解像度
-            <select className="field num" value={size} onChange={(e) => {
+            <select className="field num" id={id + "-canvas"} aria-invalid={invalidId === id + "-canvas"}
+              aria-describedby={invalidId === id + "-canvas" ? id + "-error" : undefined} value={size} onChange={(e) => {
               const [width, height] = e.target.value.split("x").map(Number);
               patch({ width, height });
             }}>
@@ -350,7 +520,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       {active && <p id="output-lock" className="mb-3 text-warn">変更するには録画・配信・仮想カメラ・リプレイを停止してください。</p>}
       </>}
       </div>
-      {error && <p role="alert" className="mb-3 text-rec">{error}</p>}
+      {error && <p id={id + "-error"} role="alert" className="mb-3 max-h-24 overflow-y-auto wrap-anywhere text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3 [&>button]:min-h-11">
         <button className="btn" disabled={busy} onClick={onClose}>{immediateTab ? "閉じる" : "キャンセル"}</button>
         {!immediateTab && <button className="btn btn-primary" disabled={active || busy} onClick={(event) => {

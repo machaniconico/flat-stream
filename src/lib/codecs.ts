@@ -1,4 +1,5 @@
-import { defaultRecordingEncoder } from "./presets";
+import { canvasSizeSupported } from "./projectJson";
+import { defaultRecordingEncoder, sparseQuality } from "./presets";
 import type { AudioCodec, OutputConfig, RecordingEncoderConfig, VideoCodec } from "./types";
 
 export const videoLabels: Record<VideoCodec, string> = {
@@ -25,12 +26,13 @@ export function exceedsSvtLimit(profile: OutputConfig) {
 }
 
 export function effectiveRecordingConfig(settings: OutputConfig): OutputConfig {
-  const { recording_encoder, ...output } = settings;
+  const { recording_encoder, ...shared } = settings;
+  const output = sparseQuality(shared, !!recording_encoder);
   if (recording_encoder) {
     delete output.max_bitrate_kbps;
     delete output.bufsize_kbps;
     delete output.crf_or_qp;
-    return { ...output, ...defaultRecordingEncoder(), ...recording_encoder };
+    return { ...output, ...defaultRecordingEncoder(), ...sparseQuality(recording_encoder) };
   }
   if (output.record_format === "webm" && (output.video_codec ?? "h264") === "h264"
     && (output.audio_codec ?? "aac") === "aac") {
@@ -57,4 +59,25 @@ export function codecError(config: OutputConfig, url?: string) {
     case "flv":
       if (audio !== "aac" || video !== "h264") return "FLV / RTMP は H.264 と AAC を選択してください。";
   }
+}
+
+export function encodedDimensions(profile: OutputConfig, target?: { width: number; height: number }) {
+  const { width, height } = target ?? profile;
+  const valid = (w: number, h: number) => canvasSizeSupported(w, h) && w % 2 === 0 && h % 2 === 0;
+  if (!valid(width, height)) return null;
+  const { output_width: a, output_height: b } = profile;
+  if (a == null && b == null) return { width, height };
+  if (a == null || b == null || !valid(a, b)) return null;
+  if (!target) return { width: a, height: b };
+  const long = Math.max(a, b), short = Math.min(a, b);
+  return width >= height ? { width: long, height: short } : { width: short, height: long };
+}
+
+export function qualityControls(profile: OutputConfig) {
+  const { video_codec: codec = "h264", encoder, encoder_preset: preset } = profile;
+  const latency = preset === "realtime_ultra" || preset === "low_latency";
+  const baseline = codec === "h264" && profile.h264_profile === "baseline";
+  const bFrames = codec !== "vp9" && !isSvt(profile) && !(codec === "h265" && encoder === "amf");
+  const nvenc = codec !== "vp9" && (encoder === "nvenc" || encoder === "auto");
+  return { codec, latency, baseline, bFrames, nvenc, cqp: profile.rate_control === "cqp" };
 }

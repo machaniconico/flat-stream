@@ -17,7 +17,8 @@ use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
 use crate::OutputError;
 use flat_core::{
-    AudioCodec, OutputConfig, RateControlMode, RecordFormat, VideoCodec, VideoEncoderKind,
+    AudioCodec, ColorMetadataMode, H264Profile, NvencMultipass, OutputConfig, RateControlMode,
+    RecordFormat, VideoCodec, VideoEncoderKind,
 };
 use VideoEncoderKind::*;
 
@@ -210,6 +211,7 @@ pub fn validate_codec_container_compatibility(
 #[cfg(any(unix, windows))]
 fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKind, OutputError> {
     let video = config.video_codec;
+    let (width, height) = config.validated_output_size()?;
     let mut available = parse_for_video(listing, video);
     let requested = match (video, config.encoder) {
         (VideoCodec::Vp9, _) | (VideoCodec::Av1, VideoToolbox) => X264,
@@ -217,7 +219,7 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
     };
     loop {
         let kind = if requested == Auto {
-            resolve_auto_encoder(config.width, config.height, &available)
+            resolve_auto_encoder(width, height, &available)
         } else {
             requested
         };
@@ -302,6 +304,15 @@ pub struct FfmpegConfig {
     pub max_bitrate_kbps: Option<u32>,
     pub bufsize_kbps: Option<u32>,
     pub crf_or_qp: Option<u8>,
+    pub h264_profile: Option<H264Profile>,
+    pub b_frames: Option<u8>,
+    pub nvenc_multipass: Option<NvencMultipass>,
+    pub nvenc_lookahead: Option<u8>,
+    pub nvenc_spatial_aq: bool,
+    pub nvenc_temporal_aq: bool,
+    pub color_metadata: ColorMetadataMode,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
     pub legacy_webm_codec_fallback: bool,
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
@@ -328,6 +339,15 @@ impl Default for FfmpegConfig {
             max_bitrate_kbps: None,
             bufsize_kbps: None,
             crf_or_qp: None,
+            h264_profile: None,
+            b_frames: None,
+            nvenc_multipass: None,
+            nvenc_lookahead: None,
+            nvenc_spatial_aq: false,
+            nvenc_temporal_aq: false,
+            color_metadata: ColorMetadataMode::Auto,
+            output_width: None,
+            output_height: None,
             legacy_webm_codec_fallback: true,
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
@@ -365,6 +385,15 @@ impl FfmpegConfig {
             max_bitrate_kbps: config.max_bitrate_kbps,
             bufsize_kbps: config.bufsize_kbps,
             crf_or_qp: config.crf_or_qp,
+            h264_profile: config.h264_profile,
+            b_frames: config.b_frames,
+            nvenc_multipass: config.nvenc_multipass,
+            nvenc_lookahead: config.nvenc_lookahead,
+            nvenc_spatial_aq: config.nvenc_spatial_aq,
+            nvenc_temporal_aq: config.nvenc_temporal_aq,
+            color_metadata: config.color_metadata,
+            output_width: config.output_width,
+            output_height: config.output_height,
             legacy_webm_codec_fallback: true,
             video_bitrate_kbps: config.video_bitrate_kbps,
             audio_bitrate_kbps: config.audio_bitrate_kbps,
@@ -533,12 +562,8 @@ impl FfmpegConfig {
         )
     }
 
-    pub fn validate(&self) -> Result<(), OutputError> {
-        if self.ffmpeg_bin.trim().is_empty() {
-            return Err(OutputError::InvalidConfig(
-                "ffmpeg binary path is empty".to_string(),
-            ));
-        }
+    /// Geometry for preflight and candidate selection, before Auto is resolved.
+    pub fn validated_output_size(&self) -> Result<(u32, u32), OutputError> {
         // レンダラーと同じ上限(長辺 <= 7680 かつ 短辺 <= 4320)。超える設定は最初のフレームで止まるので開始前に拒否する
         if !flat_core::canvas_size_supported(self.width, self.height) {
             return Err(OutputError::InvalidConfig(format!(
@@ -551,6 +576,206 @@ impl FfmpegConfig {
                 "width and height must be even for yuv420p: {}x{}",
                 self.width, self.height
             )));
+        }
+        match (self.output_width, self.output_height) {
+            (None, None) => Ok((self.width, self.height)),
+            (Some(w), Some(h)) => {
+                if !flat_core::canvas_size_supported(w, h) || w & 1 != 0 || h & 1 != 0 {
+                    return Err(OutputError::InvalidConfig(format!(
+                        "invalid output_width/output_height: {w}x{h} (supported even dimensions required)"
+                    )));
+                }
+                Ok((w, h))
+            }
+            _ => Err(OutputError::InvalidConfig(
+                "output_width and output_height are both required".into(),
+            )),
+        }
+    }
+
+    fn concrete_encoder(&self) -> Result<&'static str, OutputError> {
+        if self.encoder == Auto {
+            return Err(OutputError::InvalidConfig(
+                "a concrete encoder is required".into(),
+            ));
+        }
+        Ok(video_encoder(self.video_codec, self.encoder))
+    }
+
+    pub fn encoded_dimensions(&self) -> Result<(u32, u32), OutputError> {
+        let size = self.validated_output_size()?;
+        self.concrete_encoder()?;
+        Ok(size)
+    }
+
+    pub fn video_filter_arg(
+        &self,
+        pre_filter: Option<&str>,
+    ) -> Result<Option<String>, OutputError> {
+        let (w, h) = self.encoded_dimensions()?;
+        let mut chain = Vec::new();
+        if let Some(filter) = pre_filter.filter(|s| !s.trim().is_empty()) {
+            chain.push(filter.to_owned());
+        }
+        let bt709 = self.color_metadata == ColorMetadataMode::Bt709;
+        let resize = (w, h) != (self.width, self.height);
+        if resize || bt709 {
+            let mut scale = if resize {
+                format!("scale={w}:{h}")
+            } else {
+                "scale=iw:ih".into()
+            };
+            if bt709 {
+                scale.push_str(":out_color_matrix=bt709:out_range=tv");
+            }
+            chain.extend([scale, "setsar=1".into()]);
+        }
+        if bt709 {
+            chain.push(
+                "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+                    .into(),
+            );
+        }
+        if video_encoder(self.video_codec, self.encoder).ends_with("_vaapi") {
+            chain.push("format=nv12,hwupload".into());
+        }
+        Ok((!chain.is_empty()).then(|| chain.join(",")))
+    }
+
+    fn validate_quality(&self) -> Result<(), OutputError> {
+        if self.b_frames.is_some_and(|n| n > 3) {
+            return Err(OutputError::InvalidConfig("b_frames exceeds 3".into()));
+        }
+        if self.nvenc_lookahead.is_some_and(|n| n > 32) {
+            return Err(OutputError::InvalidConfig(
+                "nvenc_lookahead exceeds 32".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn low_latency(&self) -> bool {
+        matches!(self.preset.as_str(), "realtime_ultra" | "low_latency")
+    }
+
+    pub fn video_quality_tuning_args(&self) -> Result<Vec<String>, OutputError> {
+        self.validate_quality()?;
+        let name = self.concrete_encoder()?;
+        let mut args = Vec::new();
+        let mut pair = |flag: &str, value: &str| args.extend([flag.to_owned(), value.to_owned()]);
+        let profile = self
+            .h264_profile
+            .filter(|_| self.video_codec == VideoCodec::H264);
+        if let Some(profile) = profile {
+            pair(
+                "-profile:v",
+                match profile {
+                    H264Profile::High => "high",
+                    H264Profile::Main => "main",
+                    H264Profile::Baseline if matches!(name, "h264_amf" | "h264_vaapi") => {
+                        "constrained_baseline"
+                    }
+                    H264Profile::Baseline => "baseline",
+                },
+            );
+            // Enable the distinguishing SPS tools even on x264's fastest presets.
+            if name == "libx264" && profile != H264Profile::Baseline {
+                pair("-coder", "cabac");
+                if profile == H264Profile::High {
+                    pair("-8x8dct", "1");
+                }
+            }
+        }
+        let latency = self.low_latency();
+        let count = if latency || profile == Some(H264Profile::Baseline) {
+            Some(0)
+        } else {
+            self.b_frames
+        };
+        match name {
+            "libsvtav1" | "libvpx-vp9" | "hevc_amf" => {}
+            "h264_videotoolbox" | "hevc_videotoolbox" if count != Some(0) => {}
+            _ => {
+                if let Some(n) = count {
+                    pair("-bf", &n.to_string());
+                }
+            }
+        }
+        if matches!(name, "h264_nvenc" | "hevc_nvenc" | "av1_nvenc")
+            && self.rate_control != RateControlMode::Cqp
+        {
+            if !latency {
+                if let Some(mode) = self.nvenc_multipass {
+                    pair(
+                        "-multipass",
+                        match mode {
+                            NvencMultipass::Disabled => "disabled",
+                            NvencMultipass::Qres => "qres",
+                            NvencMultipass::Fullres => "fullres",
+                        },
+                    );
+                }
+                if let Some(n) = self.nvenc_lookahead {
+                    pair("-rc-lookahead", &n.to_string());
+                }
+            }
+            if self.nvenc_spatial_aq {
+                pair("-spatial-aq", "1");
+            }
+            if !latency && self.nvenc_temporal_aq {
+                pair("-temporal-aq", "1");
+            }
+        }
+        if self.color_metadata == ColorMetadataMode::Bt709 {
+            pair("-colorspace", "bt709");
+            pair("-color_primaries", "bt709");
+            pair("-color_trc", "bt709");
+            pair("-color_range", "tv");
+        }
+        Ok(args)
+    }
+
+    pub fn validate(&self) -> Result<(), OutputError> {
+        if self.ffmpeg_bin.trim().is_empty() {
+            return Err(OutputError::InvalidConfig(
+                "ffmpeg binary path is empty".to_string(),
+            ));
+        }
+        self.validated_output_size()?;
+        self.validate_quality()?;
+        for arg in &self.extra_output_args {
+            let base = arg.split([':', '=']).next().unwrap_or_default();
+            if matches!(
+                base,
+                "-vf"
+                    | "-filter"
+                    | "-filter_script"
+                    | "-filter_complex"
+                    | "-filter_complex_script"
+                    | "-lavfi"
+                    | "-s"
+                    | "-aspect"
+                    | "-pix_fmt"
+                    | "-profile"
+                    | "-bf"
+                    | "-coder"
+                    | "-8x8dct"
+                    | "-multipass"
+                    | "-rc-lookahead"
+                    | "-spatial-aq"
+                    | "-spatial_aq"
+                    | "-temporal-aq"
+                    | "-temporal_aq"
+                    | "-colorspace"
+                    | "-color_primaries"
+                    | "-color_trc"
+                    | "-color_range"
+            ) && !arg.starts_with("-filter:a")
+            {
+                return Err(OutputError::InvalidConfig(
+                    "extra_output_args conflicts with video settings".into(),
+                ));
+            }
         }
         if self.fps == 0 || self.fps > 240 {
             return Err(OutputError::InvalidConfig(format!(
@@ -604,8 +829,24 @@ impl FfmpegConfig {
         ]
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(test, unix))]
     fn encoding_args(&self, inputs: &[(u8, String)]) -> Result<Vec<String>, OutputError> {
+        self.filtered_encoding_args(inputs, None)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn filtered_encoding_args(
+        &self,
+        inputs: &[(u8, String)],
+        pre_filter: Option<&str>,
+    ) -> Result<Vec<String>, OutputError> {
+        if self.encoder == Auto {
+            return Self {
+                encoder: X264,
+                ..self.clone()
+            }
+            .filtered_encoding_args(inputs, pre_filter);
+        }
         let (video, audio) = (self.video_codec, self.audio_codec);
         let encoder = video_encoder(video, self.encoder);
         let mut args = self.video_input_args();
@@ -685,7 +926,10 @@ impl FfmpegConfig {
             "-ac".to_string(),
             self.channels.to_string(),
         ]);
-        let latency = matches!(self.preset.as_str(), "realtime_ultra" | "low_latency");
+        if let Some(graph) = self.video_filter_arg(pre_filter)? {
+            args.extend(["-vf".into(), graph]);
+        }
+        let latency = self.low_latency();
         // Only pass native preset names, even for callers bypassing OutputConfig.
         let native = match self.preset.as_str() {
             "realtime_ultra" => "ultrafast",
@@ -717,7 +961,7 @@ impl FfmpegConfig {
                 match self.encoder {
                     Auto | X264 => args.extend(["-tune".into(), "zerolatency".into()]),
                     Nvenc => args.extend(["-tune".into(), "ll".into()]),
-                    _ => args.extend(["-bf".into(), "0".into()]),
+                    _ => {}
                 }
             }
             match self.encoder {
@@ -756,8 +1000,6 @@ impl FfmpegConfig {
                     "nv12",
                 ],
                 Vaapi => &[
-                    "-vf",
-                    "format=nv12,hwupload",
                     if video == VideoCodec::H264 {
                         "-quality"
                     } else {
@@ -781,6 +1023,7 @@ impl FfmpegConfig {
             }
         };
         args.extend(flags.iter().map(|s| s.to_string()));
+        args.extend(self.video_quality_tuning_args()?);
         Ok(args)
     }
 }
@@ -1008,16 +1251,8 @@ impl FfmpegOutput {
             read_guards.push(guard);
         }
         command
-            .args(config.encoding_args(&inputs)?)
+            .args(config.filtered_encoding_args(&inputs, video_filter)?)
             .args(&config.extra_output_args);
-        if let Some(filter) = video_filter {
-            let chain = if config.encoder == Vaapi {
-                format!("{filter},format=nv12,hwupload")
-            } else {
-                filter.to_owned()
-            };
-            command.args(["-vf", &chain]);
-        }
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

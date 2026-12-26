@@ -327,6 +327,17 @@ impl StreamTargetRequest {
         config.validate_stream(&url).map_err(|e| e.to_string())?;
         config.width = width;
         config.height = height;
+        // Slot names are labels. Orient the fixed edges to the actual source.
+        if let (Some(a), Some(b)) = (config.output_width, config.output_height) {
+            let (long, short) = (a.max(b), a.min(b));
+            let (w, h) = if width >= height {
+                (long, short)
+            } else {
+                (short, long)
+            };
+            config.output_width = Some(w);
+            config.output_height = Some(h);
+        }
         config.video_bitrate_kbps = rate;
         config.max_bitrate_kbps = config
             .max_bitrate_kbps
@@ -338,6 +349,9 @@ impl StreamTargetRequest {
                 format!("Stream target '{id}': {error}")
             }
         })?;
+        let (width, height) = config
+            .validated_output_size()
+            .map_err(|error| format!("Stream target '{id}': {error}"))?;
         // A separate key can be the very first path segment on a bare host.
         let endpoint = stream_url_base_for_storage(if key.is_empty() { &raw } else { base });
         let mut def = StreamTarget {
@@ -576,6 +590,7 @@ impl Retry {
 pub(crate) struct Target {
     pub sink: StreamSink,
     info: StreamTargetStatus,
+    source_size: (u32, u32),
     retry: Option<Retry>,
     previous: OutputStats,
 }
@@ -586,6 +601,7 @@ impl Target {
         spawn: &StreamSpawner,
         retry: Option<(Arc<StreamSpawner>, StreamResilience)>,
     ) -> Self {
+        let source_size = (r.config.width, r.config.height);
         let sink = StreamSink::start(&r.config, &r.url, r.key, spawn);
         let retry = retry
             .filter(|_| sink.live())
@@ -603,6 +619,7 @@ impl Target {
         Self {
             sink,
             info: r.status,
+            source_size,
             retry,
             previous,
         }
@@ -611,7 +628,7 @@ impl Target {
         &self.info.id
     }
     pub fn size(&self) -> (u32, u32) {
-        (self.info.width, self.info.height)
+        self.source_size
     }
     pub fn active(&self) -> bool {
         self.sink.live()

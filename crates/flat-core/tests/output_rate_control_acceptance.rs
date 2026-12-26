@@ -323,6 +323,7 @@ fn effective_recording_config_resolves_override_and_preserves_legacy_webm() {
             crf_or_qp: Some(0),
             audio_bitrate_kbps: 112,
             keyframe_interval_secs: 5,
+            ..Default::default()
         }),
         ..inherited.clone()
     };

@@ -212,7 +212,7 @@ export interface StudioState {
   resumeRecording(): Promise<void>;
   startReplayBuffer(): Promise<void>;
   stopReplayBuffer(): Promise<void>;
-  saveSettings(output: OutputConfig, dual: DualCanvasConfig): Promise<string | null>;
+  saveSettings(output: OutputConfig, dual?: DualCanvasConfig): Promise<string | null>;
   toggleRecording(): Promise<void>;
   startStreaming(url: string, config: Partial<OutputConfig>): Promise<string | null>;
   stopStreaming(): Promise<void>;
@@ -1820,8 +1820,10 @@ export const useStudio = create<StudioState>()((set, get) => {
         await enqueue(async () => {
           const next = await api().updateOutputConfig(output);
           patchProject(() => ({ output: next }));
-          const dual_canvas = await api().updateDualCanvas(dual);
-          patchProject(() => ({ dual_canvas }));
+          if (dual) {
+            const dual_canvas = await api().updateDualCanvas(dual);
+            patchProject(() => ({ dual_canvas }));
+          }
         });
         await get().pollOutput();
         return null;

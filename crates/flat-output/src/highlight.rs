@@ -395,7 +395,19 @@ impl HighlightRingBuffer {
             let units = (target_h / 32).max(1);
             (target_w, target_h) = (units * 18, units * 32);
         }
-        let mut config = base_config.clone();
+        // Clip geometry and color are independent of the live output profile.
+        let mut config = FfmpegConfig {
+            h264_profile: None,
+            b_frames: None,
+            nvenc_multipass: None,
+            nvenc_lookahead: None,
+            nvenc_spatial_aq: false,
+            nvenc_temporal_aq: false,
+            color_metadata: flat_core::ColorMetadataMode::Auto,
+            output_width: None,
+            output_height: None,
+            ..base_config.clone()
+        };
         config.width = target_w;
         config.height = target_h;
         config.fps = self.fps;
@@ -426,23 +438,35 @@ impl HighlightRingBuffer {
         };
 
         let stats = if let Some(path_str) = subtitle_path.as_deref().and_then(Path::to_str) {
-            // Publish the MP4 only after a complete encode, including when the retry is needed.
+            // Use the requested path for a new clip. Stage replacements separately
+            // so neither a failed burn-in nor its retry can truncate an existing movie.
             let destination = std::path::absolute(path).map_err(mp4_io)?;
-            let movie = tempfile::NamedTempFile::new_in(destination.parent().ok_or_else(|| {
-                OutputError::InvalidConfig("MP4 path must have a filename".into())
-            })?)
-            .map_err(mp4_io)?;
-            let stats = match self.encode(movie.path(), &config, Some(&subtitles_filter(path_str)))
-            {
+            let movie = match std::fs::File::create_new(&destination) {
+                Ok(_) => tempfile::TempPath::try_from_path(&destination).map_err(mp4_io)?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let parent = destination.parent().ok_or_else(|| {
+                        OutputError::InvalidConfig("MP4 path must have a filename".into())
+                    })?;
+                    tempfile::NamedTempFile::new_in(parent)
+                        .map_err(mp4_io)?
+                        .into_temp_path()
+                }
+                Err(error) => return Err(mp4_io(error)),
+            };
+            let stats = match self.encode(&movie, &config, Some(&subtitles_filter(path_str))) {
                 Ok(stats) => stats,
                 Err(error) => {
                     eprintln!("Subtitle burn-in failed, retrying with the SRT sidecar: {error}");
-                    self.encode(movie.path(), &config, None)?
+                    self.encode(&movie, &config, None)?
                 }
             };
-            movie
-                .persist(destination)
-                .map_err(|error| mp4_io(error.error))?;
+            if *movie == destination {
+                movie.keep().map_err(|error| mp4_io(error.error))?;
+            } else {
+                movie
+                    .persist(destination)
+                    .map_err(|error| mp4_io(error.error))?;
+            }
             stats
         } else {
             self.encode(path, &config, None)?

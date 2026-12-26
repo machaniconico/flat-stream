@@ -7,6 +7,7 @@ import type {
   Layer,
   LayerKind,
   OutputConfig,
+  OutputQualityTuning,
   PresetKind,
   Project,
   Slide,
@@ -24,6 +25,21 @@ export const defaultDirector = (): DirectorConfig => ({
   },
   auto_highlight: { enabled: false, audio_peak_db: -6, chat_rate_per_min: 12, cooldown_sec: 30 },
 });
+
+// Both profiles omit encoder defaults. Keep explicit zero and disabled multipass.
+const qualityKeys = [
+  "h264_profile", "b_frames", "nvenc_multipass", "nvenc_lookahead", "nvenc_spatial_aq",
+  "nvenc_temporal_aq", "color_metadata", "output_width", "output_height",
+] as const satisfies readonly (keyof OutputQualityTuning)[];
+
+export function sparseQuality<T extends OutputQualityTuning>(profile: T, clear = false): T {
+  const copy = { ...profile };
+  for (const key of qualityKeys) {
+    const value = copy[key];
+    if (clear || value == null || value === false || value === "auto") delete copy[key];
+  }
+  return copy;
+}
 
 export const defaultRecordingEncoder = () => ({
   encoder: "auto",

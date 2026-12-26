@@ -1717,6 +1717,30 @@ fn is_default_preset(value: &str) -> bool {
     value == DEFAULT_ENCODER_PRESET
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum H264Profile {
+    High,
+    Main,
+    Baseline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvencMultipass {
+    Disabled,
+    Qres,
+    Fullres,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMetadataMode {
+    #[default]
+    Auto,
+    Bt709,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingEncoderConfig {
@@ -1750,6 +1774,40 @@ pub struct RecordingEncoderConfig {
         deserialize_with = "optional_encoder_number"
     )]
     pub crf_or_qp: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_profile: Option<H264Profile>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub b_frames: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvenc_multipass: Option<NvencMultipass>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub nvenc_lookahead: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nvenc_spatial_aq: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nvenc_temporal_aq: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color_metadata: ColorMetadataMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub output_width: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub output_height: Option<u32>,
     #[serde(
         skip_serializing_if = "is_default_audio_bitrate_kbps",
         deserialize_with = "encoder_number"
@@ -1774,6 +1832,15 @@ impl Default for RecordingEncoderConfig {
             max_bitrate_kbps: None,
             bufsize_kbps: None,
             crf_or_qp: None,
+            h264_profile: None,
+            b_frames: None,
+            nvenc_multipass: None,
+            nvenc_lookahead: None,
+            nvenc_spatial_aq: false,
+            nvenc_temporal_aq: false,
+            color_metadata: ColorMetadataMode::Auto,
+            output_width: None,
+            output_height: None,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             keyframe_interval_secs: DEFAULT_KEYFRAME_INTERVAL_SECS,
         }
@@ -1789,6 +1856,15 @@ impl RecordingEncoderConfig {
         self.max_bitrate_kbps = self.max_bitrate_kbps.map(|p| p.clamp(min, 200_000));
         self.bufsize_kbps = self.bufsize_kbps.map(|b| b.clamp(100, 400_000));
         self.crf_or_qp = self.crf_or_qp.map(|q| q.min(51));
+        self.b_frames = self.b_frames.map(|n| n.min(3));
+        self.nvenc_lookahead = self.nvenc_lookahead.map(|n| n.min(32));
+        (self.output_width, self.output_height) = match (self.output_width, self.output_height) {
+            (Some(w), Some(h)) => {
+                let (w, h) = clamp_canvas_size(w, h);
+                (Some((w & !1).max(2)), Some((h & !1).max(2)))
+            }
+            _ => (None, None),
+        };
         self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(16, 2048);
         self.keyframe_interval_secs = self.keyframe_interval_secs.clamp(1, 10);
         self.encoder_preset.make_ascii_lowercase();
@@ -1807,6 +1883,15 @@ impl RecordingEncoderConfig {
         output.max_bitrate_kbps = self.max_bitrate_kbps;
         output.bufsize_kbps = self.bufsize_kbps;
         output.crf_or_qp = self.crf_or_qp;
+        output.h264_profile = self.h264_profile;
+        output.b_frames = self.b_frames;
+        output.nvenc_multipass = self.nvenc_multipass;
+        output.nvenc_lookahead = self.nvenc_lookahead;
+        output.nvenc_spatial_aq = self.nvenc_spatial_aq;
+        output.nvenc_temporal_aq = self.nvenc_temporal_aq;
+        output.color_metadata = self.color_metadata;
+        output.output_width = self.output_width;
+        output.output_height = self.output_height;
         output.audio_bitrate_kbps = self.audio_bitrate_kbps;
         output.keyframe_interval_secs = self.keyframe_interval_secs;
     }
@@ -1824,6 +1909,15 @@ impl From<&OutputConfig> for RecordingEncoderConfig {
             max_bitrate_kbps: output.max_bitrate_kbps,
             bufsize_kbps: output.bufsize_kbps,
             crf_or_qp: output.crf_or_qp,
+            h264_profile: output.h264_profile,
+            b_frames: output.b_frames,
+            nvenc_multipass: output.nvenc_multipass,
+            nvenc_lookahead: output.nvenc_lookahead,
+            nvenc_spatial_aq: output.nvenc_spatial_aq,
+            nvenc_temporal_aq: output.nvenc_temporal_aq,
+            color_metadata: output.color_metadata,
+            output_width: output.output_width,
+            output_height: output.output_height,
             audio_bitrate_kbps: output.audio_bitrate_kbps,
             keyframe_interval_secs: output.keyframe_interval_secs,
         }
@@ -1885,6 +1979,40 @@ pub struct OutputConfig {
         deserialize_with = "optional_encoder_number"
     )]
     pub crf_or_qp: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_profile: Option<H264Profile>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub b_frames: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvenc_multipass: Option<NvencMultipass>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub nvenc_lookahead: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nvenc_spatial_aq: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub nvenc_temporal_aq: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub color_metadata: ColorMetadataMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub output_width: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub output_height: Option<u32>,
     #[serde(deserialize_with = "encoder_number")]
     pub video_bitrate_kbps: u32,
     #[serde(deserialize_with = "encoder_number")]
@@ -1937,6 +2065,15 @@ impl Default for OutputConfig {
             max_bitrate_kbps: None,
             bufsize_kbps: None,
             crf_or_qp: None,
+            h264_profile: None,
+            b_frames: None,
+            nvenc_multipass: None,
+            nvenc_lookahead: None,
+            nvenc_spatial_aq: false,
+            nvenc_temporal_aq: false,
+            color_metadata: ColorMetadataMode::Auto,
+            output_width: None,
+            output_height: None,
             video_bitrate_kbps: DEFAULT_VIDEO_BITRATE_KBPS,
             audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             audio_sample_rate: 48_000,

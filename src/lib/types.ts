@@ -257,7 +257,26 @@ export interface OutputOptimization {
 export const RATE_CONTROL_MODES = ["cbr", "vbr", "cqp"] as const;
 export type RateControlMode = typeof RATE_CONTROL_MODES[number];
 
-export interface RecordingEncoderConfig {
+export const H264_PROFILES = ["high", "main", "baseline"] as const;
+export const NVENC_MULTIPASS = ["disabled", "qres", "fullres"] as const;
+export const COLOR_METADATA_MODES = ["auto", "bt709"] as const;
+export type H264Profile = typeof H264_PROFILES[number];
+export type NvencMultipass = typeof NVENC_MULTIPASS[number];
+export type ColorMetadataMode = typeof COLOR_METADATA_MODES[number];
+
+export interface OutputQualityTuning {
+  h264_profile?: H264Profile;
+  b_frames?: number;
+  nvenc_multipass?: NvencMultipass;
+  nvenc_lookahead?: number;
+  nvenc_spatial_aq?: boolean;
+  nvenc_temporal_aq?: boolean;
+  color_metadata?: ColorMetadataMode;
+  output_width?: number;
+  output_height?: number;
+}
+
+export interface RecordingEncoderConfig extends OutputQualityTuning {
   encoder?: VideoEncoderKind;
   video_codec?: VideoCodec;
   audio_codec?: AudioCodec;
@@ -271,7 +290,7 @@ export interface RecordingEncoderConfig {
   keyframe_interval_secs?: number;
 }
 
-export interface OutputConfig {
+export interface OutputConfig extends OutputQualityTuning {
   rate_control?: RateControlMode;
   max_bitrate_kbps?: number;
   bufsize_kbps?: number;

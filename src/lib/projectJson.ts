@@ -1,9 +1,9 @@
 import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
-import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, emptyProject } from "./presets";
+import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, emptyProject } from "./presets";
 import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
-import { RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
+import { H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -287,9 +287,24 @@ export function parseEncoder(raw: RecordingEncoderConfig, path = "output") {
     .replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   const unsigned = (key: keyof RecordingEncoderConfig, fallback?: number) =>
     integer(raw[key], path + "." + key, fallback, key === "crf_or_qp" ? 255 : U32_MAX);
+  // Validate each side even when its partner is absent.
+  const w = raw.output_width == null ? undefined : unsigned("output_width");
+  const h = raw.output_height == null ? undefined : unsigned("output_height");
+  const size = w != null && h != null ? clampCanvasSize(w, h) : undefined;
+  const tuning = (value: number, key: string, max: number) =>
+    clamp(integer(value, path + "." + key, undefined, 255), 0, max);
+  const color = oneOf(raw.color_metadata, COLOR_METADATA_MODES, path + ".color_metadata", "auto");
   const vbr = mode === "vbr";
   const target = clamp(unsigned("video_bitrate_kbps", base.video_bitrate_kbps), 100, vbr ? 199999 : 200000);
   return {
+    ...(raw.h264_profile != null && { h264_profile: oneOf(raw.h264_profile, H264_PROFILES, path + ".h264_profile") }),
+    ...(raw.b_frames != null && { b_frames: tuning(raw.b_frames, "b_frames", 3) }),
+    ...(raw.nvenc_multipass != null && { nvenc_multipass: oneOf(raw.nvenc_multipass, NVENC_MULTIPASS, path + ".nvenc_multipass") }),
+    ...(raw.nvenc_lookahead != null && { nvenc_lookahead: tuning(raw.nvenc_lookahead, "nvenc_lookahead", 32) }),
+    ...(bool(raw.nvenc_spatial_aq, path + ".nvenc_spatial_aq", false) && { nvenc_spatial_aq: true }),
+    ...(bool(raw.nvenc_temporal_aq, path + ".nvenc_temporal_aq", false) && { nvenc_temporal_aq: true }),
+    ...(color !== "auto" && { color_metadata: color }),
+    ...(size && { output_width: Math.max(2, size[0] & ~1), output_height: Math.max(2, size[1] & ~1) }),
     video_bitrate_kbps: target,
     audio_bitrate_kbps: clamp(unsigned("audio_bitrate_kbps", base.audio_bitrate_kbps), 16, 2048),
     keyframe_interval_secs: clamp(unsigned("keyframe_interval_secs", base.keyframe_interval_secs), 1, 10),
@@ -401,12 +416,13 @@ export function parseDirector(raw: Json): DirectorConfig {
 /** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
-  rest.output = { ...project.output };
+  rest.output = sparseQuality(project.output);
   if (rest.output.rate_control === "cbr") delete rest.output.rate_control;
   // Keep explicit streaming codecs when two independent profiles are present.
   if (rest.output.recording_encoder) {
-    rest.output.recording_encoder = sparseRecording(rest.output.recording_encoder);
+    rest.output.recording_encoder = sparseRecording(sparseQuality(rest.output.recording_encoder));
   } else {
+    delete rest.output.recording_encoder;
     if (rest.output.video_codec === "h264") delete rest.output.video_codec;
     if (rest.output.audio_codec === "aac") delete rest.output.audio_codec;
   }

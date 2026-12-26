@@ -520,6 +520,9 @@ fn evaluate_preflight(
         },
     );
 
+    let size = FfmpegConfig::from_output_config(&project.output, "ffmpeg").validated_output_size();
+    let (w, h) = size.as_ref().copied().unwrap_or_default();
+    let uhd = w.max(h) >= 3840 && w.min(h) >= 2160;
     let available: Vec<_> = encoders
         .iter()
         .filter(|&&encoder| encoder != VideoEncoderKind::Auto)
@@ -548,7 +551,11 @@ fn evaluate_preflight(
             (
                 Warn,
                 "利用可能なエンコーダーは libx264 のみです",
-                Some("CPU 負荷を確認してください"),
+                Some(if uhd {
+                    "4K の CPU 負荷を確認し、必要に応じて出力解像度を下げてください"
+                } else {
+                    "CPU 負荷を確認してください"
+                }),
             )
         } else {
             (Pass, names.as_str(), None)
@@ -635,8 +642,6 @@ fn evaluate_preflight(
     } else {
         format!("{fps} fps / {video_bitrate_kbps} kbps")
     };
-    let (w, h) = (project.output.width, project.output.height);
-    let uhd = w.max(h) >= 3840 && w.min(h) >= 2160;
     let mut hints = Vec::new();
     if quality {
         if !(1..=120).contains(&fps) {
@@ -664,7 +669,13 @@ fn evaluate_preflight(
     add(
         "bitrate_fps",
         "ビットレート / FPS",
-        if hints.is_empty() {
+        if size.is_err() {
+            (
+                Fail,
+                "配信出力の解像度が無効です",
+                Some("キャンバス解像度と配信の出力解像度を確認してください"),
+            )
+        } else if hints.is_empty() {
             (Pass, detail.as_str(), None)
         } else {
             (Warn, detail.as_str(), Some(&hint))
@@ -3127,3 +3138,5 @@ mod windows_output_tests {
     }
 }
 #[path = "output/rate_control_acceptance.rs"] #[cfg(test)] mod rate_control_acceptance;
+#[path = "output/quality_tuning_acceptance.rs"]
+#[cfg(test)] mod quality_tuning_acceptance;
