@@ -150,6 +150,9 @@ fn publish_digest_clip(mut info: ExportInfo, dir: &Path, stem: &str) -> StudioRe
 #[derive(Default)]
 struct Sink {
     encoder: Option<FfmpegOutput>,
+    cleanup: Option<JoinHandle<()>>,
+    #[cfg(all(test, windows))]
+    before_reap: Option<Box<dyn FnOnce() + Send>>,
     stats: OutputStats,
     started: Option<Instant>,
     accumulated: Duration,
@@ -831,12 +834,16 @@ impl StudioEngine {
 
     pub fn start_recording(&self, path: Option<PathBuf>) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
-        let scene = lock(&self.scene);
+        let mut scene = lock(&self.scene);
         if scene.output.recording.encoder.is_some() {
             return Err("Output is already running".into());
         }
         let settings = scene.project.output.clone();
+        let cleanup = scene.output.recording.cleanup.take();
         drop(scene);
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.join();
+        }
         let config = OutputPipeline::config(&settings)?;
         let path = path.unwrap_or_else(|| PathBuf::from(&settings.record_path));
         require_format(&path, config.record_format)?;
@@ -1060,7 +1067,7 @@ impl StudioEngine {
     }
     pub fn stop_recording(&self) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
-        let (encoder, active, dropped, elapsed) = {
+        let (encoder, cleanup, active, dropped, elapsed) = {
             let mut scene = lock(&self.scene);
             let sink = &scene.output.recording;
             // An immediate stop may precede the worker's first render.
@@ -1070,17 +1077,21 @@ impl StudioEngine {
             let sink = &mut scene.output.recording;
             let elapsed = sink.snapshot().elapsed_ms;
             let encoder = sink.encoder.take();
+            let cleanup = sink.cleanup.take();
             let dropped = sink.dropped;
             sink.stats.elapsed_ms = elapsed;
             sink.stats.live = false;
             scene.sync_output_flags();
-            (encoder, scene.output.active(), dropped, elapsed)
+            (encoder, cleanup, scene.output.active(), dropped, elapsed)
         };
         let joined = if active {
             Ok(())
         } else {
             worker.take().map_or(Ok(()), Worker::stop)
         };
+        if let Some(cleanup) = cleanup {
+            let _ = cleanup.join();
+        }
         let Some(encoder) = encoder else {
             joined?;
             let scene = lock(&self.scene);
@@ -1317,11 +1328,15 @@ impl StudioEngine {
     }
 
     pub fn get_system_capabilities(&self) -> SystemCapabilities {
-        let ffmpeg_available = tool_available("ffmpeg");
+        self.capabilities_with_ffmpeg("ffmpeg")
+    }
+
+    fn capabilities_with_ffmpeg(&self, bin: &str) -> SystemCapabilities {
+        let ffmpeg_available = tool_available(bin);
         let ffprobe_available = tool_available("ffprobe");
-        let encoders_by_codec = flat_output::ffmpeg::detect_encoders_by_codec("ffmpeg");
+        let encoders_by_codec = flat_output::ffmpeg::detect_encoders_by_codec(bin);
         let available_encoders = encoders_by_codec["h264"].clone();
-        let supported = cfg!(unix) && ffmpeg_available && !available_encoders.is_empty();
+        let supported = output_available(ffmpeg_available, &available_encoders);
         let capture = lock(&self.scene).capture_status();
         SystemCapabilities {
             background_removal: Some(BackgroundRemovalCapability {
@@ -1518,7 +1533,18 @@ impl Sink {
     }
 
     fn fail(&mut self, error: String) {
-        self.encoder.take();
+        if let Some(encoder) = self.encoder.take() {
+            // The worker lock serializes restart/stop; neither joins under scene.
+            #[cfg(all(test, windows))]
+            let before_reap = self.before_reap.take();
+            self.cleanup = Some(thread::spawn(move || {
+                #[cfg(all(test, windows))]
+                if let Some(hook) = before_reap {
+                    hook();
+                }
+                drop(encoder);
+            }));
+        }
         self.error = Some(error);
         self.stats = self.snapshot();
         self.stats.live = false;
@@ -1791,8 +1817,16 @@ fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<
     }
 }
 
+fn output_available(ffmpeg: bool, encoders: &[VideoEncoderKind]) -> bool {
+    flat_output::ffmpeg::win_plan::output_supported(std::env::consts::FAMILY)
+        && ffmpeg
+        && !encoders.is_empty()
+}
+
 fn tool_available(tool: &str) -> bool {
-    Command::new(tool)
+    let mut command = Command::new(tool);
+    flat_core::probe::apply_no_window(&mut command);
+    command
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -2554,65 +2588,6 @@ mod tests {
     }
 
     #[test]
-    fn six_track_recording_and_automatic_chat_marker() {
-        let engine = StudioEngine::new();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("six.mkv");
-        let mut project = engine.get_project();
-        project.output = OutputConfig {
-            width: 160,
-            height: 90,
-            fps: 10,
-            encoder: VideoEncoderKind::X264,
-            record_format: RecordFormat::Mkv,
-            record_audio_tracks: 63,
-            ..Default::default()
-        };
-        project.audio_sources.clear();
-        project.auto_highlight.enabled = true;
-        project.auto_highlight.chat_rate_per_min = 2;
-        engine
-            .import_project_json(&project.to_json().unwrap())
-            .unwrap();
-        engine.simulate_comment();
-        engine.simulate_comment();
-        engine.start_recording(Some(path.clone())).unwrap();
-        for _ in 0..3 {
-            lock(&engine.scene).output_tick();
-        }
-        engine.stop_recording().unwrap();
-        let markers = engine.get_project().highlights;
-        assert_eq!(markers.len(), 1);
-        assert_eq!(markers[0].label, "Chat surge");
-        assert!(lock(&engine.scene)
-            .output
-            .marks
-            .contains_key(&markers[0].id));
-        let probe = Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "a",
-                "-show_entries",
-                "stream_tags=title",
-                "-of",
-                "default=nw=1:nk=1",
-            ])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(probe.status.success());
-        assert_eq!(
-            String::from_utf8(probe.stdout)
-                .unwrap()
-                .lines()
-                .collect::<Vec<_>>(),
-            ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6"]
-        );
-    }
-
-    #[test]
     fn virtual_camera_failure_leaves_studio_idle() {
         let engine = StudioEngine::new();
         assert!(engine
@@ -2815,5 +2790,304 @@ mod tests {
             scene.render_program_dual(landscape_size, None),
             Ok((Some(frame), None)) if dimensions(&frame) == dimensions(&dual.landscape)
         ));
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod recording_tests {
+    use super::*;
+    #[test]
+    fn six_track_recording_and_automatic_chat_marker() {
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("six.mkv");
+        let mut project = engine.get_project();
+        project.output = OutputConfig {
+            width: 160,
+            height: 90,
+            fps: 10,
+            encoder: VideoEncoderKind::X264,
+            record_format: RecordFormat::Mkv,
+            record_audio_tracks: 63,
+            ..Default::default()
+        };
+        project.audio_sources.clear();
+        project.auto_highlight.enabled = true;
+        project.auto_highlight.chat_rate_per_min = 2;
+        engine
+            .import_project_json(&project.to_json().unwrap())
+            .unwrap();
+        engine.simulate_comment();
+        engine.simulate_comment();
+        engine.start_recording(Some(path.clone())).unwrap();
+        for _ in 0..3 {
+            lock(&engine.scene).output_tick();
+        }
+        engine.stop_recording().unwrap();
+        let markers = engine.get_project().highlights;
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].label, "Chat surge");
+        assert!(lock(&engine.scene)
+            .output
+            .marks
+            .contains_key(&markers[0].id));
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream_tags=title",
+                "-of",
+                "default=nw=1:nk=1",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert_eq!(
+            String::from_utf8(probe.stdout)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["Track 1", "Track 2", "Track 3", "Track 4", "Track 5", "Track 6"]
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_output_tests {
+    use super::*;
+    use flat_output::OutputError;
+    use std::{fs, net::TcpListener, process::Child, sync::mpsc};
+    fn studio() -> StudioEngine {
+        let engine = StudioEngine::new();
+        {
+            let mut scene = lock(&engine.scene);
+            let project = &mut scene.project;
+            project.output = OutputConfig {
+                width: 160,
+                height: 90,
+                fps: 10,
+                encoder: VideoEncoderKind::X264,
+                record_format: RecordFormat::Mp4,
+                ..Default::default()
+            };
+            project.dual_canvas.landscape.width = 160;
+            project.dual_canvas.landscape.height = 90;
+            project.audio_sources.clear();
+        }
+        engine
+    }
+    #[test]
+    fn capabilities_enable_recording_and_streaming_on_windows() {
+        let engine = studio();
+        let caps = engine.get_system_capabilities();
+        assert!(caps.ffmpeg_available && !caps.available_encoders.is_empty());
+        assert!(caps.recording_available && caps.streaming_available);
+        let missing = engine.capabilities_with_ffmpeg("flat-nonexistent-ffmpeg");
+        assert!(
+            !missing.ffmpeg_available
+                && !missing.recording_available
+                && !missing.streaming_available
+        );
+        assert!(!output_available(true, &[]));
+    }
+    #[test]
+    fn clip_export_rejects_active_recording_via_rename_or_hardlink() {
+        let engine = studio();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4");
+        let alias = dir.path().join("alias.mp4");
+        let renamed = dir.path().join("renamed.mp4");
+        let output = FfmpegOutput::record_mp4(FfmpegConfig::new(160, 90, 10), &path).unwrap();
+        lock(&engine.scene).output.recording.encoder = Some(output);
+        fs::hard_link(&path, &alias).unwrap();
+        fs::rename(&path, &renamed).unwrap();
+        for candidate in [alias, renamed] {
+            assert_eq!(
+                engine
+                    .export_highlight_clip(candidate, false, None)
+                    .unwrap_err(),
+                "The highlight path is already used by the active recording"
+            );
+        }
+        let output = lock(&engine.scene).output.recording.encoder.take();
+        drop(output);
+    }
+    #[test]
+    fn recording_failure_reaps_child_outside_scene_lock() {
+        let engine = Arc::new(studio());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restart.mp4");
+        let output = FfmpegOutput::record_mp4(FfmpegConfig::new(160, 90, 10), &path).unwrap();
+        let (ready, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        {
+            let mut scene = lock(&engine.scene);
+            let sink = &mut scene.output.recording;
+            sink.encoder = Some(output);
+            sink.before_reap = Some(Box::new(move || {
+                ready.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            }));
+            sink.fail("test failure".into());
+        }
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        let restart = engine.clone();
+        let worker = thread::spawn(move || restart.start_recording(Some(path)));
+        let now = Instant::now();
+        while lock(&engine.scene).output.recording.cleanup.is_some() {
+            assert!(now.elapsed() < Duration::from_secs(1));
+            thread::yield_now();
+        }
+        assert!(!worker.is_finished());
+        let (signal, acquired) = mpsc::channel();
+        let scene = engine.scene.clone();
+        let observer = thread::spawn(move || {
+            let _guard = lock(&scene);
+            signal.send(()).unwrap();
+        });
+        acquired.recv_timeout(Duration::from_millis(100)).unwrap();
+        observer.join().unwrap();
+        release.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+        engine.stop_recording().unwrap();
+    }
+    #[test]
+    fn stream_failure_redacts_key_and_srt_secret() {
+        for (url, secret) in [
+            ("rtmp://127.0.0.1/live/private-key", "private-key"),
+            (
+                "srt://127.0.0.1:9000?passphrase=private-passphrase",
+                "private-passphrase",
+            ),
+        ] {
+            let engine = studio();
+            // Make FFmpeg repeat the secret in a diagnostic outside the URL.
+            let mut config = FfmpegConfig::new(160, 90, 10);
+            config.extra_output_args = vec![format!("-invalid-{secret}")];
+            let failure = FfmpegOutput::stream_url(config, url)
+                .unwrap()
+                .finish()
+                .unwrap_err();
+            assert!(matches!(failure, OutputError::FfmpegFailed { .. }));
+            assert!(!format!("{failure} {failure:?}").contains(secret));
+
+            let result = engine.start_streaming_with(Some(url.into()), &|_, url| {
+                let error = OutputError::FfmpegFailed {
+                    status: "1".into(),
+                    stderr: url.as_str().into(),
+                };
+                assert_eq!(format!("{error:?}"), "FfmpegFailed(***)");
+                Err(error)
+            });
+            let message = result.unwrap_err();
+            assert_eq!(message, "Stream encoder failed");
+            assert!(!message.contains(secret));
+            assert!(!serde_json::to_string(&engine.get_output_stats())
+                .unwrap()
+                .contains(secret));
+        }
+    }
+    struct Receiver(Child);
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn receiver(id: &str, path: &Path) -> (Receiver, StreamTargetRequest) {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url = format!("rtmp://{addr}/live/{id}");
+        let mut cmd = Command::new("ffmpeg");
+        flat_core::probe::apply_no_window(&mut cmd);
+        let child = cmd
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-listen",
+                "1",
+                "-i",
+                &url,
+                "-c",
+                "copy",
+                "-f",
+                "flv",
+                "-flush_packets",
+                "1",
+            ])
+            .arg(path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        (
+            Receiver(child),
+            StreamTargetRequest {
+                id: id.into(),
+                name: id.into(),
+                platform: Default::default(),
+                orientation: Default::default(),
+                enabled: true,
+                url: Some(url),
+                url_base: None,
+                stream_key: None,
+                video_bitrate_kbps: None,
+            },
+        )
+    }
+    #[test]
+    fn multi_stream_one_destination_drop_other_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = studio();
+        let a = dir.path().join("a.flv");
+        let b = dir.path().join("b.flv");
+        let (first, req_a) = receiver("first", &a);
+        let (mut second, req_b) = receiver("second", &b);
+        thread::sleep(Duration::from_millis(400));
+        engine
+            .start_multi_stream_with(vec![req_a, req_b], &spawn_stream)
+            .unwrap();
+        let now = Instant::now();
+        while ![&a, &b]
+            .iter()
+            .all(|p| p.metadata().is_ok_and(|m| m.len() > 512))
+        {
+            assert!(
+                now.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                engine.get_output_stats().stream_targets
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+        drop(first);
+        let now = Instant::now();
+        while engine.get_output_stats().stream_targets[0].live {
+            assert!(now.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(100));
+        }
+        let size = b.metadata().unwrap().len();
+        let before = engine.get_output_stats().stream_targets[1].frames_written;
+        thread::sleep(Duration::from_millis(3100));
+        let status = engine.get_output_stats().stream_targets;
+        assert!(status[1].live && status[1].frames_written > before);
+        assert!(b.metadata().unwrap().len() > size);
+        assert!(engine
+            .stop_stream_target("second")
+            .unwrap()
+            .last_error
+            .is_none());
+        engine.stop_streaming().unwrap();
+        let now = Instant::now();
+        while second.0.try_wait().unwrap().is_none() {
+            assert!(now.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(30));
+        }
     }
 }

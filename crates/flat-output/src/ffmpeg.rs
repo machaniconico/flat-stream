@@ -1,3 +1,18 @@
+#[doc(hidden)]
+pub mod win_plan;
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, feature = "test-helpers"))]
+#[doc(hidden)]
+pub use windows::test_support;
+#[cfg(windows)]
+use windows::InputWriter as OutputWriter;
+#[cfg(not(windows))]
+type OutputWriter = InputWriter;
+#[cfg(windows)]
+type RecordingId = win_plan::FileIdentity;
+#[cfg(not(windows))]
+type RecordingId = (u64, u64);
 use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
 use crate::OutputError;
@@ -8,14 +23,16 @@ use flat_render::Frame;
 use std::collections::HashMap;
 #[cfg(unix)]
 use std::fs::File;
+use std::io;
 #[cfg(unix)]
 use std::io::Read;
-use std::io::{self, Write};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Child;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -34,7 +51,7 @@ const ENCODERS: [(VideoEncoderKind, &str); 6] = [
     (X264, "libx264"),
 ];
 
-#[cfg(any(test, unix))]
+#[cfg(any(test, unix, windows))]
 const MIN_AUTO_HARDWARE_DIMENSION: u32 = 256;
 
 pub fn parse_available_encoders(stdout: &str) -> Vec<VideoEncoderKind> {
@@ -46,6 +63,10 @@ fn parse_for_video(stdout: &str, video: VideoCodec) -> Vec<VideoEncoderKind> {
         .iter()
         .filter_map(|&(kind, _)| {
             let name = video_encoder(video, kind);
+            #[cfg(windows)]
+            if !win_plan::encoder_allowed(name, "windows") {
+                return None;
+            }
             if kind != X264 && name == video_encoder(video, X264) {
                 return None;
             }
@@ -88,17 +109,22 @@ fn spawn_error(bin: &str, source: io::Error) -> OutputError {
 }
 
 fn encoder_listing(bin: &str) -> Result<String, OutputError> {
-    let out = std::process::Command::new(bin)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map_err(|source| spawn_error(bin, source))?;
-    if !out.status.success() {
-        return Err(OutputError::FfmpegFailed {
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
+    #[cfg(windows)]
+    return windows::probe(bin, Command::new(bin).args(["-hide_banner", "-encoders"]));
+    #[cfg(not(windows))]
+    {
+        let out = std::process::Command::new(bin)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map_err(|source| spawn_error(bin, source))?;
+        if !out.status.success() {
+            return Err(OutputError::FfmpegFailed {
+                status: out.status.to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub fn resolve_encoder(
@@ -115,7 +141,7 @@ pub fn resolve_encoder(
         .unwrap_or(X264)
 }
 
-#[cfg(any(test, unix))]
+#[cfg(any(test, unix, windows))]
 fn resolve_auto_encoder(
     width: u32,
     height: u32,
@@ -179,7 +205,7 @@ pub fn validate_codec_container_compatibility(
 }
 
 // FFmpeg lists compiled-in drivers even on machines without the corresponding GPU.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKind, OutputError> {
     let video = config.video_codec;
     let mut available = parse_for_video(listing, video);
@@ -199,7 +225,7 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
                 video_encoder(video, kind)
             )));
         }
-        if requested != Auto || usable(&config.ffmpeg_bin, kind, video) {
+        if requested != Auto || usable(&config.ffmpeg_bin, kind, video)? {
             return Ok(kind);
         }
         available.retain(|&k| k != kind);
@@ -208,15 +234,16 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
 
 pub fn usable_encoders(bin: &str) -> Vec<VideoEncoderKind> {
     let mut available = detect_available_encoders(bin);
-    available.retain(|&kind| usable(bin, kind, VideoCodec::H264));
+    available.retain(|&kind| usable(bin, kind, VideoCodec::H264).unwrap_or(false));
     available
 }
 
-fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> bool {
+fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> Result<bool, OutputError> {
     if kind == X264 {
-        return true;
+        return Ok(true);
     }
     let mut probe = std::process::Command::new(bin);
+    #[cfg(not(windows))]
     if kind == Vaapi {
         probe.args(["-vaapi_device", "/dev/dri/renderD128"]);
     }
@@ -229,15 +256,23 @@ fn usable(bin: &str, kind: VideoEncoderKind, video: VideoCodec) -> bool {
         "-frames:v",
         "1",
     ]);
+    #[cfg(not(windows))]
     if kind == Vaapi {
         probe.args(["-vf", "format=nv12,hwupload"]);
     }
-    probe
-        .args(["-c:v", video_encoder(video, kind), "-f", "null", "-"])
+    probe.args(["-c:v", video_encoder(video, kind), "-f", "null", "-"]);
+    #[cfg(windows)]
+    return match windows::probe(bin, &mut probe) {
+        Ok(_) => Ok(true),
+        Err(OutputError::FfmpegFailed { .. }) => Ok(false),
+        Err(e) => Err(e),
+    };
+    #[cfg(not(windows))]
+    Ok(probe
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok_and(|s| s.success())
+        .is_ok_and(|s| s.success()))
 }
 
 #[derive(Debug, Clone)]
@@ -315,7 +350,7 @@ impl FfmpegConfig {
     }
 
     // Older projects implicitly recorded VP9/Opus in WebM while streaming H.264/AAC.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn recording_codecs(&self) -> (VideoCodec, AudioCodec) {
         match (self.record_format, self.video_codec, self.audio_codec) {
             (RecordFormat::Webm, VideoCodec::H264, AudioCodec::Aac) => {
@@ -413,7 +448,7 @@ impl FfmpegConfig {
         ]
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn encoding_args(&self, inputs: &[(u8, String)]) -> Vec<String> {
         let (video, audio) = self.recording_codecs();
         let encoder = video_encoder(video, self.encoder);
@@ -430,14 +465,16 @@ impl FfmpegConfig {
                 self.sample_rate.to_string(),
                 "-ac".to_string(),
                 self.channels.to_string(),
-                "-i".to_string(),
-                pipe.clone(),
             ]);
+            #[cfg(unix)]
+            args.extend(["-i".to_string(), pipe.clone()]);
+            #[cfg(windows)]
+            args.extend(win_plan::audio_input_args(pipe));
         }
         args.extend(["-map".to_string(), "0:v:0".to_string()]);
         for (index, (track, _)) in inputs.iter().enumerate() {
             args.extend(["-map".to_string(), format!("{}:a:0", index + 1)]);
-            if inputs.len() > 1 {
+            if inputs.len() > 1 || cfg!(windows) {
                 args.extend([
                     format!("-metadata:s:a:{index}"),
                     format!("title=Track {track}"),
@@ -720,15 +757,19 @@ impl InputWriter {
 pub struct FfmpegOutput {
     config: FfmpegConfig,
     target: OutputTarget,
+    #[cfg(not(windows))]
     child: Child,
-    video: Option<InputWriter>,
-    audio: Vec<InputWriter>,
+    #[cfg(windows)]
+    session: windows::Session,
+    video: Option<OutputWriter>,
+    audio: Vec<OutputWriter>,
+    #[cfg(not(windows))]
     stderr: Option<JoinHandle<String>>,
     finished: bool,
     stats: OutputStats,
-    /// `(dev, ino)` of the recording file, captured when the session starts so
+    /// Identity of the recording file, captured when the session starts so
     /// later renames of the recording path cannot hide it from clip exports.
-    file_id: Option<(u64, u64)>,
+    file_id: Option<RecordingId>,
 }
 
 impl FfmpegOutput {
@@ -736,7 +777,7 @@ impl FfmpegOutput {
         Self::new_filtered(config, target, None)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn new_filtered(
         config: FfmpegConfig,
         _target: OutputTarget,
@@ -748,7 +789,7 @@ impl FfmpegOutput {
         ))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn new_filtered(
         mut config: FfmpegConfig,
         target: OutputTarget,
@@ -782,15 +823,24 @@ impl FfmpegOutput {
                 "FLV supports only one audio track".into(),
             ));
         }
+        #[cfg(windows)]
+        if let OutputTarget::File(path) = &target {
+            win_plan::validate_record_path(path.to_str().unwrap_or_default())?;
+        }
         config.encoder = select_encoder(&config, &encoder_listing(&config.ffmpeg_bin)?)?;
         let mut command = Command::new(&config.ffmpeg_bin);
+        #[cfg(unix)]
         if config.encoder == Vaapi {
             command.args(["-vaapi_device", "/dev/dri/renderD128"]);
         }
         let mut inputs = Vec::new();
         let mut pipes = Vec::new();
+        #[cfg(unix)]
         let mut read_guards = Vec::new();
         for track in tracks {
+            #[cfg(windows)]
+            let (input, pipe) = windows::audio_pipe(pipes.len())?;
+            #[cfg(unix)]
             let (input, pipe, guard) =
                 attach_audio_input(&mut command).map_err(|source| OutputError::Io {
                     stream: "audio pipe",
@@ -798,6 +848,7 @@ impl FfmpegOutput {
                 })?;
             inputs.push((track, input));
             pipes.push(pipe);
+            #[cfg(unix)]
             read_guards.push(guard);
         }
         command
@@ -816,20 +867,26 @@ impl FfmpegOutput {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        #[cfg(unix)]
         let mut created_file = None;
+        #[cfg(unix)]
         let mut file_id = None;
         match &target {
             OutputTarget::File(path) => {
-                // Create the file before FFmpeg starts so its identity is known
-                // immediately. FFmpeg opens it with O_TRUNC under `-y` and
-                // `+faststart` rewrites in place, so the inode stays the same.
-                let (id, created) = open_output_file(path).map_err(|source| OutputError::Io {
-                    stream: "output file",
-                    source,
-                })?;
-                file_id = Some(id);
-                if created {
-                    created_file = Some(path.clone());
+                #[cfg(unix)]
+                {
+                    // Create the file before FFmpeg starts so its identity is known
+                    // immediately. FFmpeg opens it with O_TRUNC under `-y` and
+                    // `+faststart` rewrites in place, so the inode stays the same.
+                    let (id, created) =
+                        open_output_file(path).map_err(|source| OutputError::Io {
+                            stream: "output file",
+                            source,
+                        })?;
+                    file_id = Some(id);
+                    if created {
+                        created_file = Some(path.clone());
+                    }
                 }
                 command.args(match config.record_format {
                     RecordFormat::Mp4 => &["-f", "mp4", "-movflags", "+faststart"][..],
@@ -850,58 +907,63 @@ impl FfmpegOutput {
             }
         }
 
-        let child = command.spawn().map_err(|source| {
-            if let Some(path) = &created_file {
-                let _ = std::fs::remove_file(path);
-            }
-            spawn_error(&config.ffmpeg_bin, source)
-        })?;
-        drop(read_guards);
-        let mut output = Self {
-            config,
-            target,
-            child,
-            video: None,
-            audio: Vec::new(),
-            stderr: None,
-            finished: false,
-            stats: OutputStats::new(),
-            file_id,
-        };
-        let stdin = output.child.stdin.take().expect("ffmpeg stdin is piped");
-        let mut stderr = output.child.stderr.take().expect("ffmpeg stderr is piped");
-        output.stderr = Some(
-            thread::Builder::new()
-                .spawn(move || {
-                    let mut text = String::new();
-                    let _ = stderr.read_to_string(&mut text);
-                    text
-                })
-                .map_err(|source| OutputError::Io {
-                    stream: "ffmpeg stderr reader",
-                    source,
-                })?,
-        );
-        // FFmpeg probes and reads the inputs independently. Each writer must be
-        // able to make progress while the other waits for FFmpeg to read.
-        output.video =
-            Some(
-                InputWriter::spawn("video", stdin).map_err(|source| OutputError::Io {
-                    stream: "video",
-                    source,
-                })?,
+        #[cfg(windows)]
+        return windows::start(command, config, target, pipes);
+        #[cfg(unix)]
+        {
+            let child = command.spawn().map_err(|source| {
+                if let Some(path) = &created_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                spawn_error(&config.ffmpeg_bin, source)
+            })?;
+            drop(read_guards);
+            let mut output = Self {
+                config,
+                target,
+                child,
+                video: None,
+                audio: Vec::new(),
+                stderr: None,
+                finished: false,
+                stats: OutputStats::new(),
+                file_id,
+            };
+            let stdin = output.child.stdin.take().expect("ffmpeg stdin is piped");
+            let mut stderr = output.child.stderr.take().expect("ffmpeg stderr is piped");
+            output.stderr = Some(
+                thread::Builder::new()
+                    .spawn(move || {
+                        let mut text = String::new();
+                        let _ = stderr.read_to_string(&mut text);
+                        text
+                    })
+                    .map_err(|source| OutputError::Io {
+                        stream: "ffmpeg stderr reader",
+                        source,
+                    })?,
             );
-        for pipe in pipes {
-            output
-                .audio
-                .push(
-                    InputWriter::spawn("audio", pipe).map_err(|source| OutputError::Io {
-                        stream: "audio",
+            // FFmpeg probes and reads the inputs independently. Each writer must be
+            // able to make progress while the other waits for FFmpeg to read.
+            output.video =
+                Some(
+                    InputWriter::spawn("video", stdin).map_err(|source| OutputError::Io {
+                        stream: "video",
                         source,
                     })?,
                 );
+            for pipe in pipes {
+                output
+                    .audio
+                    .push(
+                        InputWriter::spawn("audio", pipe).map_err(|source| OutputError::Io {
+                            stream: "audio",
+                            source,
+                        })?,
+                    );
+            }
+            Ok(output)
         }
-        Ok(output)
     }
 
     pub fn record_mp4(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
@@ -952,6 +1014,8 @@ impl FfmpegOutput {
             return Err(OutputError::AlreadyFinished);
         }
         validate_frame(frame, self.config.width, self.config.height)?;
+        #[cfg(windows)]
+        self.session.check()?;
         self.video
             .as_ref()
             .ok_or(OutputError::AlreadyFinished)?
@@ -965,6 +1029,8 @@ impl FfmpegOutput {
             return Err(OutputError::AlreadyFinished);
         }
         self.validate_tracks(&[samples])?;
+        #[cfg(windows)]
+        self.session.check()?;
         self.write_tracks(&[samples])
     }
 
@@ -1037,6 +1103,8 @@ impl FfmpegOutput {
                 )
             })
         {
+            #[cfg(windows)]
+            self.session.check()?;
             self.stats.record_drop();
             return Ok(());
         }
@@ -1044,6 +1112,7 @@ impl FfmpegOutput {
         self.write_tracks(tracks)
     }
 
+    #[cfg(not(windows))]
     fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
         if let OutputTarget::Rtmp(_) | OutputTarget::Stream(_) = &self.target {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
@@ -1061,6 +1130,7 @@ impl FfmpegOutput {
         self.child.wait()
     }
 
+    #[cfg(not(windows))]
     pub fn finish(mut self) -> Result<OutputStats, OutputError> {
         // Signal both writers before waiting. They drain queued data and close
         // their pipes so FFmpeg can flush encoders and finalize the container.
@@ -1141,10 +1211,14 @@ fn open_output_file(path: &Path) -> io::Result<((u64, u64), bool)> {
 
 /// Returns true when writing to `candidate` would overwrite the recording.
 ///
-/// Checks both the current recording path and, on Unix, the identity cached
+/// Checks both the current recording path and the file identity cached
 /// when recording started. The cached identity still matches after the
 /// recording was renamed or when `candidate` is a hard link to it.
-fn targets_recording(recording: &Path, recording_id: Option<(u64, u64)>, candidate: &Path) -> bool {
+fn targets_recording(
+    recording: &Path,
+    recording_id: Option<RecordingId>,
+    candidate: &Path,
+) -> bool {
     if same_file(recording, candidate) {
         return true;
     }
@@ -1160,11 +1234,16 @@ fn targets_recording(recording: &Path, recording_id: Option<(u64, u64)>, candida
             Err(_) => true,
         };
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(id) = recording_id {
+        return windows::matches_identity(candidate, id);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = recording_id;
     false
 }
 
+#[cfg(not(windows))]
 impl Drop for FfmpegOutput {
     fn drop(&mut self) {
         if !self.finished {

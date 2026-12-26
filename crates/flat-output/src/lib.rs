@@ -61,6 +61,8 @@ pub enum OutputError {
     },
     #[error("invalid output configuration: {0}")]
     InvalidConfig(String),
+    #[error("ffmpeg output timed out")]
+    TimedOut,
     #[error("output has already finished")]
     AlreadyFinished,
 }
@@ -192,7 +194,7 @@ mod tests {
         assert!(matches!(rtmp_err, Some(OutputError::FfmpegNotFound(_))));
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn recording_and_streaming_report_unsupported_audio_pipe() {
         let dir = tempfile::tempdir().unwrap();

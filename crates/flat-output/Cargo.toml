@@ -21,3 +21,11 @@ rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[features]
+test-helpers = []
+
+[[bin]]
+name = "fake-ffmpeg"
+path = "tests/helpers/fake_ffmpeg.rs"
+required-features = ["test-helpers"]
