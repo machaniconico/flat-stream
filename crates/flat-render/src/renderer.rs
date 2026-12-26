@@ -841,28 +841,8 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
                 y += 14;
             }
         }
-        LayerKind::Camera { device_id } => {
-            draw_placeholder(frame, [24, 44, 38, 255], [38, 76, 62, 255], false, region);
-            let cx = region.local_x((wf * 0.5) as i64);
-            let cy = region.local_y((hf * 0.44) as i64);
-            let r = (wf.min(hf) * 0.22).max(4.0);
-            frame.fill_rounded_rect(
-                cx as f32 - r,
-                cy as f32 - r,
-                r * 2.0,
-                r * 2.0,
-                r,
-                [150, 200, 170, 200],
-                1.0,
-            );
-            let label = if device_id.is_empty() {
-                "CAMERA".to_string()
-            } else {
-                format!("CAMERA {device_id}")
-            };
-            let s = (scale_factor * 1.5).round().clamp(1.0, 3.0) as u32;
-            let ty = (hf - 10.0 * s as f32).max(4.0) as i64;
-            region.draw_text(frame, &label, 8, ty, s, [220, 255, 230, 255], 0.9);
+        LayerKind::Camera { .. } => {
+            frame.fill([18, 20, 26, 255]);
         }
         LayerKind::Guest { .. } | LayerKind::Media { .. } | LayerKind::Browser { .. } => {
             let (title, detail, accent) = match &layer.kind {

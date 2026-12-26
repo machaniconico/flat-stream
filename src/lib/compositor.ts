@@ -133,30 +133,9 @@ function drawGame(ctx: CanvasRenderingContext2D, r: Rect, time: number) {
   );
 }
 
-function drawCamera(ctx: CanvasRenderingContext2D, r: Rect, time: number) {
-  const t = time / 1000;
-  const bg = ctx.createLinearGradient(r.x, r.y, r.x + r.width, r.y + r.height);
-  bg.addColorStop(0, "#2b2a2e");
-  bg.addColorStop(1, "#4a403a");
-  ctx.fillStyle = bg;
+function drawCamera(ctx: CanvasRenderingContext2D, r: Rect) {
+  ctx.fillStyle = "#12141a";
   ctx.fillRect(r.x, r.y, r.width, r.height);
-  ctx.fillStyle = "rgba(255, 214, 160, 0.14)";
-  ctx.fillRect(r.x + r.width * 0.7, r.y + r.height * 0.08, r.width * 0.18, r.height * 0.42);
-  const unit = Math.min(r.width, r.height);
-  const cx = r.x + r.width * 0.5 + Math.sin(t * 0.8) * unit * 0.025;
-  const cy = r.y + r.height * 0.45 + Math.sin(t * 1.6) * unit * 0.008;
-  ctx.fillStyle = "#c9a58d";
-  ctx.beginPath();
-  ctx.ellipse(cx, cy, unit * 0.15, unit * 0.18, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#1c1f27";
-  ctx.beginPath();
-  ctx.ellipse(cx, cy - unit * 0.09, unit * 0.17, unit * 0.12, 0, Math.PI, 0);
-  ctx.fill();
-  ctx.fillStyle = "#35506b";
-  ctx.beginPath();
-  ctx.ellipse(cx, r.y + r.height * 1.02, unit * 0.38, unit * 0.34, 0, Math.PI, 0);
-  ctx.fill();
 }
 
 function drawColorBars(ctx: CanvasRenderingContext2D, r: Rect) {
@@ -229,8 +208,7 @@ function drawContent(
       break;
     }
     case "camera":
-      drawCamera(ctx, r, time);
-      sourceTag(ctx, r, `仮想ソース ${kind.device_id}`, scale);
+      drawCamera(ctx, r);
       break;
     case "window":
       ctx.fillStyle = "#1c212b";

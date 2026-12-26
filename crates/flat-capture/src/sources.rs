@@ -109,58 +109,7 @@ impl VideoSource for CameraMockSource {
     }
 
     fn capture_frame(&mut self) -> Result<Frame, CaptureError> {
-        let w = self.width;
-        let h = self.height;
-        let mut frame = Frame::new(w, h);
-        let shift = ((self.frame_index % 60) as f32 / 60.0) * 20.0;
-        for y in 0..h {
-            let t = y as f32 / h.max(1) as f32;
-            let base = [
-                (24.0 + 30.0 * t) as u8,
-                (52.0 + 60.0 * t) as u8,
-                (46.0 + 40.0 * t) as u8,
-                255,
-            ];
-            frame.fill_rect(0, y as i32, w as i32, 1, base, 1.0);
-        }
-        let head_r = (w.min(h) as f32 * 0.18).max(4.0);
-        let cx = w as f32 * 0.5 + (shift - 10.0) * 0.5;
-        let cy = h as f32 * 0.42;
-        frame.fill_rounded_rect(
-            cx - head_r,
-            cy - head_r,
-            head_r * 2.0,
-            head_r * 2.0,
-            head_r,
-            [178, 222, 196, 255],
-            1.0,
-        );
-        let body_w = head_r * 2.6;
-        let body_h = head_r * 1.8;
-        frame.fill_rounded_rect(
-            cx - body_w * 0.5,
-            cy + head_r * 0.6,
-            body_w,
-            body_h,
-            head_r * 0.6,
-            [70, 110, 96, 255],
-            1.0,
-        );
-        let indicator = if self.frame_index & 1 == 0 {
-            [255, 60, 60, 255]
-        } else {
-            [80, 80, 80, 255]
-        };
-        let dot = (w.min(h) / 24).max(3) as i32;
-        frame.fill_rounded_rect(
-            8.0,
-            8.0,
-            dot as f32,
-            dot as f32,
-            dot as f32 * 0.5,
-            indicator,
-            1.0,
-        );
+        let frame = Frame::filled(self.width, self.height, [18, 20, 26, 255]);
         self.frame_index = self.frame_index.wrapping_add(1);
         Ok(frame)
     }
