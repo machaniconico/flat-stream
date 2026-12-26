@@ -1420,8 +1420,13 @@ impl AudioSourceConfig {
     pub fn sanitize(&mut self) {
         self.record_tracks &= 0x3f;
         self.device_spec = self.device_spec.take().and_then(|mut spec| {
+            let original_len = spec.len();
             spec.retain(|c| !c.is_control());
             let trimmed = spec.trim();
+            // Keep an invalid explicit route invalid, never redirect it to a default device.
+            if trimmed.starts_with("dshow:") && trimmed.len() != original_len {
+                return Some("dshow:".into());
+            }
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
         self.gain_db = finite_or(self.gain_db, 0.0).clamp(-96.0, 24.0);

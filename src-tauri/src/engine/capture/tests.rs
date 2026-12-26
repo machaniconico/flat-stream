@@ -790,3 +790,284 @@ done
         .unwrap()
         .contains("-f pulse -i @DEFAULT_MONITOR@"));
 }
+
+#[test]
+fn dshow_routes_are_platform_and_kind_specific_even_after_sanitize() {
+    let windows = CaptureDevices {
+        windows: true,
+        ..Default::default()
+    };
+    let linux = CaptureDevices {
+        linux: true,
+        default_camera: true,
+        ..Default::default()
+    };
+    let id = "dshow:video=Live Gamer Ultra 2.1-Video";
+    assert!(matches!(
+        windows.video_device(VideoKind::Camera, id),
+        Some(FfmpegCaptureKind::Dshow { .. })
+    ));
+    assert!(linux.video_device(VideoKind::Camera, id).is_none());
+    for kind in [VideoKind::Screen, VideoKind::Window] {
+        assert!(windows.video_device(kind, id).is_none());
+    }
+    assert!(windows
+        .video_device(VideoKind::Camera, "dshow:audio=Mic")
+        .is_none());
+    for invalid in ["", "-x", " usb", "usb ", "usb\n", "a\tb", "cam:audio=mic"] {
+        assert!(windows
+            .video_device(VideoKind::Camera, &format!("dshow:video={invalid}"))
+            .is_none());
+        let mut source = AudioSourceConfig::new("dshow:audio=default", "test");
+        source.kind = AudioSourceKind::Microphone;
+        source.device_spec = Some(format!("dshow:audio={invalid}"));
+        source.sanitize();
+        assert!(windows.audio_device(&source).is_none());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn dshow_timeout_modes_disconnect_and_selective_rediscovery() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("ffmpeg");
+    fs::write(
+        &bin,
+        r#"#!/bin/sh
+echo "$$ $*" >> "$0.calls"
+case "$*" in
+    *"video=Other"*) cat "$0.frame"; exec sleep 15;;
+    *"audio="*) cat "$0.pcm";;
+    *"1920x1080 -framerate 60 -i"*) if [ -e "$0.ready" ]; then cat "$0.frame"; else exec sleep 15; fi;;
+    *"1920x1080"*) exit 1;;
+    *"1280x720"*) printf partial; exit 0;;
+    *) cat "$0.frame";;
+esac
+while [ ! -e "$0.stop" ]; do sleep 0.01; done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        bin.with_extension("frame"),
+        [8, 240, 35, 255].repeat(1280 * 720),
+    )
+    .unwrap();
+    fs::write(
+        bin.with_extension("pcm"),
+        0.25_f32.to_le_bytes().repeat(9600),
+    )
+    .unwrap();
+    let engine = StudioEngine::with_capture_devices(CaptureDevices {
+        windows: true,
+        ffmpeg: Some(bin.to_str().unwrap().into()),
+        ..Default::default()
+    });
+    let log = "[in#0 @ 123] \"Live Gamer Ultra 2.1-Video\" (video)\r\n[in#0 @ 123] \"HDMI/Line In (Live Gamer Ultra 2.1-Audio)\" (audio)\r\n";
+    let mut cameras = flat_capture::parse_ffmpeg_dshow_video_devices(log);
+    let audio = flat_audio::parse_ffmpeg_dshow_audio_devices(log);
+    assert_eq!((cameras.len(), audio.len()), (1, 1));
+    assert_eq!(
+        cameras[0].source_spec,
+        "dshow:video=Live Gamer Ultra 2.1-Video"
+    );
+    assert_eq!(
+        audio[0].device_spec,
+        "dshow:audio=HDMI/Line In (Live Gamer Ultra 2.1-Audio)"
+    );
+    let key = (VideoKind::Camera, cameras[0].id.clone());
+    let mut source = AudioSourceConfig::new("hdmi", "HDMI");
+    source.device_spec = Some(audio[0].device_spec.clone());
+    source.kind = AudioSourceKind::Microphone;
+    let mut scene = lock(&engine.scene);
+    let epoch = scene.project_epoch;
+    let open = |devices: &CaptureDevices| VideoInput::new(devices, key.0, &key.1);
+    let video = open(&scene.capture_devices);
+    scene.video_sources.insert(key.clone(), video);
+    scene.retry_video(epoch, &cameras);
+    let calls = || fs::read_to_string(bin.with_extension("calls")).unwrap();
+    let wait = |mut ready: Box<dyn FnMut() -> bool + '_>| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !ready() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let video = scene.video_sources.get_mut(&key).unwrap();
+    wait(Box::new(|| {
+        let frame = video.frame().unwrap();
+        frame.pixel(0, 0) == Some([8, 240, 35, 255])
+    }));
+    let args = calls();
+    let modes: Vec<_> = args
+        .lines()
+        .map(|s| {
+            s.split_once("100M ")
+                .unwrap()
+                .1
+                .split("-i ")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            "-video_size 1920x1080 -framerate 60 ",
+            "-video_size 1920x1080 -framerate 60000/1001 ",
+            "-video_size 1280x720 -framerate 60 ",
+            "-video_size 1280x720 -framerate 60000/1001 ",
+            ""
+        ]
+    );
+    #[cfg(target_os = "linux")]
+    for line in args.lines().take(4) {
+        assert!(!Path::new(&format!(
+            "/proc/{}",
+            line.split_whitespace().next().unwrap()
+        ))
+        .exists());
+    }
+    cameras.extend(flat_capture::parse_ffmpeg_dshow_video_devices(
+        "\"Other\" (video)",
+    ));
+    let other = (VideoKind::Camera, cameras[1].id.clone());
+    let live = VideoInput::new(&scene.capture_devices, other.0, &other.1);
+    scene.video_sources.insert(other.clone(), live);
+    scene.project.audio_sources = vec![source.clone()];
+    scene.mixer.add_source(source.clone()).unwrap();
+    let input = scene.audio_input(&source);
+    scene.audio_sources.insert(source.id.clone(), input);
+    scene.mix(480).unwrap();
+    wait(Box::new(|| {
+        scene.audio_sources["hdmi"].mode() == CaptureMode::Live
+            && scene.video_sources[&other].mode() == CaptureMode::Live
+    }));
+    assert!(calls()
+        .contains("-f dshow -i audio=HDMI/Line In (Live Gamer Ultra 2.1-Audio) -vn -f f32le"));
+    scene.retry_audio(epoch, &audio);
+    assert_eq!(scene.audio_sources["hdmi"].mode(), CaptureMode::Live);
+    fs::write(bin.with_extension("stop"), []).unwrap();
+    wait(Box::new(|| {
+        scene.audio_sources["hdmi"].failed() && scene.video_sources[&key].failed()
+    }));
+    scene.retry_video(epoch + 1, &cameras);
+    scene.retry_video(epoch, &cameras[1..]);
+    scene.retry_audio(epoch, &[]);
+    assert!(scene.video_sources.contains_key(&key));
+    assert!(scene.audio_sources["hdmi"].failed());
+    scene.retry_video(epoch, &cameras);
+    scene.retry_audio(epoch, &audio);
+    assert!(!scene.video_sources.contains_key(&key));
+    assert_eq!(scene.video_sources[&other].mode(), CaptureMode::Live);
+    fs::remove_file(bin.with_extension("stop")).unwrap();
+    scene.mix(480).unwrap();
+    wait(Box::new(|| {
+        scene.audio_sources["hdmi"].mode() == CaptureMode::Live
+    }));
+    fs::write(bin.with_extension("ready"), []).unwrap();
+    let mut reopened = open(&scene.capture_devices);
+    wait(Box::new(|| {
+        reopened.frame().unwrap();
+        reopened.mode() == CaptureMode::Live
+    }));
+    assert_eq!(scene.video_sources[&other].mode(), CaptureMode::Live);
+    assert_eq!(calls().matches("video=Other").count(), 1);
+}
+
+#[test]
+fn dshow_retries_saved_alternatives_when_only_one_device_remains() {
+    let a = "\"Cam\" (video, audio)\nAlternative name \"@A\"\n";
+    let b = "\"Cam\" (video, audio)\nAlternative name \"@B\"\n";
+    let both = format!("{a}{b}");
+    let key = (
+        VideoKind::Camera,
+        flat_capture::parse_ffmpeg_dshow_video_devices(&both)[0]
+            .id
+            .clone(),
+    );
+    let mut source = AudioSourceConfig::new("mic", "Mic");
+    source.kind = AudioSourceKind::Microphone;
+    source.device_spec = Some(
+        flat_audio::parse_ffmpeg_dshow_audio_devices(&both)[0]
+            .device_spec
+            .clone(),
+    );
+    assert_eq!(key.1, "dshow:video=@A");
+    assert_eq!(source.device_spec.as_deref(), Some("dshow:audio=@A"));
+
+    // Start with unavailable devices so both inputs are in fallback without spawning FFmpeg.
+    let engine = StudioEngine::with_capture_devices(CaptureDevices::default());
+    let mut scene = lock(&engine.scene);
+    let epoch = scene.project_epoch;
+    let video = VideoInput::new(&scene.capture_devices, key.0, &key.1);
+    let audio = scene.audio_input(&source);
+    assert!(video.failed() && audio.failed());
+    scene.video_sources.insert(key.clone(), video);
+    scene.audio_sources.insert(source.id.clone(), audio);
+    scene.project.audio_sources = vec![source];
+    scene.capture_devices.windows = true;
+
+    scene.retry_video(epoch, &flat_capture::parse_ffmpeg_dshow_video_devices(b));
+    scene.retry_audio(epoch, &flat_audio::parse_ffmpeg_dshow_audio_devices(b));
+    assert!(scene.video_sources.contains_key(&key));
+    assert!(scene.audio_sources["mic"].failed());
+
+    let cameras = flat_capture::parse_ffmpeg_dshow_video_devices(a);
+    let microphones = flat_audio::parse_ffmpeg_dshow_audio_devices(a);
+    assert_eq!(cameras[0].source_spec, "dshow:video=Cam");
+    assert_eq!(microphones[0].device_spec, "dshow:audio=Cam");
+    scene.retry_video(epoch, &cameras);
+    scene.retry_audio(epoch, &microphones);
+    assert!(!scene.video_sources.contains_key(&key));
+    assert!(!scene.audio_sources["mic"].failed());
+}
+
+#[test]
+fn dshow_retries_saved_names_when_duplicate_devices_appear() {
+    let first = "\"Cam\" (video)\nAlternative name \"@A\"\n\"Mic\" (audio)\nAlternative name \"@A\"\n";
+    let second = "\"Cam\" (video)\nAlternative name \"@B\"\n\"Mic\" (audio)\nAlternative name \"@B\"\n";
+    let key = (
+        VideoKind::Camera,
+        flat_capture::parse_ffmpeg_dshow_video_devices(first)[0]
+            .id
+            .clone(),
+    );
+    let mut source = AudioSourceConfig::new("mic", "Mic");
+    source.kind = AudioSourceKind::Microphone;
+    source.device_spec = Some(
+        flat_audio::parse_ffmpeg_dshow_audio_devices(first)[0]
+            .device_spec
+            .clone(),
+    );
+    assert_eq!(key.1, "dshow:video=Cam");
+    assert_eq!(source.device_spec.as_deref(), Some("dshow:audio=Mic"));
+
+    let engine = StudioEngine::with_capture_devices(CaptureDevices::default());
+    let mut scene = lock(&engine.scene);
+    let epoch = scene.project_epoch;
+    let video = VideoInput::new(&scene.capture_devices, key.0, &key.1);
+    let audio = scene.audio_input(&source);
+    assert!(video.failed() && audio.failed());
+    scene.video_sources.insert(key.clone(), video);
+    scene.audio_sources.insert(source.id.clone(), audio);
+    scene.project.audio_sources = vec![source];
+    scene.capture_devices.windows = true;
+
+    let both = format!("{first}{second}");
+    let cameras = flat_capture::parse_ffmpeg_dshow_video_devices(&both);
+    let microphones = flat_audio::parse_ffmpeg_dshow_audio_devices(&both);
+    assert_eq!(
+        cameras.iter().map(|t| t.source_spec.as_str()).collect::<Vec<_>>(),
+        ["dshow:video=@A", "dshow:video=@B"]
+    );
+    assert_eq!(
+        microphones.iter().map(|t| t.device_spec.as_str()).collect::<Vec<_>>(),
+        ["dshow:audio=@A", "dshow:audio=@B"]
+    );
+    scene.retry_video(epoch, &cameras);
+    scene.retry_audio(epoch, &microphones);
+    assert!(!scene.video_sources.contains_key(&key));
+    assert!(!scene.audio_sources["mic"].failed());
+}

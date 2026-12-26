@@ -393,8 +393,16 @@ impl FfmpegAudioSource {
                 "invalid audio capture format {sample_rate}Hz/{channels}ch"
             )));
         }
+        if input_args.windows(2).any(|pair| pair == ["-f", "dshow"])
+            && !matches!(input_args, [flag, driver, input, spec]
+                if flag == "-f" && driver == "dshow" && input == "-i"
+                && spec.strip_prefix("audio=").is_some_and(flat_core::probe::valid_dshow_selector))
+        {
+            return Err(AudioError::InvalidConfig("invalid DirectShow input".into()));
+        }
         let args = build_audio_capture_args(input_args, sample_rate, channels);
         let mut command = Command::new(ffmpeg_bin);
+        flat_core::probe::apply_no_window(&mut command);
         command
             .args(&args)
             .stdin(Stdio::null())

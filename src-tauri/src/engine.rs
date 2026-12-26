@@ -840,8 +840,12 @@ impl StudioEngine {
     }
 
     pub fn list_video_targets(&self) -> Vec<flat_capture::VideoCaptureTarget> {
-        let exclude = lock(&self.scene).output.texture_name();
+        let (exclude, epoch) = {
+            let scene = lock(&self.scene);
+            (scene.output.texture_name(), scene.project_epoch)
+        };
         let targets = flat_capture::devices::list_video_targets_excluding(exclude);
+        lock(&self.scene).retry_video(epoch, &targets);
         let mut specs = lock(&self.video_specs);
         *specs = Some(
             targets.iter().map(|target| target.source_spec.clone()).collect(),
@@ -861,7 +865,10 @@ impl StudioEngine {
     }
 
     pub fn list_audio_targets(&self) -> Vec<AudioCaptureTarget> {
-        discover_audio_targets()
+        let epoch = lock(&self.scene).project_epoch;
+        let targets = discover_audio_targets();
+        lock(&self.scene).retry_audio(epoch, &targets);
+        targets
     }
 
     pub fn get_audio_state(&self) -> Vec<AudioSourceConfig> {
@@ -1288,6 +1295,39 @@ impl StudioState {
         self.mixer = mixer;
         self.audio_sources = inputs;
         Ok(())
+    }
+
+    fn retry_video(&mut self, epoch: u64, targets: &[flat_capture::VideoCaptureTarget]) {
+        if epoch != self.project_epoch { return; }
+        // Reopen lazily on the next render, after the failed child has been dropped.
+        self.video_sources.retain(|(kind, id), input| {
+            let Some(selector) = id.strip_prefix("dshow:video=") else { return true };
+            !(*kind == VideoKind::Camera
+                && targets.iter().any(|t| {
+                    t.source_spec == *id
+                        || t.alternative_name.as_deref() == Some(selector)
+                        || t.name == selector
+                })
+                && input.failed())
+        });
+    }
+
+    fn retry_audio(&mut self, epoch: u64, targets: &[AudioCaptureTarget]) {
+        if epoch != self.project_epoch { return; }
+        for source in &self.project.audio_sources {
+            let spec = source.device_spec.as_deref().unwrap_or(&source.id);
+            let Some(selector) = spec.strip_prefix("dshow:audio=") else { continue };
+            if targets.iter().any(|t| {
+                t.device_spec == spec
+                    || t.alternative_name.as_deref() == Some(selector)
+                    || t.name == selector
+            })
+                && self.audio_sources.get(&source.id).is_some_and(AudioInput::failed)
+            {
+                let input = self.audio_input(source);
+                self.audio_sources.insert(source.id.clone(), input);
+            }
+        }
     }
 
     fn audio_input(&self, source: &AudioSourceConfig) -> AudioInput {

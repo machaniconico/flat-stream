@@ -3,6 +3,27 @@ use flat_render::Frame;
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshowMode {
+    Hd1080p60,
+    Hd1080p5994,
+    Hd720p60,
+    Hd720p5994,
+    Native,
+}
+
+impl DshowMode {
+    fn format(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Hd1080p60 => Some(("1920x1080", "60")),
+            Self::Hd1080p5994 => Some(("1920x1080", "60000/1001")),
+            Self::Hd720p60 => Some(("1280x720", "60")),
+            Self::Hd720p5994 => Some(("1280x720", "60000/1001")),
+            Self::Native => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FfmpegCaptureKind {
     MediaFile {
@@ -24,6 +45,10 @@ pub enum FfmpegCaptureKind {
         display: String,
         offset_x: i32,
         offset_y: i32,
+    },
+    Dshow {
+        device: String,
+        mode: DshowMode,
     },
     V4l2 {
         device: String,
@@ -130,6 +155,28 @@ fn capture_args(
             }
             args.extend(["-i".to_string(), input]);
         }
+        FfmpegCaptureKind::Dshow { device, mode } => {
+            args.extend([
+                "-f".into(),
+                "dshow".into(),
+                "-rtbufsize".into(),
+                "100M".into(),
+            ]);
+            if let Some((size, rate)) = mode.format().filter(|_| !native_size) {
+                args.extend([
+                    "-video_size".into(),
+                    size.into(),
+                    "-framerate".into(),
+                    rate.into(),
+                ]);
+            }
+            args.extend([
+                "-i".into(),
+                format!("video={device}"),
+                "-vsync".into(),
+                "passthrough".into(),
+            ]);
+        }
         FfmpegCaptureKind::V4l2 { device } => {
             args.extend(["-f".to_string(), "v4l2".to_string()]);
             if !native_size {
@@ -151,7 +198,9 @@ fn capture_args(
             ]);
         }
     }
-    let scale = if native_size && matches!(kind, FfmpegCaptureKind::V4l2 { .. }) {
+    let scale = if matches!(kind, FfmpegCaptureKind::Dshow { .. }) {
+        format!("scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+    } else if native_size && matches!(kind, FfmpegCaptureKind::V4l2 { .. }) {
         format!("fps={fps},scale={width}:{height}")
     } else {
         format!("scale={width}:{height}")
@@ -208,8 +257,15 @@ impl FfmpegCaptureSource {
         {
             return Err(CaptureError::InvalidConfig("invalid media path".into()));
         }
+        if matches!(&kind, FfmpegCaptureKind::Dshow { device, .. } if !flat_core::probe::valid_dshow_selector(device))
+        {
+            return Err(CaptureError::InvalidConfig(
+                "invalid DirectShow input".into(),
+            ));
+        }
         let args = capture_args(&kind, width, height, fps, native_size);
         let mut command = Command::new(ffmpeg_bin);
+        flat_core::probe::apply_no_window(&mut command);
         command
             .args(&args)
             .stdin(Stdio::null())
@@ -273,6 +329,7 @@ fn capture_kind_name(kind: &FfmpegCaptureKind) -> &'static str {
         FfmpegCaptureKind::Monitor { .. } => "monitor",
         FfmpegCaptureKind::Window { .. } => "window",
         FfmpegCaptureKind::X11Grab { .. } => "x11grab",
+        FfmpegCaptureKind::Dshow { .. } => "dshow",
         FfmpegCaptureKind::V4l2 { .. } => "v4l2",
         FfmpegCaptureKind::Lavfi { .. } => "lavfi",
     }
@@ -351,6 +408,36 @@ fn media_file_args_and_validation() {
                 1,
                 1
             ),
+            Err(CaptureError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[test]
+fn dshow_separates_input_and_output_and_validates_before_spawn() {
+    let kind = FfmpegCaptureKind::Dshow {
+        device: "機器 / A (USB)".into(),
+        mode: DshowMode::Hd1080p5994,
+    };
+    for native in [false, true] {
+        let args = capture_args(&kind, 1280, 720, 60, native);
+        let pos = args.iter().position(|a| a == "-i").unwrap();
+        assert_eq!(args[pos + 1], "video=機器 / A (USB)");
+        let input = args[..pos].join(" ");
+        assert!(input.contains("-f dshow -rtbufsize 100M"));
+        assert_eq!(input.contains("-video_size"), !native);
+        assert_eq!(input.contains("-framerate"), !native);
+        assert!(native || input.ends_with("-video_size 1920x1080 -framerate 60000/1001"));
+        let output = args[pos + 2..].join(" ");
+        assert!(output.contains("scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720"));
+        assert!(output.contains("-vsync passthrough"));
+        assert!(!args.iter().any(|arg| arg == "-fps_mode"));
+        assert!(!output.contains("fps="));
+        assert!(output.ends_with("-f rawvideo -pix_fmt rgba pipe:1"));
+    }
+    for (w, h, fps) in [(0, 720, 60), (1280, 0, 60), (1280, 720, 0)] {
+        assert!(matches!(
+            FfmpegCaptureSource::new("unused", kind.clone(), w, h, fps),
             Err(CaptureError::InvalidConfig(_))
         ));
     }

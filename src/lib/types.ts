@@ -424,6 +424,7 @@ export type CaptureMode = "live" | "virtual" | "fallback";
 export type VideoTargetKind = "screen" | "window" | "camera";
 
 export interface VideoCaptureTarget {
+  ambiguous?: boolean;
   id: string;
   name: string;
   kind: VideoTargetKind;
@@ -639,6 +640,7 @@ export type AudioTargetKind = "application" | "microphone" | "system_audio";
 export type AudioBackendKind = "pulse" | "pipe_wire" | "wasapi" | "dshow" | "virtual";
 
 export interface AudioCaptureTarget {
+  ambiguous?: boolean;
   id: string;
   name: string;
   kind: AudioTargetKind;

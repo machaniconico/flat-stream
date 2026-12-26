@@ -30,6 +30,7 @@ import { isPrivacyLayer, sortByZ } from "../lib/scene";
 import type { Layer } from "../lib/types";
 import { currentSlide, useStudio, type NewLayerType } from "../store/studio";
 import { LayerContextMenu, layerIcon, layerMoveFlags, toggleLayerTransform, type MenuAnchor } from "./LayerContextMenu";
+import { CameraPickerModal } from "./CameraPickerModal";
 import { WindowPickerModal } from "./WindowPickerModal";
 
 const ADD: { type: NewLayerType; label: string; Icon: LucideIcon }[] = [
@@ -147,6 +148,8 @@ export function LayerPanel() {
   const selectedId = useStudio((s) => s.selectedLayerId);
   const layers = slide ? sortByZ(slide.layers).reverse() : [];
   const [menu, setMenu] = useState<(MenuAnchor & { layerId: string; slideId: string }) | null>(null);
+  const desktop = useStudio((s) => s.api.backend === "tauri");
+  const [cameraPickerOpen, setCameraPickerOpen] = useState(false);
   const [windowPickerOpen, setWindowPickerOpen] = useState(false);
   const firstAddButton = useRef<HTMLButtonElement>(null);
   const closeMenu = useCallback(() => setMenu(null), []);
@@ -175,9 +178,10 @@ export function LayerPanel() {
                 type="button"
                 title={type === "guest" ? "URL コラボ" : undefined}
                 className={`btn !justify-start !px-2 pointer-coarse:min-h-11 ${type === "guest" || type === "widget" ? "col-span-2" : ""}`}
-                aria-haspopup={type === "window" ? "dialog" : undefined}
+                aria-haspopup={type === "window" || (desktop && type === "camera") ? "dialog" : undefined}
                 onClick={() => {
                   if (type === "window") setWindowPickerOpen(true);
+                  else if (desktop && type === "camera") setCameraPickerOpen(true);
                   else void useStudio.getState().addLayer(type);
                 }}
               >
@@ -218,6 +222,7 @@ export function LayerPanel() {
           )}
         </div>
       </aside>
+      {cameraPickerOpen && <CameraPickerModal onClose={() => setCameraPickerOpen(false)} />}
       {windowPickerOpen && <WindowPickerModal onClose={() => setWindowPickerOpen(false)} />}
       {menu && menuLayer && (
         <LayerContextMenu

@@ -1,4 +1,6 @@
-use flat_core::probe::probe;
+use flat_core::probe::{
+    dshow_devices, probe, probe_with_timeout, DshowKind, DEFAULT_TIMEOUT, DSHOW_ARGS, DSHOW_TIMEOUT,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -23,6 +25,10 @@ pub enum AudioBackendKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioCaptureTarget {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+    #[serde(skip)]
+    pub alternative_name: Option<String>,
     pub id: String,
     pub name: String,
     pub kind: AudioTargetKind,
@@ -40,6 +46,8 @@ impl AudioCaptureTarget {
         device_spec: String,
     ) -> Self {
         Self {
+            ambiguous: false,
+            alternative_name: None,
             id: device_spec.clone(),
             name: name.into(),
             kind,
@@ -213,27 +221,10 @@ pub fn parse_pw_cli_nodes(output: &str) -> Vec<AudioCaptureTarget> {
 }
 
 pub fn parse_ffmpeg_dshow_audio_devices(stderr: &str) -> Vec<AudioCaptureTarget> {
-    let mut legacy_audio = false;
-    stderr
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let line = if line.starts_with("[dshow @") {
-                line.split_once(']')?.1.trim()
-            } else {
-                line
-            };
-            if line.starts_with("DirectShow ") {
-                legacy_audio = line.starts_with("DirectShow audio devices");
-                return None;
-            }
-            let (name, suffix) = line.strip_prefix('"')?.rsplit_once('"')?;
-            if !valid_audio_device_name(name)
-                || name.contains(':')
-                || !(suffix.trim() == "(audio)" || (legacy_audio && suffix.trim().is_empty()))
-            {
-                return None;
-            }
+    dshow_devices(stderr, DshowKind::Audio)
+        .into_iter()
+        .map(|device| {
+            let name = device.name;
             let lower = name.to_ascii_lowercase();
             let kind = if ["stereo mix", "cable output", "loopback"]
                 .iter()
@@ -243,49 +234,45 @@ pub fn parse_ffmpeg_dshow_audio_devices(stderr: &str) -> Vec<AudioCaptureTarget>
             } else {
                 AudioTargetKind::Microphone
             };
-            Some(AudioCaptureTarget::new(
+            let mut target = AudioCaptureTarget::new(
                 name,
                 kind,
                 AudioBackendKind::Dshow,
-                format!("dshow:audio={name}"),
-            ))
+                format!("dshow:audio={}", device.selector),
+            );
+            target.ambiguous = device.ambiguous;
+            target.alternative_name = device.alternative_name;
+            target
         })
         .collect()
 }
 
 pub fn discover_audio_targets() -> Vec<AudioCaptureTarget> {
-    discover_with(std::env::consts::OS, probe)
+    discover_with(std::env::consts::OS, probe_with_timeout)
 }
 
 fn discover_with(
     os: &str,
-    probe: impl Fn(&str, &[&str], bool) -> Option<String>,
+    probe: impl Fn(&str, &[&str], bool, std::time::Duration) -> Option<String>,
 ) -> Vec<AudioCaptureTarget> {
     let mut targets = Vec::new();
     if os == "linux" {
-        if let Some(output) = probe("pactl", &["list", "sink-inputs"], false) {
+        if let Some(output) = probe("pactl", &["list", "sink-inputs"], false, DEFAULT_TIMEOUT) {
             targets.extend(parse_pactl_sink_inputs(&output));
         }
-        if let Some(output) = probe("pactl", &["list", "short", "sources"], false) {
+        if let Some(output) = probe(
+            "pactl",
+            &["list", "short", "sources"],
+            false,
+            DEFAULT_TIMEOUT,
+        ) {
             targets.extend(parse_pactl_short_sources(&output));
         }
-        if let Some(output) = probe("pw-cli", &["ls", "Node"], false) {
+        if let Some(output) = probe("pw-cli", &["ls", "Node"], false, DEFAULT_TIMEOUT) {
             targets.extend(parse_pw_cli_nodes(&output));
         }
     } else if os == "windows" {
-        if let Some(output) = probe(
-            "ffmpeg",
-            &[
-                "-hide_banner",
-                "-list_devices",
-                "true",
-                "-f",
-                "dshow",
-                "-i",
-                "dummy",
-            ],
-            true,
-        ) {
+        if let Some(output) = probe("ffmpeg", DSHOW_ARGS, true, DSHOW_TIMEOUT) {
             targets.extend(parse_ffmpeg_dshow_audio_devices(&output));
         }
     }
@@ -424,7 +411,8 @@ Sink Input #23
 
     #[test]
     fn discovery_selects_platform_probes_and_keeps_the_first_spec() {
-        let targets = discover_with("linux", |program, args, stderr| {
+        let targets = discover_with("linux", |program, args, stderr, timeout| {
+            assert_eq!(timeout, DEFAULT_TIMEOUT);
             assert!(!stderr);
             match (program, args) {
                 ("pactl", ["list", "short", "sources"]) => Some("1\tmic\n2\tmic".into()),
@@ -437,7 +425,8 @@ Sink Input #23
         assert_eq!(targets[0].device_spec, "pulse:sink-input:1");
         assert_eq!(targets[1].device_spec, "pulse:mic");
 
-        let targets = discover_with("windows", |program, args, stderr| {
+        let targets = discover_with("windows", |program, args, stderr, timeout| {
+            assert_eq!(timeout, DSHOW_TIMEOUT);
             assert_eq!(program, "ffmpeg");
             assert_eq!(
                 args,
@@ -456,7 +445,7 @@ Sink Input #23
         });
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].device_spec, "dshow:audio=Mic");
-        assert!(discover_with("linux", |_, _, _| None).is_empty());
+        assert!(discover_with("linux", |_, _, _, _| None).is_empty());
     }
 
     #[cfg(unix)]

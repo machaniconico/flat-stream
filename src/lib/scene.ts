@@ -250,7 +250,8 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
   if (source.invert_polarity !== true) delete rest.invert_polarity;
   if (source.mono_downmix !== true) delete rest.mono_downmix;
   // model.rs の sanitize と同じく、空になった指定は項目ごと落とす
-  const spec = device_spec?.replace(/\p{Cc}/gu, "").trim();
+  const cleaned = device_spec?.replace(/\p{Cc}/gu, "").trim();
+  const spec = cleaned?.startsWith("dshow:") && cleaned !== device_spec ? "dshow:" : cleaned;
   return {
     ...rest,
     ...(spec ? { device_spec: spec } : {}),

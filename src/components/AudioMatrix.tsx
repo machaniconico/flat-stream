@@ -40,14 +40,14 @@ const TARGET_GROUPS: { kind: AudioTargetKind; label: string }[] = [
   { kind: "system_audio", label: "システム音声" },
 ];
 
-function TargetOptions({ targets }: { targets: AudioCaptureTarget[] }) {
+export function TargetOptions({ targets }: { targets: AudioCaptureTarget[] }) {
   return TARGET_GROUPS.map(({ kind, label }) => {
     const group = targets.filter((target) => target.kind === kind);
     return group.length ? (
       <optgroup key={kind} label={label}>
         {group.map((target) => (
           <option key={target.deviceSpec} value={target.deviceSpec}>
-            {target.name}
+            {target.name}{target.ambiguous ? " (" + target.deviceSpec.replace(/^dshow:audio=/, "") + ")" : ""}
           </option>
         ))}
       </optgroup>

@@ -63,7 +63,7 @@ function VideoPicker({ kind, onChange }: { kind: VideoKind; onChange: (value: Vi
             {!selected && <option value={value}>{value ? "手動指定（未検出）" : "未指定"}</option>}
             {targets.map((target) => (
               <option key={target.id} value={target.sourceSpec}>
-                {target.name}{target.width && target.height ? ` (${target.width}×${target.height})` : ""}
+                {target.name}{target.ambiguous ? " (" + target.sourceSpec.replace(/^dshow:video=/, "") + ")" : ""}{target.width && target.height ? ` (${target.width}×${target.height})` : ""}
               </option>
             ))}
           </select>

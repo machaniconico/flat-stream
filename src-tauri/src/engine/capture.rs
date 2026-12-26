@@ -4,6 +4,7 @@ use flat_audio::{
     AudioCapture, AudioError, FfmpegAudioSource, HybridAudioCaptureSource, NativeAudioBackend,
     NativeAudioConfig, NativeAudioTarget, VirtualToneSource,
 };
+use flat_capture::ffmpeg::DshowMode;
 use flat_capture::{
     CameraMockSource, CaptureError, ColorBarsSource, FfmpegCaptureKind, FfmpegCaptureSource,
     HybridCaptureSource, NativeCaptureBackend, NativeCaptureConfig, NativeCaptureTarget,
@@ -84,6 +85,16 @@ impl CaptureDevices {
     }
 
     fn video_device(&self, kind: VideoKind, id: &str) -> Option<FfmpegCaptureKind> {
+        if id.trim_start().starts_with("dshow:") {
+            let device = id.strip_prefix("dshow:video=")?;
+            return (self.windows
+                && kind == VideoKind::Camera
+                && flat_core::probe::valid_dshow_selector(device))
+            .then(|| FfmpegCaptureKind::Dshow {
+                device: device.into(),
+                mode: DshowMode::Hd1080p60,
+            });
+        }
         if !self.linux || is_virtual(id) {
             return None;
         }
@@ -163,8 +174,7 @@ impl CaptureDevices {
                 }
                 "dshow" if self.windows => {
                     let name = device.strip_prefix("audio=")?;
-                    (valid_audio_device_name(name) && !name.contains(':'))
-                        .then(|| ("dshow", device.into()))
+                    flat_core::probe::valid_dshow_selector(name).then(|| ("dshow", device.into()))
                 }
                 _ => None,
             };
@@ -410,6 +420,15 @@ struct CaptureInput<B, F> {
 }
 
 impl<B: Default + Send + 'static, F> CaptureInput<B, F> {
+    // A pending first packet also displays fallback, but must not be restarted.
+    fn failed(&self) -> bool {
+        self.fallback_mode == CaptureMode::Fallback
+            && self
+                .live
+                .as_ref()
+                .is_none_or(|live| live.expired(&lock(&live.feed)))
+    }
+
     fn mode(&self) -> CaptureMode {
         if let Some(live) = &self.live {
             let feed = lock(&live.feed);
@@ -438,7 +457,32 @@ fn start_video(mut process: FfmpegCaptureSource) -> Option<LiveCapture<Option<Fr
     LiveCapture::start(process, read, |latest, frame| *latest = Some(frame))
 }
 
-pub(super) struct VideoInput(CaptureInput<Option<Frame>, Box<dyn VideoSource + Send>>);
+struct DshowStartup {
+    bin: String,
+    device: String,
+    remaining: std::array::IntoIter<DshowMode, 5>,
+}
+
+impl DshowStartup {
+    fn next(&mut self) -> Option<LiveCapture<Option<Frame>>> {
+        let mode = self.remaining.next()?;
+        let kind = FfmpegCaptureKind::Dshow {
+            device: self.device.clone(),
+            mode,
+        };
+        let open = if mode != DshowMode::Native {
+            FfmpegCaptureSource::new
+        } else {
+            FfmpegCaptureSource::native_input
+        };
+        start_video(open(&self.bin, kind, 1280, 720, 60).ok()?)
+    }
+}
+
+pub(super) struct VideoInput(
+    CaptureInput<Option<Frame>, Box<dyn VideoSource + Send>>,
+    Option<DshowStartup>,
+);
 
 impl VideoInput {
     pub(super) fn new(devices: &CaptureDevices, kind: VideoKind, id: &str) -> Self {
@@ -473,7 +517,26 @@ impl VideoInput {
         } else {
             (1280, 720)
         };
-        let live = if let Some(target) = target {
+        let mut startup = None;
+        let live = if let Some(FfmpegCaptureKind::Dshow { device, mode }) = device {
+            let mut modes = DshowStartup {
+                bin: devices.ffmpeg().into(),
+                device,
+                remaining: [
+                    mode,
+                    DshowMode::Hd1080p5994,
+                    DshowMode::Hd720p60,
+                    DshowMode::Hd720p5994,
+                    DshowMode::Native,
+                ]
+                .into_iter(),
+            };
+            let live = modes.next();
+            if live.is_some() {
+                startup = Some(modes);
+            }
+            live
+        } else if let Some(target) = target {
             let config = NativeCaptureConfig::new(target, width, height, 30);
             let bin = devices.ffmpeg().to_owned();
             LiveCapture::native(
@@ -506,11 +569,24 @@ impl VideoInput {
         } else {
             CaptureMode::Fallback
         };
-        Self(CaptureInput {
-            live,
-            fallback,
-            fallback_mode,
-        })
+        Self(
+            CaptureInput {
+                live,
+                fallback,
+                fallback_mode,
+            },
+            startup,
+        )
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.0.failed()
+            && (self.1.as_ref().is_none_or(|s| s.remaining.len() == 0)
+                || self
+                    .0
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| lock(&live.feed).latest.is_some()))
     }
 
     pub(super) fn mode(&self) -> CaptureMode {
@@ -518,6 +594,25 @@ impl VideoInput {
     }
 
     pub(super) fn frame(&mut self) -> Result<Frame, CaptureError> {
+        if let (Some(startup), Some(live)) = (&mut self.1, &self.0.live) {
+            let feed = lock(&live.feed);
+            if feed.latest.is_some() {
+                // A disconnect after a complete frame requires explicit rediscovery.
+                self.1 = None;
+            } else {
+                let expired = live.expired(&feed);
+                drop(feed);
+                if !expired {
+                    return self.0.fallback.capture_frame();
+                }
+                self.0.live = None; // reap before opening this exclusive device again
+                self.0.live = startup.next();
+                if self.0.live.is_none() {
+                    self.1 = None;
+                }
+                return self.0.fallback.capture_frame();
+            }
+        }
         if let Some(frame) = self.0.live_data(|latest| latest.clone()) {
             return Ok(frame);
         }
@@ -668,6 +763,10 @@ impl AudioInput {
 
     pub(super) fn mode(&self) -> CaptureMode {
         self.input.mode()
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.device.is_none() && self.native.is_none() && self.input.failed()
     }
 
     pub(super) fn samples(

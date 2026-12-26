@@ -180,7 +180,7 @@ export interface StudioState {
   replayTransition(): Promise<void>;
 
   selectLayer(layerId: string | null): void;
-  addLayer(type: NewLayerType, windowTarget?: Pick<VideoCaptureTarget, "sourceSpec" | "name">): Promise<void>;
+  addLayer(type: NewLayerType, target?: Pick<VideoCaptureTarget, "sourceSpec" | "name">): Promise<boolean>;
   /** onlySlideId を指定すると、その ID の層でも指定スライドだけを更新する(目隠しの全スライド同期をしない) */
   patchLayer(layerId: string, patch: (layer: Layer) => Layer, onlySlideId?: string, group?: symbol): void;
   commitRect(layerId: string, rect: Rect, snap: boolean, group?: symbol): Promise<void>;
@@ -231,11 +231,11 @@ export interface StudioState {
   refreshWhisper(): Promise<void>;
   /** チャット接続中・文字起こし中の状態、コメント、字幕を取り込む */
   pollLive(): Promise<void>;
-  refreshVideoTargets(): Promise<void>;
-  refreshAudioTargets(): Promise<void>;
+  refreshVideoTargets(): Promise<VideoCaptureTarget[] | undefined>;
+  refreshAudioTargets(): Promise<AudioCaptureTarget[] | undefined>;
   /** null で割り当てを解除する */
   bindAudioTarget(sourceId: string, target: AudioCaptureTarget | null): void;
-  addAudioSourceFromTarget(target: AudioCaptureTarget): Promise<void>;
+  addAudioSourceFromTarget(target: AudioCaptureTarget): Promise<boolean>;
 }
 
 const PRIVACY_Z = 100000;
@@ -267,6 +267,7 @@ let revision = 0;
 // プロジェクトの世代。切替(読込・プリセット適用)で進める。書き込みは積んだ時の世代を捕捉し、
 // 実行時・完了時に世代が変わっていたらエンジンへ送らず結果も「元に戻す」も捨てる(write / switchProject で一元判定)
 let projectEpoch = 0;
+export const getProjectEpoch = () => projectEpoch;
 // レイヤーごとの最新の移動(commitRect)。同じ層への新しい移動が始まったら古いスナップ応答を捨てる
 let moveSeq = 0;
 const latestMove = new Map<string, number>();
@@ -278,8 +279,6 @@ let outputSeq = 0;
 let updateSession = 0;
 let chatSeq = 0;
 let whisperSeq = 0;
-let targetSeq = 0;
-let videoTargetSeq = 0;
 // 字幕の表示を画面から変えた回数。それより前に始めた状態取得は表示を変えない
 let subtitleSeq = 0;
 // エンジンへ送信中の字幕操作(表示・消去)の数。送信中に始めた状態取得は操作前の表示を返しうるので表示に使わない
@@ -664,9 +663,10 @@ export const useStudio = create<StudioState>()((set, get) => {
     // 追加した層の z が既存の目隠し以上なら目隠しを繰り上げる
     if (!privacy) keepPrivacyOnTop(group);
     set({ selectedLayerId: layer.id, tab: "inspector" });
-    await write("ソースの追加に失敗しました", async () => {
+    return (await write("ソースの追加に失敗しました", async () => {
       for (const slideId of targets) await api().addLayer(slideId, layer);
-    });
+      return true;
+    })) ?? false;
   };
 
   const loadProject = (project: Project, completed: string[] = []) => {
@@ -714,6 +714,35 @@ export const useStudio = create<StudioState>()((set, get) => {
 
   const setPending = (key: keyof StudioState["pending"], value: boolean) =>
     set((s) => ({ pending: { ...s.pending, [key]: value } }));
+
+  function targetRefresh<T>(
+    key: "videoTargets" | "targets",
+    label: string,
+    list: () => Promise<T[]>,
+    apply: (targets: T[]) => void,
+  ) {
+    let seq = 0;
+    let latest: Promise<T[] | undefined>;
+    async function refresh(request: number): Promise<T[] | undefined> {
+      setPending(key, true);
+      try {
+        const targets = await list();
+        // init() や別の画面が再検出した場合、元の呼び出しにも最新の結果を返す。
+        if (request !== seq) return latest;
+        apply(targets);
+        return targets;
+      } catch (error) {
+        if (request !== seq) return latest;
+        notify("error", `${label}入力の検出に失敗しました: ${String(error)}`);
+      } finally {
+        if (request === seq) setPending(key, false);
+      }
+    }
+    return () => {
+      latest = refresh(++seq);
+      return latest;
+    };
+  }
 
   const runUpdate = async (run: () => Promise<Partial<Pick<StudioState, "updateCheck" | "updatePlan">>>) => {
     if (get().pending.update) return;
@@ -1279,9 +1308,9 @@ export const useStudio = create<StudioState>()((set, get) => {
       await insertLayer(slide, sanitizeLayer(copy));
     },
 
-    async addLayer(type, windowTarget) {
+    async addLayer(type, target) {
       const slide = currentSlide(get());
-      if (!slide) return;
+      if (!slide) return false;
       // 既定の目隠し(PRIVACY_Z)より前面には置かない。置くと隠した内容が露出し得る
       // (それより低い z の目隠しは keepPrivacyOnTop で繰り上げる)
       const z = Math.min(
@@ -1306,8 +1335,8 @@ export const useStudio = create<StudioState>()((set, get) => {
           };
         },
         screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
-        window: () => sourceLayer(windowTarget?.name.trim() || "ウィンドウ", {
-          kind: "window", source_id: windowTarget?.sourceSpec ?? "", title: windowTarget?.name ?? "",
+        window: () => sourceLayer(target?.name.trim() || "ウィンドウ", {
+          kind: "window", source_id: target?.sourceSpec ?? "", title: target?.name ?? "",
         }),
         image: () => sourceLayer("画像", { kind: "image", path: "" }),
         media: () => sourceLayer("メディア", {
@@ -1322,19 +1351,18 @@ export const useStudio = create<StudioState>()((set, get) => {
           const invite_url = defaultInvite(room_id, guest_name, api().backend === "tauri");
           return sourceLayer(guest_name, { kind: "guest", room_id, guest_name, invite_url, audio_enabled: true, muted: false });
         },
-        camera: () => ({
-          ...base,
-          name: "カメラ",
-          kind: { kind: "camera", device_id: "camera-0" },
-          transform: defaultTransform({
-            x: 1368,
-            y: 762,
-            width: 480,
-            height: 270,
-            corner_radius: 24,
-            z_index: z,
-          }),
-        }),
+        camera: () => {
+          const device_id = target?.sourceSpec ?? "camera-0";
+          const name = target && device_id !== "camera-0" ? target.name : "カメラ";
+          const kind = { kind: "camera" as const, device_id };
+          if (device_id.startsWith("dshow:video=")) return sourceLayer(name, kind);
+          return {
+            ...base, name, kind,
+            transform: defaultTransform({
+              x: 1368, y: 762, width: 480, height: 270, corner_radius: 24, z_index: z,
+            }),
+          };
+        },
         text: () => ({
           ...base,
           name: "テキスト",
@@ -1368,7 +1396,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           }),
         }),
       };
-      await insertLayer(slide, layers[type]());
+      return insertLayer(slide, layers[type]());
     },
 
     patchLayer(layerId, patch, onlySlideId, group) {
@@ -2164,36 +2192,16 @@ export const useStudio = create<StudioState>()((set, get) => {
       await mergeLive();
     },
 
-    async refreshVideoTargets() {
-      const seq = ++videoTargetSeq;
-      setPending("videoTargets", true);
-      try {
-        const videoTargets = await api().listVideoTargets();
-        if (seq === videoTargetSeq) {
-          set(({ capabilities }) => ({
-            videoTargets,
-            capabilities: capabilities && { ...capabilities, videoSources: videoTargets.map((t) => t.sourceSpec) },
-          }));
-        }
-      } catch (error) {
-        if (seq === videoTargetSeq) notify("error", `映像入力の検出に失敗しました: ${String(error)}`);
-      } finally {
-        if (seq === videoTargetSeq) setPending("videoTargets", false);
-      }
-    },
+    refreshVideoTargets: targetRefresh("videoTargets", "映像", () => api().listVideoTargets(), (videoTargets) => {
+      set(({ capabilities }) => ({
+        videoTargets,
+        capabilities: capabilities && { ...capabilities, videoSources: videoTargets.map((t) => t.sourceSpec) },
+      }));
+    }),
 
-    async refreshAudioTargets() {
-      const seq = ++targetSeq;
-      setPending("targets", true);
-      try {
-        const audioTargets = await api().listAudioTargets();
-        if (seq === targetSeq) set({ audioTargets });
-      } catch (error) {
-        if (seq === targetSeq) notify("error", `音声入力の検出に失敗しました: ${String(error)}`);
-      } finally {
-        if (seq === targetSeq) setPending("targets", false);
-      }
-    },
+    refreshAudioTargets: targetRefresh("targets", "音声", () => api().listAudioTargets(), (audioTargets) => {
+      set({ audioTargets });
+    }),
 
     bindAudioTarget(sourceId, target) {
       // kind が virtual のままだとエンジンは実デバイスを開かないので、対象の種類に合わせる
@@ -2206,6 +2214,9 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async addAudioSourceFromTarget(target) {
+      if (target.backend === "dshow" && get().project.audio_sources.some((s) => s.device_spec === target.deviceSpec)) {
+        return true;
+      }
       const source = defaultAudioSource({
         id: makeId("audio"),
         name: target.name,
@@ -2215,6 +2226,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       });
       const added = await write("音声ソースの追加に失敗しました", () => api().addAudioSource(source));
       if (added) patchProject((p) => ({ audio_sources: [...p.audio_sources, added] }));
+      return !!added;
     },
   };
 });

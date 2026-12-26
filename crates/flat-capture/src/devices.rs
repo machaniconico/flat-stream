@@ -1,5 +1,7 @@
 use crate::FfmpegCaptureKind;
-use flat_core::probe::probe;
+use flat_core::probe::{
+    dshow_devices, probe, probe_with_timeout, DshowKind, DSHOW_ARGS, DSHOW_TIMEOUT,
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs};
 
@@ -14,6 +16,10 @@ pub enum VideoTargetKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoCaptureTarget {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+    #[serde(skip)]
+    pub alternative_name: Option<String>,
     pub id: String,
     pub name: String,
     pub kind: VideoTargetKind,
@@ -29,6 +35,8 @@ fn target(
     size: Option<(u32, u32)>,
 ) -> VideoCaptureTarget {
     VideoCaptureTarget {
+        ambiguous: false,
+        alternative_name: None,
         id: spec.clone(),
         name: name.into(),
         kind,
@@ -337,6 +345,23 @@ mod win32 {
     }
 }
 
+pub fn parse_ffmpeg_dshow_video_devices(stderr: &str) -> Vec<VideoCaptureTarget> {
+    dshow_devices(stderr, DshowKind::Video)
+        .into_iter()
+        .map(|device| {
+            let mut camera = target(
+                VideoTargetKind::Camera,
+                format!("dshow:video={}", device.selector),
+                device.name,
+                None,
+            );
+            camera.ambiguous = device.ambiguous;
+            camera.alternative_name = device.alternative_name;
+            camera
+        })
+        .collect()
+}
+
 pub fn list_video_targets() -> Vec<VideoCaptureTarget> {
     list_video_targets_excluding(None)
 }
@@ -351,6 +376,11 @@ pub fn list_video_targets_excluding(exclude: Option<String>) -> Vec<VideoCapture
     #[cfg(windows)]
     if cfg!(target_os = "windows") && !cfg!(test) {
         targets.extend(enumerate_windows());
+    }
+    if cfg!(windows) && !cfg!(test) {
+        if let Some(output) = probe_with_timeout("ffmpeg", DSHOW_ARGS, true, DSHOW_TIMEOUT) {
+            targets.extend(parse_ffmpeg_dshow_video_devices(&output));
+        }
     }
     if cfg!(target_os = "linux") && !cfg!(test) {
         if let Some(output) = probe("xrandr", &["--listmonitors"], false) {

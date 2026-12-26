@@ -165,6 +165,8 @@ pub fn texture_share_targets(
             let id = format!("{}:{}", kind.native().as_str(), s.name);
             let valid = canvas_size_supported(s.width, s.height);
             VideoCaptureTarget {
+                ambiguous: false,
+                alternative_name: None,
                 id: id.clone(),
                 source_spec: id,
                 name: format!("{kind:?}: {}", s.name),
