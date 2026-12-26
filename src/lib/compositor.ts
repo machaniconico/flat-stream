@@ -13,7 +13,8 @@ import {
 import { visibleRect } from "./interaction";
 import { drawGuestVideo, getGuestVideo, guestVideoAvailable } from "./webrtcGuest";
 import { backgroundMattes, filterPixels, type MatteState, proxySize, sourceWindow } from "./filters";
-import type { Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
+import { canvasSizeSupported } from "./projectJson";
+import type { TransitionKind, Rgba, Widget, CommentItem, Keystroke, OsMonitorStatus, Layer, Project, Rect, Slide } from "./types";
 
 export const FONT_STACK = '"Geist Variable", "Noto Sans JP Variable", "Yu Gothic UI", sans-serif';
 export const MONO_STACK = '"Geist Mono Variable", "Noto Sans JP Variable", monospace';
@@ -603,6 +604,9 @@ let sceneBuffer: HTMLCanvasElement | undefined;
 /** spec 座標系(例 1920x1080)へ描画する。呼び出し側で ctx.scale しておく */
 export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
   const { monitor, project } = input;
+  const spec = project.dual_canvas[input.vertical ? "portrait" : "landscape"];
+  if (!canvasSizeSupported(spec.width, spec.height) || ctx.canvas?.width === 0 || ctx.canvas?.height === 0 ||
+      (input.blend && !canvasSizeSupported(ctx.canvas.width, ctx.canvas.height))) return;
   const focus = monitor?.smartZoomFocus;
   const zoom = project.smart_zoom;
   if (focus && zoom?.enabled) {
@@ -625,44 +629,175 @@ export function composeProgram(ctx: CanvasRenderingContext2D, input: ComposeInpu
   }
 }
 
+let mixBuffer: HTMLCanvasElement | undefined;
+
+function bands(size: number, visit: (i: number, start: number, length: number, count: number) => void) {
+  const n = Math.min(8, size);
+  for (let i = 0; i < n; i++) {
+    const start = Math.floor(i * size / n);
+    visit(i, start, Math.floor((i + 1) * size / n) - start, n);
+  }
+}
+
+function revealMask(ctx: CanvasRenderingContext2D, kind: TransitionKind, p: number, w: number, h: number) {
+  const x = w / 2, y = h / 2;
+  const radius = Math.hypot(x, y);
+  ctx.beginPath();
+  switch (kind) {
+    case "iris_open":
+    case "iris_close":
+      ctx.arc(x, y, radius * (kind === "iris_open" ? p : 1 - p), 0, 2 * Math.PI);
+      if (kind === "iris_close") ctx.rect(0, 0, w, h);
+      break;
+    case "clock_wipe":
+      ctx.moveTo(x, y);
+      ctx.arc(x, y, radius, -Math.PI / 2, (2 * p - 0.5) * Math.PI);
+      ctx.closePath();
+      break;
+    case "diamond_wipe":
+      ctx.moveTo(x, y - h * p);
+      ctx.lineTo(x + w * p, y);
+      ctx.lineTo(x, y + h * p);
+      ctx.lineTo(x - w * p, y);
+      break;
+    case "diagonal_wipe":
+      ctx.moveTo(0, 0);
+      ctx.lineTo(2 * w * p, 0);
+      ctx.lineTo(0, 2 * h * p);
+      break;
+    case "barn_door_open":
+      ctx.rect(x * (1 - p), 0, w * p, h);
+      break;
+    case "barn_door_close":
+      ctx.rect(0, 0, x * p, h);
+      ctx.rect(w - x * p, 0, x * p, h);
+      break;
+    case "blinds_horizontal":
+      bands(h, (_, start, length) => ctx.rect(0, start, w, Math.round(length * p)));
+      break;
+    case "blinds_vertical":
+      bands(w, (_, start, length) => ctx.rect(start, 0, Math.round(length * p), h));
+      break;
+  }
+  ctx.clip("evenodd");
+}
+
+// Render each source once. The second surface isolates additive blending from
+// the previous frame and doubles as the reduced-resolution mosaic grid.
+function paintEffect(
+  ctx: CanvasRenderingContext2D, kind: TransitionKind, p: number,
+  width: number, height: number, source: (incoming: boolean) => HTMLCanvasElement,
+) {
+  const { width: w, height: h } = ctx.canvas;
+  const q = 1 - Math.abs(2 * p - 1);
+  const block = kind === "pixelate" ? 1 + (Math.max(1, Math.min(w, h) / 24) - 1) * q : 1;
+  const cols = Math.ceil(w / block), rows = Math.ceil(h / block);
+  const buffer = mixBuffer ??= document.createElement("canvas");
+  if (buffer.width !== cols) buffer.width = cols;
+  if (buffer.height !== rows) buffer.height = rows;
+  const mix = buffer.getContext("2d");
+  if (!mix) return false;
+  mix.save();
+  try {
+    mix.clearRect(0, 0, cols, rows);
+    mix.imageSmoothingEnabled = false;
+    if (kind === "glitch") {
+      const shift = Math.round(0.06 * w * q);
+      for (const incoming of [false, true]) {
+        const image = source(incoming);
+        bands(h, (i, start, length, n) => {
+          const even = i % 2 === 0;
+          const rank = Math.floor(i / 2) + (even ? 0 : Math.ceil(n / 2));
+          if ((p * n >= rank + 0.5) !== incoming) return;
+          const dx = even ? shift : -shift;
+          mix.drawImage(image, 0, start, w, length, dx, start, w, length);
+          if (shift) mix.drawImage(image, 0, start, w, length, dx + (even ? -w : w), start, w, length);
+        });
+      }
+    } else if (kind === "zoom_in" || kind === "zoom_out" || kind === "cross_zoom" ||
+               kind === "pixelate" || kind === "flash") {
+      mix.globalCompositeOperation = "lighter";
+      const draw = (incoming: boolean, weight: number, scale: number) => {
+        mix.globalAlpha = weight;
+        mix.drawImage(source(incoming), cols * (1 - scale) / 2, rows * (1 - scale) / 2,
+          cols * scale, rows * scale);
+      };
+      draw(false, 1 - p, kind === "zoom_in" || kind === "cross_zoom" ? 1 + 0.6 * p : 1);
+      draw(true, p, kind === "zoom_out" || kind === "cross_zoom" ? 1 + 0.6 * (1 - p) : 1);
+      if (kind === "flash") {
+        mix.globalCompositeOperation = "source-over";
+        mix.globalAlpha = 0.3 * q * q;
+        mix.fillStyle = "#fff";
+        mix.fillRect(0, 0, w, h);
+      }
+    } else {
+      mix.drawImage(source(false), 0, 0);
+      revealMask(mix, kind, p, w, h);
+      mix.globalCompositeOperation = "copy";
+      mix.drawImage(source(true), 0, 0);
+    }
+  } finally {
+    mix.restore();
+  }
+  ctx.imageSmoothingEnabled = false;
+  ctx.globalCompositeOperation = "copy";
+  ctx.drawImage(buffer, 0, 0, width, height);
+  return true;
+}
+
 function paintProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
   const { blend, slide, project, vertical } = input;
-  const { kind, fade_color } = slide.transition;
-  if (!blend || !kind || kind === "magic_move" || kind === "cut") return paintScene(ctx, input);
+  const { kind, fade_color, duration_ms } = slide.transition;
+  if (!blend || !kind || kind === "magic_move") return paintScene(ctx, input);
   const { width, height } = project.dual_canvas[vertical ? "portrait" : "landscape"];
   const { from, progress } = blend;
   ctx.save();
-  if (kind === "fade_to_color") {
-    paintScene(ctx, { ...input, slide: progress < 0.5 ? from : slide });
-    ctx.globalAlpha = 1 - Math.abs(2 * progress - 1);
-    ctx.fillStyle = `rgb(${(fade_color ?? [0, 0, 0]).join(",")})`;
-    ctx.fillRect(0, 0, width, height);
-  } else {
-    sceneBuffer ??= document.createElement("canvas");
-    const buffer = sceneBuffer;
+  try {
+    if (kind === "cut") return paintScene(ctx, input);
+    const endpoint = (scene: Slide) => {
+      ctx.clearRect(0, 0, width, height);
+      paintScene(ctx, { ...input, slide: scene });
+    };
+    if (duration_ms === 0 || progress >= 1) return endpoint(slide);
+    if (!(progress > 0)) return endpoint(from);
+    if (kind === "fade_to_color") {
+      paintScene(ctx, { ...input, slide: progress < 0.5 ? from : slide });
+      ctx.globalAlpha = 1 - Math.abs(2 * progress - 1);
+      ctx.fillStyle = `rgb(${(fade_color ?? [0, 0, 0]).join(",")})`;
+      ctx.fillRect(0, 0, width, height);
+      return;
+    }
+    const buffer = sceneBuffer ??= document.createElement("canvas");
     if (buffer.width !== ctx.canvas.width) buffer.width = ctx.canvas.width;
     if (buffer.height !== ctx.canvas.height) buffer.height = ctx.canvas.height;
     const off = buffer.getContext("2d");
-    if (!off) {
-      ctx.restore();
-      return paintScene(ctx, input);
-    }
-    const draw = (scene: Slide, x: number, y: number) => {
+    if (!off) return endpoint(slide);
+    const source = (incoming: boolean) => {
       off.setTransform(buffer.width / width, 0, 0, buffer.height / height, 0, 0);
       off.clearRect(0, 0, width, height);
-      paintScene(off, { ...input, slide: scene });
-      ctx.drawImage(buffer, x, y, width, height);
+      paintScene(off, { ...input, slide: incoming ? slide : from });
+      return buffer;
     };
+    if (kind !== "fade" && !kind.startsWith("slide_") && !kind.startsWith("swipe_")) {
+      off.save();
+      try {
+        if (!paintEffect(ctx, kind, progress, width, height, source)) endpoint(slide);
+      } finally {
+        off.restore();
+      }
+      return;
+    }
     const dx = kind.endsWith("_left") ? width : kind.endsWith("_right") ? -width : 0;
     const dy = kind.endsWith("_up") ? height : kind.endsWith("_down") ? -height : 0;
     const x = Math.round(progress * dx);
     const y = Math.round(progress * dy);
-    if (kind.startsWith("slide_")) draw(from, x, y);
+    if (kind.startsWith("slide_")) ctx.drawImage(source(false), x, y, width, height);
     else paintScene(ctx, { ...input, slide: from });
     if (kind === "fade") ctx.globalAlpha = progress;
-    draw(slide, x - dx, y - dy);
+    ctx.drawImage(source(true), x - dx, y - dy, width, height);
+  } finally {
+    ctx.restore();
   }
-  ctx.restore();
 }
 
 function paintScene(ctx: CanvasRenderingContext2D, input: ComposeInput) {

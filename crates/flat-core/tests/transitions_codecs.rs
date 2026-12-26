@@ -3,6 +3,11 @@ use serde_json::json;
 
 #[test]
 fn transition_and_codec_json() {
+    assert_eq!(
+        serde_json::from_value::<MagicMoveTransition>(json!({})).unwrap(),
+        MagicMoveTransition::default()
+    );
+    assert!(serde_json::from_value::<MagicMoveTransition>(json!({"kind":"unknown"})).is_err());
     for kind in [
         "magic_move",
         "cut",
@@ -15,6 +20,21 @@ fn transition_and_codec_json() {
         "slide_right",
         "slide_up",
         "slide_down",
+        "zoom_in",
+        "zoom_out",
+        "cross_zoom",
+        "iris_open",
+        "iris_close",
+        "diamond_wipe",
+        "clock_wipe",
+        "barn_door_open",
+        "barn_door_close",
+        "diagonal_wipe",
+        "blinds_horizontal",
+        "blinds_vertical",
+        "pixelate",
+        "flash",
+        "glitch",
         "fade_to_color",
     ] {
         let timing: MagicMoveTransition =

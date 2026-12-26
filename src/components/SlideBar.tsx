@@ -1,7 +1,7 @@
 import { Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { composeProgram } from "../lib/compositor";
-import { TRANSITION_KINDS, type TransitionKind, type Slide } from "../lib/types";
+import { type TransitionKind, type Slide } from "../lib/types";
 import { currentSlide, useStudio } from "../store/studio";
 import { Segmented } from "./ui";
 
@@ -11,7 +11,30 @@ const transitionNames: Record<TransitionKind, string> = {
   swipe_up: "スワイプ（上から）", swipe_down: "スワイプ（下から）",
   slide_left: "スライド（左から）", slide_right: "スライド（右から）",
   slide_up: "スライド（上から）", slide_down: "スライド（下から）",
+  zoom_in: "ズームイン",
+  zoom_out: "ズームアウト",
+  cross_zoom: "クロスズーム",
+  iris_open: "アイリス（開く）",
+  iris_close: "アイリス（閉じる）",
+  diamond_wipe: "ひし形ワイプ",
+  clock_wipe: "時計回りワイプ",
+  barn_door_open: "両開きワイプ",
+  barn_door_close: "両閉じワイプ",
+  diagonal_wipe: "斜めワイプ",
+  blinds_horizontal: "横ブラインド",
+  blinds_vertical: "縦ブラインド",
+  pixelate: "モザイク",
+  flash: "フラッシュ",
+  glitch: "グリッチ",
 };
+
+const transitionGroups = [
+  { label: "基本", kinds: ["magic_move", "cut", "fade", "fade_to_color"] },
+  { label: "スワイプ・スライド", kinds: ["swipe_left", "swipe_right", "swipe_up", "swipe_down", "slide_left", "slide_right", "slide_up", "slide_down"] },
+  { label: "ズーム", kinds: ["zoom_in", "zoom_out", "cross_zoom"] },
+  { label: "シェイプ・ワイプ", kinds: ["iris_open", "iris_close", "diamond_wipe", "clock_wipe", "barn_door_open", "barn_door_close", "diagonal_wipe", "blinds_horizontal", "blinds_vertical"] },
+  { label: "エフェクト", kinds: ["pixelate", "flash", "glitch"] },
+] as const;
 
 function Thumbnail({ slide }: { slide: Slide }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -75,10 +98,14 @@ export function SlideBar() {
         <h2 className="heading">切り替え</h2>
         {current && (
           <>
-            <select className="field !w-auto" aria-label="トランジション種別"
+            <select className="field !w-auto min-w-0 max-w-full" aria-label="トランジション種別"
               value={current.transition.kind ?? "magic_move"}
               onChange={(e) => updateTransition({ kind: e.target.value as TransitionKind })}>
-              {TRANSITION_KINDS.map((kind) => <option key={kind} value={kind}>{transitionNames[kind]}</option>)}
+              {transitionGroups.map(({ label, kinds }) => (
+                <optgroup key={label} label={label}>
+                  {kinds.map((kind) => <option key={kind} value={kind}>{transitionNames[kind]}</option>)}
+                </optgroup>
+              ))}
             </select>
             {current.transition.kind === "fade_to_color" && (
               <input type="color" aria-label="フェード色" className="field !w-12"
@@ -128,7 +155,7 @@ export function SlideBar() {
               disabled={slides.length < 2}
               onClick={() => void replayTransition()}
             >
-              <Play size={13} />
+              <Play size={13} aria-hidden />
               遷移を再生
             </button>
           </>

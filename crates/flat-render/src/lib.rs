@@ -7,6 +7,7 @@ pub use shader::*;
 pub use wgpu_renderer::*;
 
 mod filters;
+mod transitions;
 pub mod font;
 pub mod frame;
 pub mod renderer;

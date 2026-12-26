@@ -927,6 +927,7 @@ dependencies = [
  "image",
  "png 0.17.16",
  "pollster",
+ "serde_json",
  "thiserror 2.0.21",
  "wgpu",
 ]

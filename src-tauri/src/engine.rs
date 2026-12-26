@@ -1978,6 +1978,36 @@ fn preview_and_program_composite_the_selected_transition() {
     engine.select_slide("a").unwrap();
     assert!(!engine.transition_to_program(None, None).transitioning);
     assert!(!lock(&engine.scene).render((8, 4)).unwrap().1);
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../src/test/fixtures/transition-parity.json")).unwrap();
+    let red = Frame::filled(8, 4, [255, 0, 0, 255]);
+    let blue = Frame::filled(8, 4, [0, 0, 255, 255]);
+    for name in fixture["samples"].as_object().unwrap().keys() {
+        let kind = serde_json::from_value(name.clone().into()).unwrap();
+        lock(&engine.scene).project.slides[1].transition.kind = kind;
+        engine.select_slide("b").unwrap();
+        assert!(engine.transition_to_program(None, None).transitioning);
+        for seconds in [0, 15, 30, 45, 60] {
+            let mut scene = lock(&engine.scene);
+            let started = Instant::now() - std::time::Duration::from_secs(seconds);
+            scene.transition.as_mut().unwrap().started = started;
+            scene.program_transition.as_mut().unwrap().started = started;
+            let p = seconds as f32 / 60.0;
+            let expected = flat_render::composite_transition(&red, &blue, p, kind, [0; 3]);
+            for (frame, active) in [scene.render((8, 4)).unwrap(), scene.render_program((8, 4)).unwrap()] {
+                assert_eq!(active, seconds < 60);
+                // Rendering can advance the linear clock by a few milliseconds.
+                assert_eq!(frame.data.len(), expected.data.len());
+                assert!(
+                    frame.data.iter().zip(&expected.data).all(|(a, b)| a.abs_diff(*b) <= 1),
+                    "{kind:?} at {p}"
+                );
+            }
+        }
+        engine.select_slide("a").unwrap();
+        assert!(!engine.transition_to_program(None, None).transitioning);
+    }
 }
 
 #[test]

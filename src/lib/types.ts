@@ -88,7 +88,14 @@ export interface Layer {
 
 export type Easing = "linear" | "ease_in_out" | "spring";
 
-export const TRANSITION_KINDS = ["magic_move", "cut", "fade", "swipe_left", "swipe_right", "swipe_up", "swipe_down", "slide_left", "slide_right", "slide_up", "slide_down", "fade_to_color"] as const;
+export const TRANSITION_KINDS = [
+  "magic_move", "cut", "fade",
+  "swipe_left", "swipe_right", "swipe_up", "swipe_down", "slide_left", "slide_right", "slide_up", "slide_down",
+  "zoom_in", "zoom_out", "cross_zoom",
+  "iris_open", "iris_close", "diamond_wipe", "clock_wipe", "barn_door_open", "barn_door_close", "diagonal_wipe", "blinds_horizontal", "blinds_vertical",
+  "pixelate", "flash", "glitch",
+  "fade_to_color",
+] as const;
 export type TransitionKind = typeof TRANSITION_KINDS[number];
 export const VIDEO_CODECS = ["h264", "h265", "av1", "vp9"] as const;
 export type VideoCodec = typeof VIDEO_CODECS[number];

@@ -17,7 +17,7 @@ pub fn composite_transition(
 ) -> Frame {
     use TransitionKind::*;
     let valid = |f: &Frame| canvas_size_supported(f.width, f.height) && f.is_valid();
-    if !valid(from) || kind == Cut {
+    if !valid(from) || (kind == Cut && valid(to)) {
         return to.clone();
     }
     if !valid(to) || progress.is_nan() || progress <= 0.0 {
@@ -62,7 +62,10 @@ pub fn composite_transition(
         SwipeRight | SlideRight => (-(w as i32), 0),
         SwipeUp | SlideUp => (0, h as i32),
         SwipeDown | SlideDown => (0, -(h as i32)),
-        _ => unreachable!(),
+        _ => {
+            crate::transitions::apply(&mut out, from, to, kind, progress.into());
+            return out;
+        }
     };
     let x = (dx as f32 * progress).round() as i32;
     let y = (dy as f32 * progress).round() as i32;
