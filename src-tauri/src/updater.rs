@@ -369,6 +369,18 @@ fn manifest_artifact(platform: &Value) -> Option<UpdateArtifact> {
     })
 }
 
+fn github_asset_digest(asset: &Value) -> Option<String> {
+    let digest = asset["digest"].as_str()?;
+    let (algorithm, hex) = digest.split_once(':')?;
+    if !algorithm.eq_ignore_ascii_case("sha256")
+        || hex.len() != 64
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
+}
+
 fn github_artifact(asset: &Value, target: &str) -> Option<UpdateArtifact> {
     let name = asset["name"].as_str()?;
     if !(1..=255).contains(&name.chars().count()) {
@@ -377,13 +389,16 @@ fn github_artifact(asset: &Value, target: &str) -> Option<UpdateArtifact> {
     let name = name.to_ascii_lowercase();
     let amd64 = name.contains("x86_64") || name.contains("amd64");
     let x64 = amd64 || name.contains("x64");
+    let arm64 = name.contains("aarch64") || name.contains("arm64");
     let matches = match target {
-        "darwin-aarch64" => {
-            name.ends_with(".dmg") && (name.contains("aarch64") || name.contains("arm64"))
+        "darwin-aarch64" => arm64 && !x64 && name.ends_with(".dmg"),
+        "darwin-x86_64" => x64 && !arm64 && name.ends_with(".dmg"),
+        "windows-x86_64" => {
+            x64 && !arm64 && (name.ends_with(".msi") || name.ends_with("-setup.exe"))
         }
-        "darwin-x86_64" => name.ends_with(".dmg") && x64,
-        "windows-x86_64" => x64 && (name.ends_with(".msi") || name.ends_with("-setup.exe")),
-        "linux-x86_64" => amd64 && (name.ends_with(".appimage") || name.ends_with(".deb")),
+        "linux-x86_64" => {
+            amd64 && !arm64 && (name.ends_with(".appimage") || name.ends_with(".deb"))
+        }
         _ => false,
     };
     if !matches {
@@ -393,7 +408,7 @@ fn github_artifact(asset: &Value, target: &str) -> Option<UpdateArtifact> {
     validate_download_url(url).ok()?;
     Some(UpdateArtifact {
         download_url: url.into(),
-        sha256: None,
+        sha256: github_asset_digest(asset),
         signature: None,
     })
 }
@@ -711,5 +726,109 @@ mod tests {
             engine.prepare_update_install("1.0.0").unwrap_err(),
             ERR_NOT_CHECKED
         );
+    }
+
+    #[test]
+    fn github_release_digest_sha256_verifies_update() {
+        let lower = "a1".repeat(32);
+        let upper = "A1".repeat(32);
+        for digest in [
+            format!("sha256:{lower}"),
+            format!("sha256:{upper}"),
+            format!("SHA256:{upper}"),
+        ] {
+            let asset = serde_json::json!({
+                "name": "flat-stream_0.4.0_aarch64.dmg",
+                "browser_download_url": "https://github.com/machaniconico/flat-stream/releases/download/v0.4.0/flat-stream_0.4.0_aarch64.dmg",
+                "digest": digest
+            });
+            let artifact = github_artifact(&asset, "darwin-aarch64").expect("artifact");
+            assert_eq!(artifact.sha256.as_deref(), Some(lower.as_str()), "{digest}");
+            assert_eq!(artifact.signature, None);
+
+            let body = serde_json::json!({
+                "tag_name": "v0.4.0",
+                "html_url": RELEASES_PAGE_URL,
+                "assets": [asset],
+                "draft": false,
+                "prerelease": false
+            });
+            let parsed = parse_update_response(&body, "darwin-aarch64").unwrap();
+            let check = evaluate_update(&"0.3.0".parse().unwrap(), parsed, "darwin-aarch64");
+            assert_eq!(check.result.integrity, UpdateIntegrity::Verified);
+            assert!(check.result.install_allowed);
+        }
+    }
+
+    #[test]
+    fn github_release_ignores_mixed_architectures_even_with_valid_digest() {
+        for (target, name) in [
+            ("windows-x86_64", "app_aarch64_x64.msi"),
+            ("linux-x86_64", "app_arm64_amd64.deb"),
+            ("darwin-x86_64", "app_arm64_x86_64.dmg"),
+            ("darwin-aarch64", "app_aarch64_x64.dmg"),
+        ] {
+            let body = serde_json::json!({
+                "tag_name": "v0.4.0",
+                "html_url": RELEASES_PAGE_URL,
+                "assets": [{
+                    "name": name,
+                    "browser_download_url": format!("https://github.com/machaniconico/flat-stream/releases/download/v0.4.0/{name}"),
+                    "digest": format!("sha256:{}", "a1".repeat(32))
+                }],
+                "draft": false,
+                "prerelease": false
+            });
+            let parsed = parse_update_response(&body, target).unwrap();
+            assert!(parsed.artifact.is_none(), "{target}");
+            let check = evaluate_update(&"0.3.0".parse().unwrap(), parsed, target);
+            assert_eq!(
+                check.result.integrity,
+                UpdateIntegrity::Unverified,
+                "{target}"
+            );
+            assert!(!check.result.install_allowed, "{target}");
+        }
+    }
+
+    #[test]
+    fn github_release_missing_or_malformed_digest_stays_unverified() {
+        let valid = "a1".repeat(32);
+        let digests = [
+            None,
+            Some(serde_json::json!(null)),
+            Some(serde_json::json!(123)),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!(format!("sha512:{valid}"))),
+            Some(serde_json::json!(format!("sha256:{}", "a".repeat(63)))),
+            Some(serde_json::json!(format!("sha256:{}", "a".repeat(65)))),
+            Some(serde_json::json!(format!("sha256:{}", "g".repeat(64)))),
+            Some(serde_json::json!(format!(" sha256:{valid}"))),
+            Some(serde_json::json!(format!("sha256:{valid} "))),
+            Some(serde_json::json!(format!("sha256 {valid}"))),
+        ];
+        for digest in digests {
+            let mut asset = serde_json::json!({
+                "name": "flat-stream_0.4.0_aarch64.dmg",
+                "browser_download_url": "https://github.com/machaniconico/flat-stream/releases/download/v0.4.0/flat-stream_0.4.0_aarch64.dmg"
+            });
+            if let Some(value) = digest.clone() {
+                asset["digest"] = value;
+            }
+            let artifact = github_artifact(&asset, "darwin-aarch64").expect("artifact");
+            assert_eq!(artifact.sha256, None, "{digest:?}");
+
+            let body = serde_json::json!({
+                "tag_name": "v0.4.0",
+                "html_url": RELEASES_PAGE_URL,
+                "assets": [asset],
+                "draft": false,
+                "prerelease": false
+            });
+            let parsed = parse_update_response(&body, "darwin-aarch64").unwrap();
+            let check = evaluate_update(&"0.3.0".parse().unwrap(), parsed, "darwin-aarch64");
+            assert_eq!(check.result.integrity, UpdateIntegrity::Unverified);
+            assert!(!check.result.install_allowed);
+        }
     }
 }
