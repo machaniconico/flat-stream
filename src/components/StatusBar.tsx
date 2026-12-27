@@ -1,4 +1,8 @@
+import { useEffect, useState } from "react";
+import { effectiveRecordingConfig } from "../lib/codecs";
 import { formatClock } from "../lib/format";
+import { buildSparklinePoints, pushTelemetrySample, summarizeTelemetry, type TelemetrySample } from "../lib/streamTelemetry";
+import type { OutputConfig, RecordingEncoderConfig } from "../lib/types";
 import { useStudio } from "../store/studio";
 
 export const DROP_RATE_WARN_PERCENT = 5;
@@ -7,7 +11,7 @@ export const DROP_RATE_MIN_FRAMES = 100;
 export function StatusBar() {
   const output = useStudio((s) => s.output);
   const renderer = useStudio((s) => s.capabilities?.renderer);
-  const config = useStudio((s) => s.project.output);
+  const config: OutputConfig & { recording_override?: RecordingEncoderConfig } = useStudio((s) => s.project.output);
   const rec = output?.recording;
   const live = output?.streaming;
   const targets = output?.streamTargets ?? [];
@@ -19,6 +23,23 @@ export function StatusBar() {
   const warnDrops = total >= DROP_RATE_MIN_FRAMES && dropped * 100 >= DROP_RATE_WARN_PERCENT * total;
   const encoder = rec?.live && !live?.live && config.record_format === "webm"
     ? "VP9" : (output?.activeEncoder ?? config.encoder).toUpperCase();
+  const active = sinks.length > 0;
+  const bitrateKbps = rec?.live && !live?.live
+    ? config.recording_override?.video_bitrate_kbps ?? effectiveRecordingConfig(config).video_bitrate_kbps
+    : output?.effectiveVideoBitrateKbps ?? config.video_bitrate_kbps;
+  const dropRatePercent = total > 0 ? (dropped * 100) / total : 0;
+  const [telemetry, setTelemetry] = useState<TelemetrySample[]>([]);
+  useEffect(() => {
+    if (!active) {
+      setTelemetry((current) => (current.length > 0 ? [] : current));
+      return;
+    }
+    setTelemetry((current) => pushTelemetrySample(current, { bitrateKbps, dropRatePercent }));
+  }, [active, bitrateKbps, dropRatePercent, total]);
+  const telemetrySummary = summarizeTelemetry(telemetry);
+  const sparkline = active && telemetry.length > 0
+    ? buildSparklinePoints(telemetry.map((sample) => sample.bitrateKbps), 56, 16)
+    : "";
   return (
     <footer aria-label="出力ステータス" className="num flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-3 py-1.5 text-xs text-muted">
       {output?.virtualCameraLive && <span role="status" title={output.virtualCameraDevice ?? undefined}
@@ -47,6 +68,12 @@ export function StatusBar() {
         <span>{config.fps} fps · {config.video_bitrate_kbps} kbps</span>
       </span>
       <span className={dropped ? "text-warn" : ""}>DROP {dropped} ({(total ? dropped * 100 / total : 0).toFixed(1)}%)</span>
+      {sparkline && <svg role="img" aria-label="配信ビットレート推移" width={56} height={16}
+        viewBox="0 0 56 16" className={telemetrySummary.health === "critical" ? "text-rec"
+          : telemetrySummary.health === "warn" ? "text-warn" : "text-muted"}>
+        <title>{`平均 ${Math.round(telemetrySummary.avgBitrateKbps)} kbps · ドロップ ${telemetrySummary.latestDropRatePercent.toFixed(1)}%`}</title>
+        <polyline points={sparkline} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
+      </svg>}
       {warnDrops && <span role="status" className="whitespace-nowrap font-semibold text-warn">ドロップ率警告</span>}
     </footer>
   );

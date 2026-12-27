@@ -1,4 +1,5 @@
 import { platformGuides } from "../lib/platformGuides";
+import { STREAM_PROFILES, applyStreamProfile } from "../lib/streamProfiles";
 import { PlatformGuide } from "./PlatformGuide";
 import { ChevronDown } from "lucide-react";
 import { sparseQuality } from "../lib/presets";
@@ -456,6 +457,20 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       <fieldset disabled={active || busy} aria-describedby={active ? "output-lock" : undefined} className="my-4 grid min-w-0 min-h-48 [&_.field]:pointer-coarse:min-h-11 grid-cols-2 content-start gap-3">
         {tab === "ホットキー" && <HotkeySettings bindings={bindings} onChange={setBindings} />}
         {tab === "出力" && <>
+          <fieldset className="col-span-full grid min-w-0 gap-2">
+            <legend className="mb-1 text-sm font-semibold">配信プロファイル</legend>
+            <div className="flex flex-wrap gap-2">
+              {STREAM_PROFILES.map((profile) => <button key={profile.id} type="button"
+                className="btn min-h-8 min-w-0 px-2 text-xs" disabled={active}
+                onClick={() => {
+                  setConfig((current) => applyStreamProfile(current, profile.id));
+                  setError(null);
+                  setInvalidId(undefined);
+                }}>
+                {profile.label}
+              </button>)}
+            </div>
+          </fieldset>
           <fieldset className="col-span-full grid min-w-0 grid-cols-1 gap-3">
             <legend className="mb-3 text-sm font-semibold">配信エンコード</legend>
             <EncoderFields profile={config} change={patch} targetId={id + "-stream-target"}
