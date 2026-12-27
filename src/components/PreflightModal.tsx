@@ -89,7 +89,7 @@ export function PreflightModal({ onClose }: { onClose: () => void }) {
       {report && (
         <ul aria-label="診断項目" className="mt-2 divide-y divide-line">
           {report.checks.map((check) => (
-            <li key={check.id} className="px-1 py-2.5">
+            <li key={check.id} className="min-w-0 px-1 py-2.5 [overflow-wrap:anywhere]">
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                 <h3 className="font-semibold">{check.label}</h3>
                 <ResultStatus severity={check.severity} />

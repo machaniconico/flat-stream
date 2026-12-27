@@ -2029,6 +2029,16 @@ pub struct OutputConfig {
     pub stream_enabled: bool,
     pub record_path: String,
     pub rtmp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enhanced_rtmp: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dynamic_bitrate: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_encoder_number"
+    )]
+    pub dynamic_bitrate_min_kbps: Option<u32>,
 }
 
 const DEFAULT_ENCODER_PRESET: &str = "veryfast";
@@ -2087,6 +2097,9 @@ impl Default for OutputConfig {
             stream_enabled: false,
             record_path: "recording.mp4".to_string(),
             rtmp_url: None,
+            enhanced_rtmp: false,
+            dynamic_bitrate: false,
+            dynamic_bitrate_min_kbps: None,
         }
     }
 }
@@ -2100,6 +2113,9 @@ pub fn sanitize_loudness_target(target: Option<f32>) -> Option<f32> {
 impl OutputConfig {
     pub fn effective_recording_config(&self) -> Self {
         let mut output = self.clone();
+        output.enhanced_rtmp = false;
+        output.dynamic_bitrate = false;
+        output.dynamic_bitrate_min_kbps = None;
         if let Some(profile) = output.recording_encoder.take() {
             profile.apply(&mut output);
         } else if self.record_format == RecordFormat::Webm
@@ -2121,6 +2137,9 @@ impl OutputConfig {
         let mut stream = RecordingEncoderConfig::from(&*self);
         stream.sanitize();
         stream.apply(self);
+        if let Some(floor) = &mut self.dynamic_bitrate_min_kbps {
+            *floor = (*floor).clamp(100, self.video_bitrate_kbps);
+        }
         if let Some(recording) = &mut self.recording_encoder {
             recording.sanitize();
         }

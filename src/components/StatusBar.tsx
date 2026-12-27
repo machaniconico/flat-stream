@@ -12,7 +12,7 @@ export function StatusBar() {
   const live = output?.streaming;
   const targets = output?.streamTargets ?? [];
   const reconnecting = targets.filter((t) => t.reconnecting).length;
-  const errors = targets.filter((t) => t.last_error && !t.reconnecting).length;
+  const errors = targets.filter((t) => t.last_error && !t.reconnecting && !t.live && !t.adjusting).length;
   const sinks = [rec, live].filter((sink) => sink?.live);
   const dropped = sinks.reduce((sum, sink) => sum + (sink?.dropped_frames ?? 0), 0);
   const total = sinks.reduce((sum, sink) => sum + (sink?.video_frames ?? 0), dropped);
@@ -24,6 +24,10 @@ export function StatusBar() {
       {output?.virtualCameraLive && <span role="status" title={output.virtualCameraDevice ?? undefined}
         className="rounded border border-mon px-1.5 font-semibold text-mon">VCAM</span>}
       {live?.live && <span className="font-semibold text-live">LIVE {targets.length > 0 && `${targets.filter((t) => t.live).length}/${targets.length} `}{formatClock(live.elapsed_ms)}</span>}
+      {output?.effectiveVideoBitrateKbps != null && <span>実効映像ビットレート {output.effectiveVideoBitrateKbps.toLocaleString("ja-JP")} kbps</span>}
+      {(output?.streamingAdjusting || targets.some((t) => t.adjusting && !t.reconnecting)) &&
+        <span role="status" className="text-warn">ビットレート調整中</span>}
+      {live?.live && output?.streamingError && <span className="text-warn">{output.streamingError}</span>}
       {reconnecting > 0 && <span role="status" aria-atomic="true" className="whitespace-nowrap text-warn">再接続中 {reconnecting}</span>}
       {errors > 0 && <span role="status" className="text-rec">配信エラー {errors}</span>}
       {rec?.live && <span className={output?.recordingPaused ? "text-warn" : "text-rec"}>

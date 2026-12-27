@@ -1,7 +1,7 @@
 import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
-import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, emptyProject } from "./presets";
+import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
 import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
 import { H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
@@ -319,10 +319,11 @@ export function parseEncoder(raw: RecordingEncoderConfig, path = "output") {
   };
 }
 
-function sparseRecording(profile: RecordingEncoderConfig): RecordingEncoderConfig {
+function sparseRecording(profile: RecordingEncoderConfig, keepCodecs = false): RecordingEncoderConfig {
   const defaults: RecordingEncoderConfig = defaultRecordingEncoder();
   return Object.fromEntries(Object.entries(profile).filter(([key, value]) =>
-    value != null && value !== defaults[key as keyof RecordingEncoderConfig]));
+    value != null && (value !== defaults[key as keyof RecordingEncoderConfig]
+      || (keepCodecs && (key === "video_codec" || key === "audio_codec")))));
 }
 
 /** OutputConfig の型を 1 項目ずつ確認し、flat-core の sanitize と同じ範囲に丸める */
@@ -343,6 +344,7 @@ export function parseOutput(raw: Json): OutputConfig {
   // Rust と同じく型は確認したうえで、録画・配信の状態は引き継がない
   bool(raw.record_enabled, "output.record_enabled", false);
   bool(raw.stream_enabled, "output.stream_enabled", false);
+  const encoder = parseEncoder(raw);
   const [width, height] = clampCanvasSize(u("width", 1, U32_MAX), u("height", 1, U32_MAX));
   return {
     width,
@@ -352,10 +354,16 @@ export function parseOutput(raw: Json): OutputConfig {
     }),
     record_audio_tracks: (finiteOr(num(raw.record_audio_tracks ?? 1, "output.record_audio_tracks"), 1) & 0x3f) || 1,
     fps: u("fps", 1, 240),
-    ...parseEncoder(raw),
+    ...encoder,
+    ...(bool(raw.enhanced_rtmp, "output.enhanced_rtmp", false) && { enhanced_rtmp: true }),
+    ...(bool(raw.dynamic_bitrate, "output.dynamic_bitrate", false) && { dynamic_bitrate: true }),
+    ...(raw.dynamic_bitrate_min_kbps != null && {
+      dynamic_bitrate_min_kbps: clamp(integer(raw.dynamic_bitrate_min_kbps,
+        "output.dynamic_bitrate_min_kbps", undefined, U32_MAX), 100, encoder.video_bitrate_kbps),
+    }),
     ...(raw.recording_encoder != null && {
       recording_encoder: sparseRecording(parseEncoder(
-        object(raw.recording_encoder, "output.recording_encoder"), "output.recording_encoder")),
+        object(raw.recording_encoder, "output.recording_encoder"), "output.recording_encoder"), raw.enhanced_rtmp === true),
     }),
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
@@ -417,10 +425,19 @@ export function parseDirector(raw: Json): DirectorConfig {
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
   rest.output = sparseQuality(project.output);
-  if (rest.output.rate_control === "cbr") delete rest.output.rate_control;
+  if (!rest.output.enhanced_rtmp) delete rest.output.enhanced_rtmp;
+  if (!rest.output.dynamic_bitrate) delete rest.output.dynamic_bitrate;
+  if (rest.output.dynamic_bitrate_min_kbps == null) {
+    delete rest.output.dynamic_bitrate_min_kbps;
+    if (rest.output.rate_control === "cbr") delete rest.output.rate_control;
+  } else {
+    // Keep the mode explicit alongside a saved floor, including dormant CQP.
+    rest.output.rate_control ??= "cbr";
+    rest.output.dynamic_bitrate_min_kbps = clamp(rest.output.dynamic_bitrate_min_kbps, 100, rest.output.video_bitrate_kbps);
+  }
   // Keep explicit streaming codecs when two independent profiles are present.
   if (rest.output.recording_encoder) {
-    rest.output.recording_encoder = sparseRecording(sparseQuality(rest.output.recording_encoder));
+    rest.output.recording_encoder = sparseRecording(withoutStreamingOptions(sparseQuality(rest.output.recording_encoder)), rest.output.enhanced_rtmp);
   } else {
     delete rest.output.recording_encoder;
     if (rest.output.video_codec === "h264") delete rest.output.video_codec;

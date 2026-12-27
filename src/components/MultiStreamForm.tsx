@@ -1,7 +1,9 @@
+import { targetGuide } from "../lib/platformGuides";
+import { PlatformGuide } from "./PlatformGuide";
 import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { validStreamUrl } from "../lib/browserEngine";
-import { MAX_STREAM_TARGETS, presetFor, STREAM_PLATFORMS } from "../lib/streamPlatforms";
+import { validStreamUrl } from "../lib/streamUrl";
+import { MAX_STREAM_TARGETS, presetFor, STREAM_PLATFORMS, serverInputType } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
 import type { OAuthStreamChoice, StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest, StreamTargetStatus } from "../lib/types";
 import { PrivateInput } from "./PrivateInput";
@@ -95,14 +97,15 @@ function TargetStats({ status, stop }: { status: StreamTargetStatus; stop: () =>
   const busy = useStudio((s) => s.pending.streaming);
   return <div className="space-y-1 text-xs">
     <div className="flex flex-wrap items-center gap-2">
-      <strong aria-live="polite" className={status.live ? "text-live" : "text-rec"}>
-        {status.live ? "LIVE" : status.last_error ? "エラー" : "停止"}
+      <strong aria-live="polite" className={status.live ? "text-live" : status.adjusting || status.reconnecting ? "text-warn" : "text-rec"}>
+        {status.reconnecting ? "再接続中" : status.adjusting ? "ビットレート調整中" : status.live ? "LIVE" : status.last_error ? "エラー" : "停止"}
       </strong>
       <span className="num">{status.frames_written} フレーム · DROP {status.dropped_frames}</span>
       <button type="button" className="btn ml-auto" disabled={busy} onClick={stop}>このターゲットを停止</button>
     </div>
+    {status.effective_video_bitrate_kbps != null && <p className="num">実効映像ビットレート {status.effective_video_bitrate_kbps.toLocaleString("ja-JP")} kbps</p>}
     <p className="num break-all text-muted">{status.endpoint}</p>
-    {status.last_error && <p role="alert" className="text-rec">{status.last_error}</p>}
+    {status.last_error && <p role={status.live || status.adjusting ? "status" : "alert"} className={status.live || status.adjusting ? "text-warn" : "text-rec"}>{status.last_error}</p>}
   </div>;
 }
 
@@ -111,7 +114,8 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
   useEffect(() => { void useStudio.getState().refreshOauth(); }, []);
   const statuses = useStudio((s) => s.output?.streamTargets);
   const busy = useStudio((s) => s.pending.streaming);
-  const rate = useStudio((s) => s.project.output.video_bitrate_kbps);
+  const output = useStudio((s) => s.project.output);
+  const prefix = useId();
   const [rows, setRows] = useState<StreamTarget[]>(() => {
     const definitions = [...(saved ?? [])];
     // Definitions may be edited separately from a running session.
@@ -183,6 +187,8 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
     <ul aria-label="配信ターゲット" className="divide-y divide-line">
       {rows.map((t, index) => {
         const preset = presetFor(t.platform);
+        const guide = targetGuide(output, t, index);
+        const guideId = guide ? prefix + "-guide-" + index : undefined;
         const status = statuses?.find((s) => s.id === t.id);
         const label = t.name || `ターゲット ${index + 1}`;
         const change = (patch: Partial<StreamTarget>) => update(t.id, patch);
@@ -201,7 +207,7 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
           <div className="grid grid-cols-2 gap-2 max-[440px]:grid-cols-1">
             <div>
               <label className="label" htmlFor={`platform-${t.id}`}>プラットフォーム</label>
-              <select className="field" id={`platform-${t.id}`} disabled={locked} value={t.platform}
+              <select className="field" id={`platform-${t.id}`} aria-describedby={guideId} disabled={locked} value={t.platform}
                 onChange={(e) => {
                   const next = presetFor(e.target.value as StreamPlatform);
                   setStreamSecret(t.id, "");
@@ -227,14 +233,16 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
             <div>
               <label className="label" htmlFor={`rate-${t.id}`}>映像ビットレート (kbps)</label>
               <input className="field num" id={`rate-${t.id}`} type="number" min={100} max={200000}
-                disabled={locked} placeholder={String(rate)} value={t.video_bitrate_kbps ?? ""}
+                disabled={locked} aria-describedby={guideId} placeholder={String(output.video_bitrate_kbps)} value={t.video_bitrate_kbps ?? ""}
                 onChange={(e) => change({ video_bitrate_kbps: e.target.value ? Number(e.target.value) : undefined })} />
             </div>
           </div>
+          {guide && <PlatformGuide id={guideId} guide={guide} />}
           <div>
             <label className="label" htmlFor={`url-${t.id}`}>サーバー URL</label>
-            <PrivateInput id={`url-${t.id}`} className="field num" value={t.url_base} disabled={locked}
-              aria-invalid={invalid === `url-${t.id}`} aria-describedby={invalid === `url-${t.id}` ? "target-error" : undefined}
+            <PrivateInput id={`url-${t.id}`} className="field num"
+              type={serverInputType(t.url_base)} value={t.url_base} disabled={locked}
+              aria-invalid={invalid === `url-${t.id}`} aria-describedby={invalid === `url-${t.id}` ? "target-error" : guideId}
               autoComplete="off" placeholder="rtmp://example.com/live" onChange={(e) => change({ url_base: e.target.value })} />
           </div>
           <SecretField key={t.platform} platform={t.platform} onBase={(url_base) => change({ url_base })}

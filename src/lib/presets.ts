@@ -41,6 +41,14 @@ export function sparseQuality<T extends OutputQualityTuning>(profile: T, clear =
   return copy;
 }
 
+export function withoutStreamingOptions<T extends object>(profile: T): T {
+  const copy: T & Partial<OutputConfig> = { ...profile };
+  delete copy.enhanced_rtmp;
+  delete copy.dynamic_bitrate;
+  delete copy.dynamic_bitrate_min_kbps;
+  return copy;
+}
+
 export const defaultRecordingEncoder = () => ({
   encoder: "auto",
   video_codec: "h264",

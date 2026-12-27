@@ -1,3 +1,4 @@
+import { validStreamUrl } from "./streamUrl";
 import type { StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest } from "./types";
 
 export const MAX_STREAM_TARGETS = 4;
@@ -39,6 +40,13 @@ export function streamUrlBaseForStorage(input: string): string {
   }
   const app = scheme !== "srt" && match[3]!.split("/").find(Boolean)?.trimEnd();
   return `${scheme}://${authority}${app ? "/" + app : ""}`;
+}
+
+// Keep ordinary server bases readable while masking integrated keys and SRT options.
+export function serverInputType(input: string) {
+  const raw = input.trim().replace(/\/+$/, "");
+  if (/[?#@]/.test(raw)) return "password";
+  return validStreamUrl(raw) && streamUrlBaseForStorage(raw) !== raw ? "password" : "text";
 }
 
 // Always construct a fresh allowlisted object, even when serializing typed input.
@@ -110,4 +118,58 @@ export function streamError(error: unknown, requests: Partial<StreamTargetReques
     if (suffix.split(/[/?&=@:#]/).some((part) => part && message.includes(part))) return fallback;
   }
   return message;
+}
+
+export interface PlatformStreamLimits {
+  recommendedVideoMaxKbps?: number;
+  hardVideoMaxKbps?: number;
+  audioMinKbps?: number;
+  audioMaxKbps?: number;
+  recommendedAudioKbps?: number;
+  keyframeMinSecs: number;
+  keyframeMaxSecs: number;
+  recommendedKeyframeSecs: number;
+  rateControl: "any" | "cbr_recommended" | "cbr_required";
+  rtmpVideo: "h264_only" | "enhanced_limited" | "enhanced_supported";
+}
+
+export function streamLimits(platform: StreamPlatform): PlatformStreamLimits | undefined {
+  const standard: PlatformStreamLimits = {
+    recommendedVideoMaxKbps: 6000, audioMaxKbps: 320, recommendedAudioKbps: 160,
+    keyframeMinSecs: 2, keyframeMaxSecs: 2, recommendedKeyframeSecs: 2,
+    rateControl: "cbr_recommended", rtmpVideo: "h264_only",
+  };
+  switch (platform) {
+    case "twitch": return { ...standard, hardVideoMaxKbps: 8000, rtmpVideo: "enhanced_limited" };
+    case "youtube":
+    case "youtube_shorts": return { ...standard, recommendedVideoMaxKbps: undefined, hardVideoMaxKbps: 51000,
+      audioMinKbps: 128, audioMaxKbps: 384, recommendedAudioKbps: undefined, keyframeMaxSecs: 4, rtmpVideo: "enhanced_supported" };
+    case "kick": return { ...standard, recommendedVideoMaxKbps: undefined, hardVideoMaxKbps: 8000,
+      recommendedAudioKbps: undefined, rateControl: "cbr_required" };
+    case "x": return { ...standard, recommendedVideoMaxKbps: 9000, hardVideoMaxKbps: 12000,
+      audioMaxKbps: 128, recommendedAudioKbps: 128, keyframeMaxSecs: 3, recommendedKeyframeSecs: 3, rateControl: "any" };
+    case "facebook": return { ...standard, audioMaxKbps: 128, recommendedAudioKbps: 128 };
+    case "niconico": return { ...standard, audioMaxKbps: 192, recommendedAudioKbps: 128 };
+    case "twitcasting": return { ...standard, audioMinKbps: 128, audioMaxKbps: 256, recommendedAudioKbps: undefined };
+    case "tiktok":
+    case "bilibili": return standard;
+  }
+}
+
+const domains: [StreamPlatform, string[]][] = [
+  ["youtube", ["youtube.com"]], ["twitch", ["twitch.tv", "contribute.live-video.net"]],
+  ["kick", ["kick.com"]], ["x", ["x.com", "twitter.com", "pscp.tv", "pscp.com"]],
+  ["facebook", ["facebook.com"]], ["tiktok", ["tiktok.com", "tiktokv.com", "tiktokcdn.com"]],
+  ["niconico", ["nicovideo.jp"]], ["twitcasting", ["twitcasting.tv"]],
+  ["bilibili", ["bilibili.com", "live-push.bilivideo.com"]],
+];
+
+export function inferPlatformFromUrl(url: string): StreamPlatform | undefined {
+  const raw = url.trim();
+  if (!validStreamUrl(raw) || !/^rtmps?:/i.test(raw)) return;
+  const host = new URL(raw).hostname.toLowerCase().replace(/\.$/, "");
+  if (host.length > 253 || host.split(".").some((label) =>
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return;
+  if (host === "ingest.global-contribute.live-video.net") return "twitch";
+  return domains.find(([, suffixes]) => suffixes.some((s) => host === s || host.endsWith("." + s)))?.[0];
 }

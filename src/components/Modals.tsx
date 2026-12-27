@@ -1,6 +1,9 @@
 import { Copy, Download, Eye, EyeOff } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { validStreamUrl } from "../lib/browserEngine";
+import { validStreamUrl } from "../lib/streamUrl";
+import { serverInputType } from "../lib/streamPlatforms";
+import { platformGuides } from "../lib/platformGuides";
+import { PlatformGuide } from "./PlatformGuide";
 import { downloadBlob } from "../lib/clipBuffer";
 import { isOnAir, useStudio } from "../store/studio";
 import { PrivateInput } from "./PrivateInput";
@@ -146,6 +149,9 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   const [reveal, setReveal] = useState(false);
   const [bitrate, setBitrate] = useState(String(output.video_bitrate_kbps));
   const [fps, setFps] = useState(output.fps);
+  const kbps = Math.round(Number(bitrate));
+  const video_bitrate_kbps = Number.isFinite(kbps) && kbps > 0 ? Math.min(200000, Math.max(100, kbps)) : 6000;
+  const [guide] = platformGuides({ ...output, video_bitrate_kbps }, [], server);
   const [error, setError] = useState<string | null>(null);
 
   const submit = async (event: FormEvent) => {
@@ -160,10 +166,9 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
       return;
     }
     const url = service !== "srt" && key.trim() ? `${base.replace(/\/+$/, "")}/${key.trim()}` : base;
-    const kbps = Math.round(Number(bitrate));
     const failure = await useStudio.getState().startStreaming(url, {
       fps,
-      video_bitrate_kbps: Number.isFinite(kbps) && kbps > 0 ? Math.min(200000, Math.max(100, kbps)) : 6000,
+      video_bitrate_kbps,
     });
     if (failure) setError(failure);
     else onClose();
@@ -198,7 +203,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             サーバー URL
           </label>
           <PrivateInput
-            id="stream-server"
+            id="stream-server" type={serverInputType(server)}
             className="field num"
             value={server}
             placeholder={service === "srt" ? "srt://example.com:9000" : "rtmp://example.com/live"}
@@ -241,7 +246,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
               映像ビットレート kbps
             </label>
             <input
-              id="stream-bitrate"
+              id="stream-bitrate" aria-describedby={guide ? "stream-guide" : undefined}
               className="field num"
               inputMode="numeric"
               value={bitrate}
@@ -268,6 +273,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             </select>
           </div>
         </div>
+        {guide && <PlatformGuide guide={guide} id="stream-guide" />}
         {onAir && <p className="text-[11px] text-muted">録画・仮想カメラ・リプレイ中は映像設定を変更できません。</p>}
         {error && (
           <p role="alert" className="text-rec">

@@ -1,12 +1,15 @@
+import { validStreamUrl } from "./streamUrl";
+export { validStreamUrl } from "./streamUrl";
+import { platformGuides } from "./platformGuides";
 // src-tauri/src/engine.rs + output.rs と同じ契約で動くブラウザ内エンジン。
 // 録画・配信はシミュレーション(ファイル出力も送信もしない)。クリップ書き出しだけは ClipSink 経由で実ファイルを作る。
-import { validTextureName } from "./localSettings";
+import { localSettings, validTextureName } from "./localSettings";
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { validTranslationEndpoint } from "./translation";
 import { sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
-import { codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
+import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import { DIGEST_LIMIT, type DigestExportResult } from "./types";
@@ -73,17 +76,6 @@ export interface ClipSink {
 const SILENCE_DB = -96;
 const SUBTITLE_HISTORY_CAPACITY = 200;
 const SUBTITLE_DISPLAY_MS = 3500;
-export function validStreamUrl(input: string) {
-  if (/[\s\p{Cc}#]/u.test(input)) return false;
-  const match = /^(?:rtmps?|srt):\/\/([a-z0-9._-]+|\[[\da-f:]+\])(?::(\d+))?(?:[/?].*)?$/i.exec(input);
-  if (!match || (match[2] && !(Number(match[2]) > 0 && Number(match[2]) <= 65535))) return false;
-  try {
-    return Boolean(new URL(input).hostname);
-  } catch {
-    return false;
-  }
-}
-
 const SAMPLE_COMMENTS: [string, string, string][] = [
   ["youtube", "みなと", "今の切り返し、すごすぎる！"],
   ["twitch", "kuro_neko", "nice clutch, chat is going wild"],
@@ -224,10 +216,28 @@ function validateEncoder(profile: OutputConfig) {
   if (exceedsSvtLimit(profile)) throw "libsvtav1 video_bitrate_kbps exceeds 100000";
 }
 
+// Remember only the settings that give the opt-ins meaning. Never store endpoints or paths.
+function streamPreferences(config: Partial<OutputConfig>) {
+  const { enhanced_rtmp, dynamic_bitrate, dynamic_bitrate_min_kbps, video_bitrate_kbps, rate_control,
+    video_codec, audio_codec, recording_encoder } = config;
+  return {
+    enhanced_rtmp, dynamic_bitrate, dynamic_bitrate_min_kbps,
+    ...((dynamic_bitrate || dynamic_bitrate_min_kbps != null) && { video_bitrate_kbps, rate_control }),
+    ...(enhanced_rtmp && { video_codec, audio_codec, recording_encoder }),
+  };
+}
+
+const outputPreferences = localSettings("flat-stream.output");
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
   const now = options.now ?? (() => Date.now());
   const started = now();
   let project = starterProject();
+  const preferences = outputPreferences.read();
+  if (preferences && typeof preferences === "object") {
+    try {
+      project.output = parseOutput({ ...project.output, ...streamPreferences(preferences) });
+    } catch { /* Ignore malformed local preferences. */ }
+  }
   let monitor = stoppedMonitor();
   let down = false;
   let target: [number, number] | null = null;
@@ -421,6 +431,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     return clone(project);
   };
 
+  const adaptive = () => project.output.dynamic_bitrate && project.output.rate_control !== "cqp";
   const snapshot = (sink: Sink, rate = project.output.video_bitrate_kbps): OutputStats => {
     const stats = { ...sink.stats };
     if (stats.live) {
@@ -450,13 +461,15 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     const error = codecError(project.output, raw);
     if (error) throw error;
     validateBitrate(t);
-    validateEncoder(project.output);
     const canvas = project.dual_canvas[orientation];
     const size = encodedDimensions(project.output, canvas);
     if (!size) {
       const { width, height } = canvas;
       throw `${label}: ${orientation} canvas ${width}x${height} is not a supported output size`;
     }
+    const rate = Math.min(t.video_bitrate_kbps ?? project.output.video_bitrate_kbps,
+      project.output.rate_control === "vbr" ? 199999 : 200000);
+    validateEncoder({ ...project.output, video_bitrate_kbps: rate });
     const parsed = new URL(raw);
     return {
       startedAt: at, stats: { ...emptyStats(), live: true, started_at_ms: at },
@@ -466,8 +479,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       status: {
         id, platform, orientation, ...size, name: sanitizeTargets([t])[0]!.name,
         endpoint: streamUrlBaseForStorage(url || base),
-        video_bitrate_kbps: Math.min(t.video_bitrate_kbps ?? project.output.video_bitrate_kbps,
-          project.output.rate_control === "vbr" ? 199999 : 200000),
+        video_bitrate_kbps: rate,
+        ...(adaptive() && { effective_video_bitrate_kbps: rate }),
         live: true, frames_written: 0, dropped_frames: 0, elapsed_ms: 0, last_error: null,
       },
     };
@@ -482,6 +495,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       ...t.status, live: stats.live, frames_written: stats.video_frames,
       dropped_frames: stats.dropped_frames, elapsed_ms: stats.elapsed_ms,
     };
+    if (!stats.live) delete t.status.effective_video_bitrate_kbps;
     return { ...t.status };
   };
 
@@ -1032,7 +1046,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const next = parseOutput({ ...config });
         validateEncoder(next);
         validateEncoder(effectiveRecordingConfig(next));
+        const problem = destinationError(next, project.stream_targets);
+        if (problem) throw problem.message;
         project.output = next;
+        if (next.enhanced_rtmp || next.dynamic_bitrate || next.dynamic_bitrate_min_kbps != null || outputPreferences.read())
+          outputPreferences.write(streamPreferences(next));
         return clone(project.output);
       }),
     startRecording: (path) =>
@@ -1070,7 +1088,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         validateOrientation(value);
         validateBitrate(value);
       }
-      project.stream_targets = sanitizeTargets(values);
+      const targets = sanitizeTargets(values);
+      const problem = destinationError(project.output, targets, false);
+      if (problem) throw problem.message;
+      project.stream_targets = targets;
       return clone(project.stream_targets);
     }),
     startMultiStream: (requests) => call(() => {
@@ -1121,6 +1142,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const streaming = targets.length ? aggregate() : snapshot(sinks.streaming);
         detectHighlight();
         return {
+          ...(!targets.length && streaming.live && adaptive() && { effectiveVideoBitrateKbps: project.output.video_bitrate_kbps }),
           ...(targets.length && { streamTargets: targets.map((t) => ({ ...t.status })) }),
           textureShareLive: textureShareName !== null, textureShareName,
           virtualCameraLive: virtualCameraDevice !== null,
@@ -1232,6 +1254,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (quality) add("stream_rate_control", "配信レート制御", "warn", "配信に CQP / CRF が設定されています",
           "配信先が固定ビットレートを要求する場合は CBR を選択してください");
 
+        const guides = platformGuides(project.output, project.stream_targets, target);
+        if (guides.length) {
+          const severity = guides.some((g) => g.severity === "fail") ? "fail"
+            : guides.some((g) => g.severity === "warn") ? "warn" : "pass";
+          add("platform_limits", "配信先プラットフォーム", severity,
+            guides.map((g) => [g.label, ...g.issues].join(" ・ ")).join("。"));
+        }
         const failCount = checks.filter((check) => check.severity === "fail").length;
         const warnCount = checks.filter((check) => check.severity === "warn").length;
         return {

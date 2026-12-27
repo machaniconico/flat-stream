@@ -1,3 +1,5 @@
+mod adaptation;
+use adaptation::{Adaptation, LATCHED};
 use crate::{
     engine::{lock, StudioEngine, StudioResult},
     output::OutputPipeline,
@@ -7,12 +9,17 @@ use flat_core::{
     OutputConfig, StreamOrientation, StreamPlatform, StreamTarget, VideoEncoderKind,
     MAX_STREAM_TARGETS,
 };
-use flat_output::{FfmpegConfig, FfmpegOutput, OutputError, OutputStats, StreamUrl};
+use flat_output::{
+    BitrateAction, BitrateAdapter, FfmpegConfig, FfmpegOutput, OutputError, OutputStats, StreamUrl,
+};
 use flat_render::Frame;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
-    sync::{Arc, Once},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Once,
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -137,7 +144,7 @@ pub struct StreamTargetRequest {
     pub video_bitrate_kbps: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StreamTargetStatus {
     pub id: String,
     pub name: String,
@@ -147,6 +154,10 @@ pub struct StreamTargetStatus {
     pub width: u32,
     pub height: u32,
     pub video_bitrate_kbps: u32, // 実効値
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_video_bitrate_kbps: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub adjusting: bool,
     pub live: bool,
     pub frames_written: u64,
     pub dropped_frames: u64,
@@ -248,6 +259,24 @@ fn bitrate(id: &str, v: Option<u32>) -> StudioResult<()> {
     }
     Ok(())
 }
+pub(crate) fn validate_destinations(
+    config: &FfmpegConfig,
+    single: Option<&str>,
+    targets: &[StreamTarget],
+) -> StudioResult<()> {
+    for raw in single.into_iter().chain(
+        targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| t.url_base.as_str()),
+    ) {
+        if let Ok(url) = StreamUrl::parse(raw.trim()) {
+            config.validate_stream(&url).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 impl StudioEngine {
     pub fn set_stream_targets(
         &self,
@@ -259,16 +288,56 @@ impl StudioEngine {
             bitrate(&t.id, t.video_bitrate_kbps)?;
             t.sanitize();
         }
-        lock(&self.scene).project.stream_targets = targets.clone();
+        let mut scene = lock(&self.scene);
+        let config = FfmpegConfig::from_output_config(&scene.project.output, "ffmpeg");
+        validate_destinations(&config, None, &targets)?;
+        scene.project.stream_targets = targets.clone();
         Ok(targets)
     }
 }
 
+pub(crate) fn adaptive(settings: &OutputConfig) -> bool {
+    settings.dynamic_bitrate && settings.rate_control != flat_core::RateControlMode::Cqp
+}
+
+fn adapter(settings: &OutputConfig, rate: u32) -> StudioResult<Option<BitrateAdapter>> {
+    if !adaptive(settings) {
+        return Ok(None);
+    }
+    let floor = settings
+        .dynamic_bitrate_min_kbps
+        .unwrap_or((rate / 2).max(500))
+        .min(rate);
+    BitrateAdapter::new(rate, floor, Default::default())
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) struct Resolved {
+    adapter: Option<BitrateAdapter>,
     config: FfmpegConfig,
     url: StreamUrl,
     key: String,
     status: StreamTargetStatus,
+}
+impl Resolved {
+    pub fn single(
+        settings: &OutputConfig,
+        config: FfmpegConfig,
+        url: StreamUrl,
+    ) -> StudioResult<Self> {
+        let rate = config.video_bitrate_kbps;
+        Ok(Self {
+            adapter: adapter(settings, rate)?,
+            config,
+            url,
+            key: String::new(),
+            status: StreamTargetStatus {
+                video_bitrate_kbps: rate,
+                ..Default::default()
+            },
+        })
+    }
 }
 impl StreamTargetRequest {
     pub(crate) fn resolve(
@@ -360,6 +429,7 @@ impl StreamTargetRequest {
         };
         def.sanitize();
         Ok(Resolved {
+            adapter: adapter(settings, rate)?,
             config,
             url,
             key,
@@ -372,14 +442,7 @@ impl StreamTargetRequest {
                 width,
                 height,
                 video_bitrate_kbps: rate,
-                live: false,
-                frames_written: 0,
-                dropped_frames: 0,
-                elapsed_ms: 0,
-                last_error: None,
-                reconnecting: false,
-                reconnect_attempts: 0,
-                next_retry_in_ms: None,
+                ..Default::default()
             },
         })
     }
@@ -397,15 +460,42 @@ fn diagnostic(error: OutputError) -> String {
         other => other.to_string(),
     }
 }
+const STOP_FAILED: &str = "配信エンコーダーを停止できませんでした。";
+
+// None means the old publisher may still be running. Some(Err) means it exited
+// without usable final stats, so the frozen ones stand.
+type Reaped = Option<Result<OutputStats, OutputError>>;
+
+// The only place that decides whether finishing an encoder proved its exit.
+fn reap(enc: Box<dyn StreamEncoder>) -> Reaped {
+    // Keep guarded's synthetic panic error separate from a real exit status.
+    match guarded(|| Ok(enc.finish())).ok()? {
+        Ok(stats) => Some(Ok(stats)),
+        // FFmpeg reports these only after exit, including input writer joins.
+        Err(
+            error @ (OutputError::FfmpegFailed { .. }
+            | OutputError::TimedOut
+            | OutputError::Io {
+                stream: "video" | "audio",
+                ..
+            }),
+        ) => Some(Err(error)),
+        Err(_) => None,
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct StreamSink {
     pub encoder: Option<Box<dyn StreamEncoder>>,
     pub stats: OutputStats,
     pub error: Option<String>,
     pub dropped: u64,
+    encoder_drops: u64,
     started: Option<Instant>,
     secrets: Vec<String>,
-    cleanup: Option<JoinHandle<()>>,
+    cleanup: Option<JoinHandle<Reaped>>,
+    // Sticky: some publisher of this target was never confirmed stopped.
+    unconfirmed: bool,
 }
 impl StreamSink {
     pub fn start(
@@ -438,7 +528,7 @@ impl StreamSink {
             secrets,
             ..Default::default()
         };
-        match spawn(config, url) {
+        match respawn(spawn, config, url) {
             Ok(enc) => sink.install(enc),
             Err(error) => sink.fail(diagnostic(error)),
         }
@@ -484,43 +574,71 @@ impl StreamSink {
         if let Some(enc) = self.encoder.take() {
             // Let siblings advance while a failed encoder drains. Explicit stop
             // joins this thread after releasing the scene lock.
-            self.cleanup = Some(thread::spawn(move || {
-                let _ = enc.finish();
-            }));
+            self.cleanup = Some(thread::spawn(move || reap(enc)));
         }
     }
     fn freeze(&mut self) {
+        if self.live() {
+            self.encoder_drops = self.stats.dropped_frames;
+        }
         self.stats = self.snapshot();
         self.stats.live = false;
         self.started = None;
     }
-    pub fn finish(&mut self) {
+    fn merge_final(&mut self, stats: OutputStats) {
+        let frozen = &mut self.stats;
+        frozen.video_frames = frozen.video_frames.max(stats.video_frames);
+        frozen.video_bytes = frozen.video_bytes.max(stats.video_bytes);
+        frozen.audio_blocks = frozen.audio_blocks.max(stats.audio_blocks);
+        frozen.audio_bytes = frozen.audio_bytes.max(stats.audio_bytes);
+        frozen.bytes_written = frozen.bytes_written.max(stats.bytes_written);
+        frozen.elapsed_ms = frozen.elapsed_ms.max(stats.elapsed_ms);
+        frozen.dropped_frames += stats.dropped_frames.saturating_sub(self.encoder_drops);
+    }
+    // False when the old publisher could not be confirmed stopped.
+    fn join_cleanup(&mut self) -> bool {
+        let Some(cleanup) = self.cleanup.take() else {
+            return true;
+        };
+        let Some(result) = cleanup.join().ok().flatten() else {
+            self.unconfirmed = true;
+            return false;
+        };
+        if let Ok(stats) = result {
+            self.merge_final(stats);
+        }
+        true
+    }
+    // False when any publisher of this sink could not be confirmed stopped.
+    pub fn finish(&mut self) -> bool {
+        self.freeze();
         if let Some(enc) = self.encoder.take() {
-            self.freeze();
-            match enc.finish() {
-                Ok(mut stats) => {
-                    stats.live = false;
-                    stats.elapsed_ms = self.stats.elapsed_ms;
-                    stats.dropped_frames += self.dropped;
-                    self.stats = stats;
+            match reap(enc) {
+                Some(Ok(stats)) => self.merge_final(stats),
+                Some(Err(e)) => self.fail(diagnostic(e)),
+                None => {
+                    self.unconfirmed = true;
+                    self.fail(STOP_FAILED.into());
                 }
-                Err(e) => self.fail(diagnostic(e)),
             }
         }
-        if let Some(cleanup) = self.cleanup.take() {
-            let _ = cleanup.join();
-        }
+        self.join_cleanup();
         self.secrets.clear();
+        !self.unconfirmed
     }
 }
 
 // The default panic hook prints the payload before join can discard it. Filter
-// only the spawner call on our dedicated thread, preserving the host hook elsewhere.
+// guarded spawn and finish calls, preserving the host hook elsewhere.
 fn respawn(
     spawn: &StreamSpawner,
     config: &FfmpegConfig,
     url: &StreamUrl,
 ) -> Result<Box<dyn StreamEncoder>, OutputError> {
+    guarded(|| spawn(config, url))
+}
+
+fn guarded<T>(op: impl FnOnce() -> Result<T, OutputError>) -> Result<T, OutputError> {
     thread_local! { static SPAWNING: Cell<bool> = const { Cell::new(false) }; }
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -531,9 +649,14 @@ fn respawn(
             }
         }));
     });
-    SPAWNING.set(true);
-    let result = spawn(config, url);
-    SPAWNING.set(false);
+    let previous = SPAWNING.replace(true);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_or_else(|_| {
+        Err(OutputError::FfmpegFailed {
+            status: "panic".into(),
+            stderr: String::new(),
+        })
+    });
+    SPAWNING.set(previous);
     result
 }
 
@@ -587,7 +710,9 @@ impl Retry {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Target {
+    adaptation: Option<Adaptation>,
     pub sink: StreamSink,
     info: StreamTargetStatus,
     source_size: (u32, u32),
@@ -612,12 +737,27 @@ impl Target {
                 resilience,
                 state: RetryState::Idle,
             });
+        let adaptation = r.adapter.zip(retry.as_ref()).map(|(mut adapter, retry)| {
+            adapter.rebase(
+                retry.resilience.clock.now_ms(),
+                sink.stats.video_frames,
+                sink.stats.dropped_frames,
+                retry.config.video_bitrate_kbps,
+            );
+            Adaptation {
+                adapter,
+                initial: retry.config.clone(),
+                failures: 0,
+                job: None,
+            }
+        });
         let previous = OutputStats {
             started_at_ms: sink.stats.started_at_ms,
             ..OutputStats::default()
         };
         Self {
             sink,
+            adaptation,
             info: r.status,
             source_size,
             retry,
@@ -632,11 +772,18 @@ impl Target {
     }
     pub fn active(&self) -> bool {
         self.sink.live()
+            || self.adjusting()
             || self.retry.as_ref().is_some_and(|r| {
                 matches!(r.state, RetryState::Waiting(_) | RetryState::Spawning(_))
             })
     }
     pub fn write(&mut self, frame: &Frame, audio: &[f32]) {
+        if !self.sink.live() {
+            if self.adjusting() {
+                self.sink.stats.record_drop();
+            }
+            return;
+        }
         self.sink.write(frame, audio);
         if let Some(retry) = &mut self.retry {
             if !self.sink.live() {
@@ -644,12 +791,24 @@ impl Target {
             } else if let RetryState::Probation { wrote, .. } = &mut retry.state {
                 *wrote = true;
                 retry.check_stable(&mut self.info.reconnect_attempts);
+                if matches!(retry.state, RetryState::Idle) {
+                    self.rebase();
+                }
+            } else if matches!(retry.state, RetryState::Idle) {
+                self.observe();
             }
         }
     }
 
     // Render and mix failures are terminal even during probation.
     pub fn fail(&mut self, msg: String) {
+        if let Some(job) = self.take_job() {
+            self.sink.cleanup = Some(thread::spawn(move || {
+                let (stats, reaped) = job.reap();
+                // Without final stats the frozen ones stand, as after any failed exit.
+                reaped.then(|| stats.ok_or(OutputError::TimedOut))
+            }));
+        }
         self.sink.fail(msg);
         if let Some(retry) = &mut self.retry {
             retry.state = RetryState::Idle;
@@ -658,6 +817,10 @@ impl Target {
     }
 
     pub fn poll_retry(&mut self) {
+        if self.adjusting() {
+            self.poll_adjustment();
+            return;
+        }
         let Some(retry) = &mut self.retry else { return };
         let attempts = &mut self.info.reconnect_attempts;
         match &retry.state {
@@ -665,6 +828,9 @@ impl Target {
             RetryState::Probation { .. } => {
                 if self.sink.live() {
                     retry.check_stable(attempts);
+                    if matches!(retry.state, RetryState::Idle) {
+                        self.rebase();
+                    }
                 } else {
                     retry.state = RetryState::Idle;
                     *attempts = 0;
@@ -679,8 +845,10 @@ impl Target {
                 {
                     return;
                 }
-                if let Some(cleanup) = self.sink.cleanup.take() {
-                    let _ = cleanup.join();
+                if !self.sink.join_cleanup() {
+                    // Never run a second publisher beside one that may be alive.
+                    self.fail(STOP_FAILED.into());
+                    return;
                 }
                 let spawn = retry.spawn.clone();
                 let config = retry.config.clone();
@@ -720,6 +888,13 @@ impl Target {
                 add_counts(&mut self.previous, &frozen);
                 self.previous.elapsed_ms += frozen.elapsed_ms;
                 self.sink.install(enc);
+                if let Some(a) = &mut self.adaptation {
+                    if a.latched() {
+                        self.sink.error = Some(LATCHED.into())
+                    } else {
+                        a.failures = 0;
+                    }
+                }
                 retry.state = RetryState::Probation {
                     since: retry.resilience.clock.now_ms(),
                     wrote: false,
@@ -732,17 +907,41 @@ impl Target {
         }
     }
 
-    // Only after removing this target from the scene and releasing its lock.
-    pub fn finish(&mut self) {
-        if let Some(RetryState::Spawning(handle)) = self.retry.take().map(|r| r.state) {
-            if let Ok(Ok(orphan)) = handle.join() {
-                let _ = orphan.finish();
-            }
-        }
-        self.sink.finish();
+    pub fn draining(&self) -> bool {
+        self.sink.cleanup.is_some()
+            || self.sink.unconfirmed
+            || self.adjusting()
+            || self
+                .retry
+                .as_ref()
+                .is_some_and(|r| matches!(r.state, RetryState::Spawning(_)))
     }
 
-    fn snapshot(&self) -> OutputStats {
+    // Only after removing this target from the scene and releasing its lock.
+    // False when a publisher may still be running, so no new one may start.
+    pub fn finish(&mut self) -> bool {
+        if self.active() && self.adaptation.is_some() {
+            self.sink.error = None;
+        }
+        if let Some(job) = self.take_job() {
+            let (stats, reaped) = job.reap();
+            if let Some(stats) = stats {
+                self.sink.merge_final(stats);
+            }
+            self.sink.unconfirmed |= !reaped;
+        }
+        if let Some(RetryState::Spawning(handle)) = self.retry.take().map(|r| r.state) {
+            self.sink.unconfirmed |= match handle.join() {
+                Ok(Ok(orphan)) => reap(orphan).is_none(),
+                Ok(Err(_)) => false,
+                Err(_) => true,
+            };
+        }
+        self.adaptation = None;
+        self.sink.finish()
+    }
+
+    pub fn snapshot(&self) -> OutputStats {
         let mut stats = self.sink.snapshot();
         add_counts(&mut stats, &self.previous);
         stats.elapsed_ms += self.previous.elapsed_ms;
@@ -756,6 +955,8 @@ impl Target {
         let next_retry_in_ms = self.retry.as_ref().and_then(Retry::remaining);
         StreamTargetStatus {
             live: self.sink.live(),
+            adjusting: self.adjusting(),
+            effective_video_bitrate_kbps: self.effective_rate(),
             frames_written: stats.video_frames,
             dropped_frames: stats.dropped_frames,
             elapsed_ms: stats.elapsed_ms,
@@ -849,6 +1050,106 @@ mod tests {
             RetryState::Idle
         ));
         target.finish();
+    }
+
+    // Fails the first write, then polls until the retry settles.
+    fn reconnect_after(finish: fn() -> Result<OutputStats, OutputError>) -> (Target, usize) {
+        struct Encoder(Option<fn() -> Result<OutputStats, OutputError>>);
+        impl StreamEncoder for Encoder {
+            fn write(&mut self, _: &Frame, _: &[&[f32]]) -> Result<(), OutputError> {
+                Err(OutputError::TimedOut)
+            }
+            fn stats(&self) -> OutputStats {
+                OutputStats::default()
+            }
+            fn finish(self: Box<Self>) -> Result<OutputStats, OutputError> {
+                self.0.map_or_else(|| Ok(OutputStats::default()), |f| f())
+            }
+        }
+
+        let resolved = Resolved::single(
+            &OutputConfig::default(),
+            FfmpegConfig::default(),
+            StreamUrl::parse("rtmp://example.com/live/key").unwrap(),
+        )
+        .unwrap();
+        let (tx, spawned) = mpsc::channel();
+        let respawn: Arc<StreamSpawner> = Arc::new(move |_, _| {
+            tx.send(()).unwrap();
+            Ok(Box::new(Encoder(None)))
+        });
+        let policy = ReconnectPolicy {
+            initial_delay_ms: 1,
+            max_delay_ms: 1,
+            ..Default::default()
+        };
+        let mut target = Target::start(
+            resolved,
+            &move |_, _| Ok(Box::new(Encoder(Some(finish)))),
+            Some((
+                respawn,
+                StreamResilience::new(policy, Arc::new(SystemReconnectClock::new())),
+            )),
+        );
+        target.write(&Frame::new(2, 2), &[]);
+        assert!(target.status().reconnecting);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while target.status().reconnecting {
+            assert!(Instant::now() < deadline);
+            target.poll_retry();
+            thread::yield_now();
+        }
+        target.poll_retry();
+        (target, spawned.try_iter().count())
+    }
+
+    #[test]
+    fn uncertain_cleanup_stops_reconnect_without_spawning() {
+        for finish in [
+            (|| Err(OutputError::ReapFailed)) as fn() -> Result<OutputStats, OutputError>,
+            || panic!("private"),
+        ] {
+            let (mut target, spawned) = reconnect_after(finish);
+            assert_eq!(spawned, 0);
+            assert!(matches!(
+                target.retry.as_ref().unwrap().state,
+                RetryState::Idle
+            ));
+            let status = target.status();
+            assert!(!status.live && !status.reconnecting);
+            assert_eq!(
+                status.last_error.as_deref(),
+                Some("配信エンコーダーを停止できませんでした。")
+            );
+            // Polling consumed the cleanup, but a later start must still see the failure.
+            assert!(target.draining());
+            assert!(!target.finish());
+        }
+    }
+
+    #[test]
+    fn confirmed_cleanup_reconnects_once() {
+        for finish in [
+            (|| Ok(OutputStats::default())) as fn() -> Result<OutputStats, OutputError>,
+            || Err(OutputError::TimedOut),
+            || {
+                Err(OutputError::FfmpegFailed {
+                    status: "exit status: 1".into(),
+                    stderr: "private".into(),
+                })
+            },
+            || {
+                Err(OutputError::Io {
+                    stream: "video",
+                    source: std::io::ErrorKind::BrokenPipe.into(),
+                })
+            },
+        ] {
+            let (mut target, spawned) = reconnect_after(finish);
+            assert_eq!(spawned, 1);
+            assert!(target.status().live);
+            target.finish();
+        }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import { platformGuides } from "../lib/platformGuides";
+import { PlatformGuide } from "./PlatformGuide";
 import { ChevronDown } from "lucide-react";
 import { sparseQuality } from "../lib/presets";
 import type { H264Profile, NvencMultipass } from "../lib/types";
@@ -9,7 +11,7 @@ import { encoderPresets } from "../lib/encoderPresets";
 import { localSettings, validPort, textureName, textureSettings, validTextureName } from "../lib/localSettings";
 import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
-import { audioLabels, codecError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, qualityControls, videoLabels } from "../lib/codecs";
+import { audioLabels, codecError, codecIssue, configuredDestinations, destinationError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, qualityControls, videoLabels } from "../lib/codecs";
 import { parseEncoder, parseOutput } from "../lib/projectJson";
 import { RATE_CONTROL_MODES, type RateControlMode, type RecordingEncoderConfig, type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
@@ -44,6 +46,8 @@ function setOutputConfig(config: OutputConfig, auto?: boolean) {
 async function applyRecommendation(recommended: OutputConfig, patch?: (changes: Partial<OutputConfig>) => void) {
   const { output, project } = useStudio.getState();
   if (isOnAir(output)) return "出力を停止してから適用してください。";
+  const problem = destinationError(recommended, project.stream_targets);
+  if (problem) return problem.message;
   const { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs } = recommended;
   const changes = { width, height, fps, video_bitrate_kbps, audio_bitrate_kbps, encoder_preset, keyframe_interval_secs };
   // 未保存の録画先などは下書きにだけ残し、診断対象の項目だけを保存する。
@@ -200,13 +204,14 @@ function QualityFields({ profile, change, scope, prefix, open, toggle, inherited
   </div>;
 }
 
-function EncoderFields({ profile, change, targetId, codecId, invalid, advisory }: {
+function EncoderFields({ profile, change, targetId, codecId, invalid, advisory, transport }: {
   profile: OutputConfig;
   change: (patch: RecordingEncoderConfig) => void;
   targetId: string;
   codecId?: string;
-  invalid: boolean;
+  invalid?: ReturnType<typeof codecIssue>;
   advisory?: string;
+  transport?: ReturnType<typeof destinationError>;
 }) {
   const id = useId();
   const capabilities = useStudio((s) => s.capabilities);
@@ -230,7 +235,7 @@ function EncoderFields({ profile, change, targetId, codecId, invalid, advisory }
 
   return <div className="grid min-w-0 grid-cols-1 gap-3 min-[901px]:grid-cols-2 [&>label]:min-w-0">
     <label className="label col-span-full">映像コーデック
-      <select className="field" value={video} aria-invalid={invalid} aria-describedby={codecDescription}
+      <select className="field" id={targetId + "-video"} value={video} aria-invalid={invalid?.video || transport?.video} aria-describedby={codecDescription}
         onChange={(e) => {
           const video_codec = e.target.value as VideoCodec;
           const options = encodersFor(video_codec);
@@ -240,12 +245,13 @@ function EncoderFields({ profile, change, targetId, codecId, invalid, advisory }
       </select>
     </label>
     <label className="label col-span-full">音声コーデック
-      <select className="field" value={audio} aria-invalid={invalid} aria-describedby={codecDescription}
+      <select className="field" id={targetId + "-audio"} value={audio} aria-invalid={invalid?.audio || transport?.audio} aria-describedby={codecDescription}
         onChange={(e) => change({ audio_codec: e.target.value as AudioCodec })}>
         {AUDIO_CODECS.map((key) => <option key={key} value={key}>{audioLabels[key]}</option>)}
       </select>
     </label>
     {advisory && <p id={id + "-advisory"} aria-live="polite" className="col-span-full text-xs text-warn">{advisory}</p>}
+    {transport && <p className="col-span-full text-xs text-warn">録画だけ別コーデックにする場合は「録画エンコードを配信と分ける」を選択してください。</p>}
     <label className="label col-span-full">映像エンコーダー
       <select className="field" value={encoder} disabled={!available || video === "vp9"}
         onChange={(e) => change({ encoder: e.target.value as VideoEncoderKind })}>
@@ -307,7 +313,20 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const immediateTab = tab === "診断・最適化" || tab === "スマホ操作" || tab === "外部連携";
   const [initialBindings] = useState(loadHotkeys);
   const [bindings, setBindings] = useState(initialBindings);
-  const [config, setConfig] = useState(() => useStudio.getState().project.output);
+  const [config, setConfig] = useState(() => {
+    const output = useStudio.getState().project.output;
+    return output.record_path === "recording.mp4" && output.record_format !== "mp4"
+      ? { ...output, record_path: "recording." + output.record_format } : output;
+  });
+  const targets = useStudio((s) => s.project.stream_targets);
+  const browser = useStudio((s) => s.api.backend !== "tauri");
+  const [floorDraft, setFloorDraft] = useState<string>();
+  const cqp = config.rate_control === "cqp";
+  const floorEnabled = config.dynamic_bitrate && !cqp;
+  const floorText = floorDraft ?? String(config.dynamic_bitrate_min_kbps ?? "");
+  const invalidFloor = !!floorEnabled && !!floorText.trim() && !/^\d+$/.test(floorText.trim());
+  const nominal = config.video_bitrate_kbps;
+  const automatic = Math.min(nominal, Math.max(500, Math.floor(nominal / 2)));
   const [streamOpen, setStreamOpen] = useState(false);
   const [recordOpen, setRecordOpen] = useState(false);
   const [invalidId, setInvalidId] = useState<string>();
@@ -326,10 +345,13 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       const next = sparseQuality({ ...current, ...changes });
       if (!next.recording_encoder) delete next.recording_encoder;
       if (changes.rate_control !== undefined || changes.video_bitrate_kbps !== undefined) {
-        return { ...next, ...parseEncoder(next) };
+        Object.assign(next, parseEncoder(next));
+        if (next.dynamic_bitrate_min_kbps != null)
+          next.dynamic_bitrate_min_kbps = Math.min(next.dynamic_bitrate_min_kbps, next.video_bitrate_kbps);
       }
       return next;
     });
+    if (changes.rate_control === "cqp" || changes.dynamic_bitrate === false) setFloorDraft(undefined);
     setError(null);
     setInvalidId(undefined);
   };
@@ -347,7 +369,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const id = useId();
   const recording = effectiveRecordingConfig(config);
   const separate = !!config.recording_encoder;
-  const incompatible = codecError(config);
+  const recordingIssue = codecIssue(config);
+  const incompatible = recordingIssue?.message;
+  const transport = destinationError(config, targets);
+  const hasDestination = configuredDestinations(config, targets).length > 0;
+  // Without a streaming destination, inherited recording errors apply to the pair.
+  const inheritedIssue = recordingIssue && !hasDestination
+    ? { ...recordingIssue, video: true, audio: true } : recordingIssue;
+  const guides = platformGuides(config, targets);
   const codecId = incompatible ? id + "-codec-error" : undefined;
   const [focusId, setFocusId] = useState<string>();
   useLayoutEffect(() => {
@@ -365,7 +394,10 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     }
   };
   const save = async () => {
-    const invalid = incompatible ? "-format" : exceedsSvtLimit(config) ? "-stream-target"
+    const recordingField = separate && config.record_format === "flv"
+      ? recordingIssue?.video ? "-record-target-video" : "-record-target-audio"
+      : "-format";
+    const invalid = incompatible ? recordingField : exceedsSvtLimit(config) ? "-stream-target"
       : separate && exceedsSvtLimit(recording) ? "-record-target" : undefined;
     if (invalid) {
       setTab("出力");
@@ -375,6 +407,11 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     }
     if (!config.record_path.toLowerCase().endsWith("." + config.record_format)) {
       reportError(`録画先のファイル名は .${config.record_format} で終わるようにしてください。`, id + "-path");
+      return;
+    }
+    if (transport || invalidFloor) {
+      setTab("出力");
+      setFocusId(id + (transport ? transport.video ? "-stream-target-video" : "-stream-target-audio" : "-floor"));
       return;
     }
     const { dual_canvas, output } = useStudio.getState().project;
@@ -422,8 +459,40 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <fieldset className="col-span-full grid min-w-0 grid-cols-1 gap-3">
             <legend className="mb-3 text-sm font-semibold">配信エンコード</legend>
             <EncoderFields profile={config} change={patch} targetId={id + "-stream-target"}
-              advisory={codecError(config, config.rtmp_url ?? "")}
-              invalid={!separate && !!incompatible} codecId={separate ? undefined : codecId} />
+              transport={transport} advisory={transport?.message ?? (hasDestination ? undefined : codecError(config, ""))}
+              invalid={separate ? undefined : inheritedIssue} codecId={separate ? undefined : codecId} />
+            <div className="grid min-w-0 gap-2 border-t border-line pt-2 text-xs leading-relaxed [overflow-wrap:anywhere]">
+              <label className="flex min-h-8 items-center gap-2 font-medium pointer-coarse:min-h-11">
+                <input type="checkbox" checked={!!config.enhanced_rtmp} aria-describedby={id + "-enhanced"}
+                  onChange={(e) => patch({ enhanced_rtmp: e.target.checked })} />
+                Enhanced RTMP
+              </label>
+              <p className="text-muted" id={id + "-enhanced"}>対応する RTMP / RTMPS 配信先で、映像に H.265 または AV1、音声に AAC を使用できます。</p>
+              <label className="flex min-h-8 items-center gap-2 font-medium pointer-coarse:min-h-11">
+                <input type="checkbox" checked={!!config.dynamic_bitrate} disabled={cqp} aria-describedby={id + "-dynamic"}
+                  onChange={(e) => patch({ dynamic_bitrate: e.target.checked })} />
+                動的ビットレート
+              </label>
+              <p className="text-muted" id={id + "-dynamic"}>
+                設定値を上限に映像だけを調整します。調整時は一度切断して再接続します。単一配信や自動再接続が無効のターゲットでは、再接続に失敗すると配信が終了します。
+                {browser && "ブラウザ版では設定値を表示し、実際の調整はデスクトップ版で行います。"}
+                {cqp && <span className="block text-warn" id={id + "-cqp"}>CQP では動的ビットレートを使用できません。</span>}
+              </p>
+              <label htmlFor={id + "-floor"} className="label">最低映像ビットレート (kbps)</label>
+              <input id={id + "-floor"} className="field num min-w-0" inputMode="numeric" step={1}
+                disabled={!floorEnabled} value={floorText} placeholder={`自動（${automatic} kbps）`}
+                aria-invalid={invalidFloor} aria-describedby={id + "-floor-help" + (cqp ? " " + id + "-cqp" : "")}
+                onChange={(e) => setFloorDraft(e.target.value)}
+                onBlur={() => {
+                  if (invalidFloor) return;
+                  patch({ dynamic_bitrate_min_kbps: floorText.trim() ? Math.max(100, Math.min(nominal, Number(floorText))) : undefined });
+                  setFloorDraft(undefined);
+                }} />
+              <p id={id + "-floor-help"} className={invalidFloor ? "text-warn" : "text-muted"} aria-live="polite">
+                {invalidFloor && "半角数字で整数を入力してください。"}100〜{nominal} kbps。空欄なら自動（{automatic} kbps）。
+              </p>
+            </div>
+            {guides.map((guide) => <PlatformGuide key={guide.label} guide={guide} />)}
             <QualityFields prefix={id} scope="stream" profile={config} change={patch} invalidId={invalidId}
               open={streamOpen} toggle={() => setStreamOpen(!streamOpen)} />
           </fieldset>
@@ -458,7 +527,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <div id={id + "-editor"} hidden={!separate} className="min-w-0">
               {separate && <EncoderFields profile={recording} targetId={id + "-record-target"}
                 change={changeRecording}
-                invalid={!!incompatible} codecId={codecId} />}
+                invalid={recordingIssue} codecId={codecId} />}
             </div>
             <QualityFields prefix={id} scope="record" profile={recording} change={changeRecording}
               inherited={separate ? undefined : id + "-inherit"} invalidId={invalidId}
@@ -523,7 +592,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       {error && <p id={id + "-error"} role="alert" className="mb-3 max-h-24 overflow-y-auto wrap-anywhere text-rec">{error}</p>}
       <div className="flex justify-end gap-2 border-t border-line pt-3 [&>button]:min-h-11">
         <button className="btn" disabled={busy} onClick={onClose}>{immediateTab ? "閉じる" : "キャンセル"}</button>
-        {!immediateTab && <button className="btn btn-primary" disabled={active || busy} onClick={(event) => {
+        {!immediateTab && <button className="btn btn-primary" aria-label="設定を保存" disabled={active || busy} onClick={(event) => {
           event.currentTarget.focus();
           setSaveRequested(true);
         }}>

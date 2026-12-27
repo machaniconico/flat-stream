@@ -412,7 +412,7 @@ struct Process {
     child: Child,
     job: Arc<OwnedHandle>,
     reap: Duration,
-    reaped: bool,
+    reap_attempted: bool,
 }
 impl Process {
     fn suspended(bin: &str, cmd: &mut Command) -> Result<Self, OutputError> {
@@ -453,7 +453,7 @@ impl Process {
             child,
             job: Arc::new(job),
             reap,
-            reaped: false,
+            reap_attempted: false,
         })
     }
     fn resume(&self) -> Result<(), OutputError> {
@@ -465,10 +465,11 @@ impl Process {
         }
         self.reap();
     }
-    fn reap(&mut self) {
-        self.reaped = true;
+    fn reap(&mut self) -> bool {
+        // Drop must not start another full reap budget if this attempt times out.
+        self.reap_attempted = true;
         let deadline = Instant::now() + self.reap;
-        let _ = wait(&mut self.child, deadline);
+        let exited = wait(&mut self.child, deadline).is_ok();
         // TerminateJobObject is asynchronous. Include shim descendants
         // in the same reap budget as the direct child.
         while Instant::now() < deadline {
@@ -482,17 +483,20 @@ impl Process {
                     null_mut(),
                 )
             } == 0
-                || info.active == 0
             {
                 break;
             }
+            if info.active == 0 {
+                return exited;
+            }
             thread::sleep(POLL);
         }
+        false
     }
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        if !self.reaped && !matches!(self.child.try_wait(), Ok(Some(_))) {
+        if !self.reap_attempted && !matches!(self.child.try_wait(), Ok(Some(_))) {
             self.terminate();
         }
     }
@@ -545,7 +549,8 @@ pub(super) fn probe(bin: &str, cmd: &mut Command) -> Result<String, OutputError>
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Failure {
+enum ShutdownReason {
+    EmptyComplete,
     Timeout,
     Stopped,
 }
@@ -557,20 +562,22 @@ struct Control {
     pid: u32,
     limits: Deadlines,
     pipes: Vec<Weak<OwnedHandle>>,
-    failure: Mutex<Option<Failure>>,
+    failure: Mutex<Option<ShutdownReason>>,
 }
 impl Control {
-    fn failure(&self) -> Option<Failure> {
+    fn failure(&self) -> Option<ShutdownReason> {
         *self.failure.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn check(&self) -> Result<(), OutputError> {
         match self.failure() {
-            None => Ok(()),
-            Some(Failure::Timeout) => Err(OutputError::TimedOut),
-            Some(Failure::Stopped) => Err(failed("input closed", "FFmpeg input failed".into())),
+            None | Some(ShutdownReason::EmptyComplete) => Ok(()),
+            Some(ShutdownReason::Timeout) => Err(OutputError::TimedOut),
+            Some(ShutdownReason::Stopped) => {
+                Err(failed("input closed", "FFmpeg input failed".into()))
+            }
         }
     }
-    fn abort(&self, why: Failure) {
+    fn abort(&self, why: ShutdownReason) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if failure.is_some() {
             return;
@@ -679,9 +686,9 @@ impl Pipe {
         let wait = unsafe { WaitForSingleObject(self.event.as_raw_handle(), ms) };
         if wait != 0 {
             control.abort(if wait == 258 {
-                Failure::Timeout
+                ShutdownReason::Timeout
             } else {
-                Failure::Stopped
+                ShutdownReason::Stopped
             });
         }
         unsafe {
@@ -734,7 +741,7 @@ impl InputWriter {
         let worker = thread::Builder::new()
             .spawn(move || {
                 if pipe.run(&state, audio, rx, &counter).is_err() {
-                    state.abort(Failure::Stopped);
+                    state.abort(ShutdownReason::Stopped);
                 }
             })
             .map_err(io_error("input worker"))?;
@@ -862,25 +869,23 @@ impl FfmpegOutput {
             input.sender.take();
         }
     }
-    fn shutdown(&mut self, abort: bool) -> String {
+    fn shutdown(&mut self, abort: bool) -> Result<String, OutputError> {
         if self.finished {
-            return String::new();
+            return Ok(String::new());
         }
         self.finished = true;
         if abort {
-            self.session.control.abort(Failure::Stopped);
+            self.session.control.abort(ShutdownReason::Stopped);
         }
         self.close_inputs();
-        if abort {
-            self.session.process.reap();
-        }
+        let reaped = !abort || self.session.process.reap();
         let deadline = Instant::now() + self.session.control.limits.stall;
         for input in self.video.take().into_iter().chain(self.audio.drain(..)) {
             if join_until(input.worker, deadline).is_none() {
-                self.session.control.abort(Failure::Stopped);
+                self.session.control.abort(ShutdownReason::Stopped);
             }
         }
-        match self
+        let stderr = match self
             .session
             .stderr
             .take()
@@ -888,10 +893,14 @@ impl FfmpegOutput {
         {
             Some(text) => text,
             None => {
-                self.session.control.abort(Failure::Timeout);
+                self.session.control.abort(ShutdownReason::Timeout);
                 String::new()
             }
+        };
+        if !reaped {
+            return Err(OutputError::ReapFailed);
         }
+        Ok(stderr)
     }
     pub fn finish(mut self) -> Result<OutputStats, OutputError> {
         self.close_inputs();
@@ -905,9 +914,14 @@ impl FfmpegOutput {
         let deadline = Instant::now() + timeout;
         let result = wait(&mut self.session.process.child, deadline);
         let abort = !matches!(&result, Ok(status) if status.success());
-        let stderr = self.shutdown(abort);
+        // A successful child may exit without opening an unused audio
+        // input. Cancel pending connects before joining empty writers.
+        if !abort && self.stats.audio_blocks == 0 && self.stats.video_frames == 0 {
+            self.session.control.abort(ShutdownReason::EmptyComplete);
+        }
+        let stderr = self.shutdown(abort)?;
         let status = result?;
-        if self.session.control.failure() == Some(Failure::Timeout) {
+        if self.session.control.failure() == Some(ShutdownReason::Timeout) {
             return Err(OutputError::TimedOut);
         }
         if !status.success() {
@@ -932,7 +946,7 @@ fn join_until<T>(worker: JoinHandle<T>, deadline: Instant) -> Option<T> {
 }
 impl Drop for FfmpegOutput {
     fn drop(&mut self) {
-        self.shutdown(true);
+        let _ = self.shutdown(true);
     }
 }
 

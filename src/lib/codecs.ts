@@ -1,6 +1,7 @@
+import { validStreamUrl } from "./streamUrl";
 import { canvasSizeSupported } from "./projectJson";
-import { defaultRecordingEncoder, sparseQuality } from "./presets";
-import type { AudioCodec, OutputConfig, RecordingEncoderConfig, VideoCodec } from "./types";
+import { defaultRecordingEncoder, sparseQuality, withoutStreamingOptions } from "./presets";
+import type { AudioCodec, OutputConfig, RecordingEncoderConfig, StreamTarget, VideoCodec } from "./types";
 
 export const videoLabels: Record<VideoCodec, string> = {
   h264: "H.264 ｜ RTMP 配信・幅広い機器に対応",
@@ -27,12 +28,12 @@ export function exceedsSvtLimit(profile: OutputConfig) {
 
 export function effectiveRecordingConfig(settings: OutputConfig): OutputConfig {
   const { recording_encoder, ...shared } = settings;
-  const output = sparseQuality(shared, !!recording_encoder);
+  const output = sparseQuality(withoutStreamingOptions(shared), !!recording_encoder);
   if (recording_encoder) {
     delete output.max_bitrate_kbps;
     delete output.bufsize_kbps;
     delete output.crf_or_qp;
-    return { ...output, ...defaultRecordingEncoder(), ...sparseQuality(recording_encoder) };
+    return { ...output, ...defaultRecordingEncoder(), ...sparseQuality(withoutStreamingOptions(recording_encoder)) };
   }
   if (output.record_format === "webm" && (output.video_codec ?? "h264") === "h264"
     && (output.audio_codec ?? "aac") === "aac") {
@@ -41,23 +42,43 @@ export function effectiveRecordingConfig(settings: OutputConfig): OutputConfig {
   return output;
 }
 
-export function codecError(config: OutputConfig, url?: string) {
+function issue(video: boolean, audio: boolean, message: string) {
+  if (video || audio) return { video, audio, message };
+}
+
+export function codecIssue(config: OutputConfig, url?: string) {
   const { video_codec: video = "h264", audio_codec: audio = "aac" } = url === undefined ? effectiveRecordingConfig(config) : config;
   if (url !== undefined && /^srt:/i.test(url.trim())) {
-    if ((video !== "h264" && video !== "h265") || (audio !== "aac" && audio !== "opus"))
-      return "SRT (MPEG-TS) は映像に H.264 または H.265、音声に AAC または Opus を選択してください。";
-    return;
+    return issue(video !== "h264" && video !== "h265", audio !== "aac" && audio !== "opus",
+      "SRT (MPEG-TS) は映像に H.264 または H.265、音声に AAC または Opus を選択してください。");
+  }
+  if (url !== undefined && config.enhanced_rtmp && (!url || validStreamUrl(url.trim()))) {
+    return issue(video === "vp9", audio !== "aac", "Enhanced RTMP は H.264、H.265、AV1 のいずれかと AAC を選択してください。");
   }
   switch (url !== undefined ? "flv" : config.record_format) {
     case "webm":
-      if ((video !== "vp9" && video !== "av1") || audio !== "opus")
-        return "WebM は VP9 または AV1 と Opus を選択してください。";
-      break;
+      return issue(video !== "vp9" && video !== "av1", audio !== "opus", "WebM は VP9 または AV1 と Opus を選択してください。");
     case "mp4":
-      if (video === "vp9" || audio === "pcm") return "MP4 で VP9 と PCM は使用できません。MKV を選択してください。";
-      break;
+      return issue(video === "vp9", audio === "pcm", "MP4 で VP9 と PCM は使用できません。MKV を選択してください。");
     case "flv":
-      if (audio !== "aac" || video !== "h264") return "FLV / RTMP は H.264 と AAC を選択してください。";
+      return issue(video !== "h264", audio !== "aac", "FLV / RTMP は H.264 と AAC を選択してください。");
+  }
+}
+
+export function codecError(config: OutputConfig, url?: string) {
+  return codecIssue(config, url)?.message;
+}
+
+export function configuredDestinations(config: OutputConfig, targets: StreamTarget[] = [], includeSingle = true) {
+  const urls = targets.filter((t) => t.enabled).map((t) => t.url_base);
+  if (includeSingle && config.rtmp_url) urls.unshift(config.rtmp_url);
+  return urls.map((url) => url.trim()).filter(validStreamUrl);
+}
+
+export function destinationError(config: OutputConfig, targets: StreamTarget[] = [], includeSingle = true) {
+  for (const url of configuredDestinations(config, targets, includeSingle)) {
+    const problem = codecIssue(config, url);
+    if (problem) return problem;
   }
 }
 

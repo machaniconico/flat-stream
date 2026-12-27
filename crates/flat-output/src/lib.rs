@@ -1,4 +1,6 @@
 pub mod texture_share;
+pub mod bitrate_adapt;
+pub use bitrate_adapt::*;
 pub mod ffmpeg;
 pub mod highlight;
 pub mod rtmp;
@@ -61,6 +63,8 @@ pub enum OutputError {
     },
     #[error("invalid output configuration: {0}")]
     InvalidConfig(String),
+    #[error("could not confirm ffmpeg termination")]
+    ReapFailed,
     #[error("ffmpeg output timed out")]
     TimedOut,
     #[error("output has already finished")]

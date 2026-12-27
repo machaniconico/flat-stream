@@ -1149,8 +1149,13 @@ impl StudioEngine {
         let mut scene = lock(&self.scene);
         scene.require_idle()?;
         config.sanitize();
-        OutputPipeline::config(&config)?;
+        let stream = OutputPipeline::config(&config)?;
         OutputPipeline::config(&config.effective_recording_config())?;
+        crate::multistream::validate_destinations(
+            &stream,
+            config.rtmp_url.as_deref(),
+            &scene.project.stream_targets,
+        )?;
         config.record_enabled = false;
         config.stream_enabled = false;
         let sources = scene.project.audio_sources.clone();
@@ -1255,7 +1260,7 @@ impl StudioState {
         self.detector = Default::default();
         self.recent_chat.clear();
         self.last_scene_switch_ms = None;
-        self.output = OutputPipeline::default();
+        self.output.reset_idle();
         self.project_epoch += 1;
         self.project = project;
         Ok(())

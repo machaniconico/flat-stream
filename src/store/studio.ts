@@ -2051,12 +2051,14 @@ export const useStudio = create<StudioState>()((set, get) => {
           notify("error", `録画が中断しました: ${output.recordingError}`);
         }
         for (const target of output.streamTargets ?? []) {
-          if (target.last_error && !before?.streamTargets?.find((t) => t.id === target.id)?.last_error) {
-            notify("error", `「${target.name || target.id}」の配信が中断しました: ${target.last_error}`);
+          if (target.last_error && target.last_error !== before?.streamTargets?.find((t) => t.id === target.id)?.last_error) {
+            if (target.live || target.adjusting) notify("info", target.last_error);
+            else notify("error", `「${target.name || target.id}」の配信が中断しました: ${target.last_error}`);
           }
         }
         if (output.streamingError && output.streamingError !== before?.streamingError) {
-          notify("error", `配信が中断しました: ${output.streamingError}`);
+          if (output.streaming.live) notify("info", output.streamingError);
+          else notify("error", `配信が中断しました: ${output.streamingError}`);
         }
         if (get().project.auto_highlight?.enabled && (isCapturing(output) || isCapturing(before))) {
           const { highlights } = await api().getProject();

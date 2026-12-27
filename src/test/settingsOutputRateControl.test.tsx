@@ -306,10 +306,17 @@ it("shows scoped codec feedback for independent streaming and recording routes",
   }
   expectValidDescriptions();
   await user.click(save());
+  expect(modal.onClose).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+  expect(streaming().getByLabelText(video)).toHaveFocus();
+
+  await user.click(streaming().getByRole("checkbox", { name: "Enhanced RTMP" }));
+  await user.click(save());
   await waitFor(() => expect(modal.onClose).toHaveBeenCalledOnce());
   expect(update).toHaveBeenCalledOnce();
   expect(serializedOutput()).toMatchObject({
-    video_codec: "h265", audio_codec: "aac", recording_encoder: { video_codec: "vp9", audio_codec: "opus" },
+    video_codec: "h265", audio_codec: "aac", enhanced_rtmp: true,
+    recording_encoder: { video_codec: "vp9", audio_codec: "opus" },
   });
   update.mockRestore();
   modal.unmount();

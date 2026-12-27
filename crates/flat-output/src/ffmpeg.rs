@@ -1,3 +1,21 @@
+/// How long a stream may drain before FFmpeg is killed.
+pub const STREAM_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Upper bound callers should allow for a whole stream `finish`: the drain above,
+/// then kill, wait and helper thread joins, plus scheduling headroom.
+#[cfg(windows)]
+pub const STREAM_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
+    STREAM_FINISH_TIMEOUT.as_secs()
+        + win_plan::REAP_TIMEOUT.as_secs()
+        + win_plan::STALL_TIMEOUT.as_secs()
+        + 3,
+);
+/// Upper bound callers should allow for a whole stream `finish`: the drain above,
+/// then kill, wait and helper thread joins, plus scheduling headroom.
+#[cfg(not(windows))]
+pub const STREAM_REAP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(STREAM_FINISH_TIMEOUT.as_secs() + 7);
+
 #[doc(hidden)]
 pub mod win_plan;
 #[cfg(windows)]
@@ -293,6 +311,7 @@ fn usable(
 
 #[derive(Debug, Clone)]
 pub struct FfmpegConfig {
+    pub enhanced_rtmp: bool,
     pub ffmpeg_bin: String,
     pub width: u32,
     pub height: u32,
@@ -329,6 +348,7 @@ impl Default for FfmpegConfig {
     fn default() -> Self {
         Self {
             ffmpeg_bin: "ffmpeg".to_string(),
+            enhanced_rtmp: false,
             width: 1920,
             height: 1080,
             fps: 30,
@@ -375,6 +395,7 @@ impl FfmpegConfig {
     pub fn from_output_config(config: &OutputConfig, ffmpeg_bin: impl Into<String>) -> Self {
         Self {
             ffmpeg_bin: ffmpeg_bin.into(),
+            enhanced_rtmp: config.enhanced_rtmp,
             width: config.width,
             height: config.height,
             fps: config.fps,
@@ -430,6 +451,22 @@ impl FfmpegConfig {
                 ));
             }
             return Ok(());
+        }
+        self.validate_rtmp()
+    }
+
+    pub fn validate_rtmp(&self) -> Result<(), OutputError> {
+        if self.enhanced_rtmp {
+            if matches!(
+                self.video_codec,
+                VideoCodec::H264 | VideoCodec::H265 | VideoCodec::Av1
+            ) && self.audio_codec == AudioCodec::Aac
+            {
+                return Ok(());
+            }
+            return Err(OutputError::InvalidConfig(
+                "Enhanced RTMP は H.264、H.265、AV1 のいずれかと AAC を選択してください。".into(),
+            ));
         }
         validate_codec_container_compatibility(
             RecordFormat::Flv,
@@ -839,13 +876,19 @@ impl FfmpegConfig {
         &self,
         inputs: &[(u8, String)],
         pre_filter: Option<&str>,
+        #[cfg(windows)] rtmp: bool,
     ) -> Result<Vec<String>, OutputError> {
         if self.encoder == Auto {
             return Self {
                 encoder: X264,
                 ..self.clone()
             }
-            .filtered_encoding_args(inputs, pre_filter);
+            .filtered_encoding_args(
+                inputs,
+                pre_filter,
+                #[cfg(windows)]
+                rtmp,
+            );
         }
         let (video, audio) = (self.video_codec, self.audio_codec);
         let encoder = video_encoder(video, self.encoder);
@@ -866,7 +909,13 @@ impl FfmpegConfig {
             #[cfg(unix)]
             args.extend(["-i".to_string(), pipe.clone()]);
             #[cfg(windows)]
-            args.extend(win_plan::audio_input_args(pipe));
+            // RTMP uses the native local pipe path. FFmpeg defaults to file
+            // protocol for a path without a scheme. Keep recording argv intact.
+            args.extend(if rtmp {
+                win_plan::pipe_input_args(pipe.clone())
+            } else {
+                win_plan::audio_input_args(pipe)
+            });
         }
         args.extend(["-map".to_string(), "0:v:0".to_string()]);
         for (index, (track, _)) in inputs.iter().enumerate() {
@@ -1204,11 +1253,7 @@ impl FfmpegOutput {
                 )?;
             }
             OutputTarget::Stream(url) => config.validate_stream(url)?,
-            OutputTarget::Rtmp(_) => validate_codec_container_compatibility(
-                RecordFormat::Flv,
-                config.video_codec,
-                config.audio_codec,
-            )?,
+            OutputTarget::Rtmp(url) => config.validate_stream(url)?,
         }
         if !matches!(target, OutputTarget::File(_)) {
             config.record_format = RecordFormat::Flv;
@@ -1250,8 +1295,19 @@ impl FfmpegOutput {
             #[cfg(unix)]
             read_guards.push(guard);
         }
+        #[cfg(windows)]
+        let rtmp = match &target {
+            OutputTarget::Stream(url) => !url.is_srt(),
+            OutputTarget::Rtmp(_) => true,
+            OutputTarget::File(_) => false,
+        };
         command
-            .args(config.filtered_encoding_args(&inputs, video_filter)?)
+            .args(config.filtered_encoding_args(
+                &inputs,
+                video_filter,
+                #[cfg(windows)]
+                rtmp,
+            )?)
             .args(&config.extra_output_args);
         command
             .stdin(Stdio::piped())
@@ -1506,7 +1562,7 @@ impl FfmpegOutput {
     #[cfg(not(windows))]
     fn wait_for_exit(&mut self) -> io::Result<std::process::ExitStatus> {
         if let OutputTarget::Rtmp(_) | OutputTarget::Stream(_) = &self.target {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let deadline = std::time::Instant::now() + STREAM_FINISH_TIMEOUT;
             loop {
                 if let Some(status) = self.child.try_wait()? {
                     return Ok(status);
@@ -1528,10 +1584,7 @@ impl FfmpegOutput {
         for writer in self.video.iter_mut().chain(&mut self.audio) {
             writer.close();
         }
-        let status = self.wait_for_exit().map_err(|source| OutputError::Io {
-            stream: "ffmpeg wait",
-            source,
-        })?;
+        let status = self.wait_for_exit().map_err(|_| OutputError::ReapFailed)?;
         self.finished = true;
         let video = self.video.take().map(InputWriter::join).transpose();
         let audio = self

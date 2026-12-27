@@ -2,8 +2,9 @@ use crate::engine::{
     epoch_ms, err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState,
 };
 use crate::multistream::{
-    aggregate, spawn_stream, validate_ids, StreamResilience, StreamSink, StreamSpawner,
-    StreamTargetRequest, StreamTargetStatus, Target,
+    adaptive, aggregate, spawn_stream, validate_ids, ReconnectClock, ReconnectPolicy, Resolved,
+    StreamResilience, StreamSpawner, StreamTargetRequest, StreamTargetStatus, SystemReconnectClock,
+    Target,
 };
 use flat_audio::BusOutputs;
 use flat_capture::texture_share::{
@@ -166,8 +167,12 @@ pub(crate) struct OutputPipeline {
     texture: Option<TextureRoute>,
     replay: bool,
     recording: Sink,
-    streaming: StreamSink,
+    streaming: Target,
     targets: Vec<Target>,
+    retiring: Vec<std::sync::mpsc::Receiver<(Target, bool)>>,
+    // A publisher may have outlived its stop. Nothing can confirm its exit later,
+    // so every further stream start is refused.
+    unreaped: bool,
     highlight: Option<HighlightRingBuffer>,
     marks: HashMap<String, u64>,
     highlight_size: (u32, u32),
@@ -190,6 +195,10 @@ pub struct OutputStatus {
     pub active_encoder: VideoEncoderKind,
     pub recording: OutputStats,
     pub streaming: OutputStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_video_bitrate_kbps: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub streaming_adjusting: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_targets: Vec<StreamTargetStatus>,
     pub recording_error: Option<String>,
@@ -220,7 +229,7 @@ pub struct SystemCapabilities {
     pub native_audio: flat_audio::NativeAudioCapability,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub enum PreflightSeverity {
     Pass,
@@ -481,6 +490,8 @@ impl StudioEngine {
     }
 }
 
+mod platform;
+
 fn evaluate_preflight(
     project: &Project,
     active_slide: Option<&Slide>,
@@ -694,6 +705,13 @@ fn evaluate_preflight(
         );
     }
 
+    if let Some((severity, detail)) = platform::evaluate(project, target) {
+        add(
+            "platform_limits",
+            "配信先プラットフォーム",
+            (severity, &detail, None),
+        );
+    }
     let fail_count = checks.iter().filter(|check| check.severity == Fail).count();
     let warn_count = checks.iter().filter(|check| check.severity == Warn).count();
     PreflightReport {
@@ -904,13 +922,107 @@ impl StudioEngine {
     }
 
     pub fn start_streaming(&self, url: Option<String>) -> StudioResult<OutputStats> {
-        self.start_streaming_with(url, &spawn_stream)
+        self.start_streaming_adaptive_with(
+            url,
+            Arc::new(spawn_stream),
+            Arc::new(SystemReconnectClock::new()),
+        )
+    }
+    #[doc(hidden)]
+    pub fn start_streaming_adaptive_with(
+        &self,
+        url: Option<String>,
+        spawn: Arc<StreamSpawner>,
+        clock: Arc<dyn ReconnectClock>,
+    ) -> StudioResult<OutputStats> {
+        self.start_single(
+            url,
+            &*spawn,
+            Some((
+                spawn.clone(),
+                StreamResilience::new(ReconnectPolicy::disabled(), clock),
+            )),
+        )
     }
     #[doc(hidden)]
     pub fn start_streaming_with(
         &self,
         url: Option<String>,
         spawn: &StreamSpawner,
+    ) -> StudioResult<OutputStats> {
+        self.start_single(url, spawn, None)
+    }
+
+    // The worker mutex serializes session boundaries. A terminal generation
+    // can still own a draining encoder, even after the render thread retired.
+    fn finish_streams(&self, targets: Vec<Target>) -> StudioResult<Vec<Target>> {
+        // Must outlast the backend's own drain, kill, wait and join sequence.
+        self.finish_streams_with_timeout(targets, flat_output::ffmpeg::STREAM_REAP_TIMEOUT)
+    }
+
+    fn finish_streams_with_timeout(
+        &self,
+        targets: Vec<Target>,
+        timeout: Duration,
+    ) -> StudioResult<Vec<Target>> {
+        let mut pending = std::mem::take(&mut lock(&self.scene).output.retiring);
+        let previous = pending.len();
+        let mut finished = Vec::new();
+        let mut all_reaped = true;
+        // Even a lone target can block in finish, so none may run on this thread.
+        pending.extend(targets.into_iter().map(retire));
+        // Keep ownership of timed-out work across stops and project changes.
+        // A later start must also pass this barrier before its first spawn.
+        let deadline = Instant::now() + timeout;
+        while let Some(rx) = pending.last() {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok((target, reaped)) => {
+                    if !reaped {
+                        all_reaped = false;
+                        lock(&self.scene).output.unreaped = true;
+                    }
+                    if pending.len() > previous {
+                        finished.push(target);
+                    }
+                    pending.pop();
+                }
+                Err(_) => {
+                    lock(&self.scene).output.retiring = pending;
+                    return Err(STOP_UNCONFIRMED.into());
+                }
+            }
+        }
+        if !all_reaped {
+            return Err(STOP_UNCONFIRMED.into());
+        }
+        finished.reverse();
+        Ok(finished)
+    }
+
+    fn reap_streams(&self) -> StudioResult<()> {
+        let (single, mut targets) = {
+            let mut scene = lock(&self.scene);
+            (
+                std::mem::take(&mut scene.output.streaming),
+                std::mem::take(&mut scene.output.targets),
+            )
+        };
+        if single.draining() {
+            targets.push(single);
+        }
+        self.finish_streams(targets)?;
+        // An earlier stop may already have consumed and reported the failure.
+        if lock(&self.scene).output.unreaped {
+            return Err(STOP_UNCONFIRMED.into());
+        }
+        Ok(())
+    }
+
+    fn start_single(
+        &self,
+        url: Option<String>,
+        spawn: &StreamSpawner,
+        owned: Option<(Arc<StreamSpawner>, StreamResilience)>,
     ) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
         let scene = lock(&self.scene);
@@ -926,21 +1038,29 @@ impl StudioEngine {
             .ok_or("A stream URL is required")?;
         let url = StreamUrl::parse(url).map_err(err)?;
         config.validate_stream(&url).map_err(err)?;
-        let sink = StreamSink::start(&config, &url, String::new(), spawn);
-        if let Some(error) = sink.error {
+        if adaptive(&settings) && owned.is_none() {
+            return Err("Dynamic bitrate requires start_streaming_adaptive_with".into());
+        }
+        let resolved = Resolved::single(&settings, config.clone(), url)?;
+        self.reap_streams()?;
+        let target = Target::start(resolved, spawn, owned.filter(|_| adaptive(&settings)));
+        if let Some(error) = target.sink.error {
             return Err(error);
         }
         self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
-        self.ensure_worker(&mut worker)?;
+        if let Err(error) = self.ensure_worker(&mut worker) {
+            drop(scene);
+            let _ = self.finish_streams(vec![target]);
+            return Err(error);
+        }
         if !scene.output.active() {
             scene.output.audio_remainder = 0;
         }
         scene
             .output
             .prepare_highlight(&config, settings.replay_buffer_seconds);
-        scene.output.targets.clear();
-        scene.output.streaming = sink;
+        scene.output.streaming = target;
         scene.sync_output_flags();
         Ok(scene.output.streaming.snapshot())
     }
@@ -969,11 +1089,7 @@ impl StudioEngine {
         spawn: Arc<StreamSpawner>,
         resilience: StreamResilience,
     ) -> StudioResult<Vec<StreamTargetStatus>> {
-        let retry = resilience
-            .policy
-            .delay_ms(1)
-            .map(|_| (spawn.clone(), resilience));
-        self.start_targets(targets, &*spawn, retry)
+        self.start_targets(targets, &*spawn, Some((spawn.clone(), resilience)))
     }
 
     fn start_targets(
@@ -1002,7 +1118,12 @@ impl StudioEngine {
             .filter(|t| t.enabled)
             .map(|t| t.resolve(&settings, &dual))
             .collect::<StudioResult<Vec<_>>>()?;
-        let mut targets: Vec<_> = resolved
+        if adaptive(&settings) && retry.is_none() {
+            return Err("Dynamic bitrate requires start_multi_stream_resilient".into());
+        }
+        let retry = retry.filter(|(_, r)| adaptive(&settings) || r.policy.delay_ms(1).is_some());
+        self.reap_streams()?;
+        let targets: Vec<_> = resolved
             .into_iter()
             .map(|r| Target::start(r, spawn, retry.clone()))
             .collect();
@@ -1011,16 +1132,12 @@ impl StudioEngine {
             self.start_output_privacy_monitor();
         }
         let mut scene = lock(&self.scene);
-        scene.output.streaming = StreamSink::default();
-        scene.output.targets.clear();
         if !live {
             return Err("No stream target could be started".into());
         }
         if let Err(error) = self.ensure_worker(&mut worker) {
             drop(scene);
-            for target in &mut targets {
-                target.finish();
-            }
+            let _ = self.finish_streams(targets);
             return Err(error);
         }
         if !scene.output.active() {
@@ -1050,12 +1167,17 @@ impl StudioEngine {
             .position(|t| t.id() == id)
             .ok_or_else(|| {
                 let hidden = !flat_core::valid_stream_target_id(id)
-                    || scene.output.streaming.contains_secret(id)
-                    || scene.output.targets.iter().any(|t| t.sink.contains_secret(id));
+                    || scene.output.streaming.sink.contains_secret(id)
+                    || scene
+                        .output
+                        .targets
+                        .iter()
+                        .any(|t| t.sink.contains_secret(id));
                 let id = if hidden { "***" } else { id };
                 format!("Unknown stream target '{id}'")
             })?;
-        let mut target = scene.output.targets.remove(index);
+        let target = scene.output.targets.remove(index);
+        target.cancel();
         scene.sync_output_flags();
         let active = scene.output.active();
         drop(scene);
@@ -1064,17 +1186,22 @@ impl StudioEngine {
         } else {
             worker.take().map_or(Ok(()), Worker::stop)
         };
-        target.finish();
-        joined.map(|()| target.status())
+        let targets = self.finish_streams(vec![target])?;
+        joined.map(|()| targets[0].status())
     }
     pub fn stop_streaming(&self) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
         let mut scene = lock(&self.scene);
-        if scene.output.streaming.live() && scene.output.streaming.stats.video_frames == 0 {
+        if scene.output.streaming.sink.live() && scene.output.streaming.snapshot().video_frames == 0
+        {
             scene.output_tick();
         }
-        let mut targets = std::mem::take(&mut scene.output.targets);
-        let mut single = std::mem::take(&mut scene.output.streaming);
+        scene.output.streaming.cancel();
+        for target in &scene.output.targets {
+            target.cancel();
+        }
+        let targets = std::mem::take(&mut scene.output.targets);
+        let single = std::mem::take(&mut scene.output.streaming);
         scene.sync_output_flags();
         let active = scene.output.active();
         drop(scene);
@@ -1084,18 +1211,14 @@ impl StudioEngine {
             worker.take().map_or(Ok(()), Worker::stop)
         };
         if !targets.is_empty() {
-            thread::scope(|scope| {
-                for target in &mut targets {
-                    scope.spawn(|| target.finish());
-                }
-            });
-            return Ok(aggregate(&targets));
+            return Ok(aggregate(&self.finish_streams(targets)?));
         }
-        single.finish();
+        let single = self.finish_streams(vec![single])?.pop().unwrap();
         let result = single
+            .sink
             .error
             .clone()
-            .map_or_else(|| Ok(single.stats.clone()), Err);
+            .map_or_else(|| Ok(single.snapshot()), Err);
         lock(&self.scene).output.streaming = single;
         joined.and(result)
     }
@@ -1171,6 +1294,7 @@ impl StudioEngine {
             replay_buffer_active: output.replay,
             active_encoder: output
                 .streaming
+                .sink
                 .encoder
                 .iter()
                 .chain(
@@ -1190,6 +1314,8 @@ impl StudioEngine {
                 .unwrap_or(scene.project.output.encoder),
             recording: output.recording.snapshot(),
             recording_error: output.recording.error.clone(),
+            streaming_adjusting: output.streaming.adjusting(),
+            effective_video_bitrate_kbps: output.streaming.effective_rate(),
             stream_targets: output.targets.iter().map(Target::status).collect(),
             streaming: if output.targets.is_empty() {
                 output.streaming.snapshot()
@@ -1197,7 +1323,7 @@ impl StudioEngine {
                 aggregate(&output.targets)
             },
             streaming_error: if output.targets.is_empty() {
-                output.streaming.error.clone()
+                output.streaming.sink.error.clone()
             } else if !output.stream_live() && output.targets.iter().any(|t| t.sink.error.is_some())
             {
                 Some("All stream targets failed".into())
@@ -1421,7 +1547,30 @@ impl Drop for StudioEngine {
     }
 }
 
+const STOP_UNCONFIRMED: &str = "配信エンコーダーの停止を確認できませんでした。";
+
+// The flag is false when a publisher of the target may still be running.
+fn retire(mut target: Target) -> std::sync::mpsc::Receiver<(Target, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let reaped = target.finish();
+        let _ = tx.send((target, reaped));
+    });
+    rx
+}
+
 impl OutputPipeline {
+    pub(crate) fn reset_idle(&mut self) {
+        let old = std::mem::take(self);
+        self.retiring = old.retiring;
+        self.unreaped = old.unreaped;
+        for target in old.targets.into_iter().chain([old.streaming]) {
+            if target.draining() {
+                self.retiring.push(retire(target));
+            }
+        }
+    }
+
     fn live_texture(&self) -> Option<&TextureRoute> {
         self.texture.as_ref().filter(|route| !route.finished())
     }
@@ -1523,7 +1672,7 @@ impl OutputPipeline {
     }
 
     fn stream_live(&self) -> bool {
-        self.streaming.live() || self.targets.iter().any(Target::active)
+        self.streaming.active() || self.targets.iter().any(Target::active)
     }
     fn send(&mut self, frame: Frame, audio: BusOutputs, tracks: &[Vec<f32>]) -> StudioResult<()> {
         let captured_at_ms = epoch_ms();
@@ -1618,6 +1767,7 @@ impl StudioState {
         if !self.output.active() {
             return;
         }
+        self.output.streaming.poll_retry();
         for target in &mut self.output.targets {
             target.poll_retry();
         }
@@ -1630,7 +1780,7 @@ impl StudioState {
             self.output.camera = None;
             self.fail_program(error.clone());
             for target in &mut self.output.targets {
-                if target.sink.live() {
+                if target.sink.live() || target.adjusting() {
                     target.fail(error.clone());
                 }
             }
@@ -1641,7 +1791,7 @@ impl StudioState {
         if self.output.recording.encoder.is_some() {
             self.output.recording.fail(error.clone());
         }
-        if self.output.streaming.live() {
+        if self.output.streaming.active() {
             self.output.streaming.fail(error);
         }
         self.output.replay = false;
@@ -1649,7 +1799,7 @@ impl StudioState {
     fn deliver_frames(&mut self, size: (u32, u32), frames: usize) -> StudioResult<()> {
         let program = self.output.replay
             || self.output.recording.encoder.is_some()
-            || self.output.streaming.live();
+            || self.output.streaming.active();
         let capture = self.output.capturing();
         let audio = if capture {
             Some(self.mix_tracks(frames, self.project.output.record_audio_tracks)?)
@@ -1663,7 +1813,7 @@ impl StudioState {
         // cannot prevent a different size from receiving this tick.
         let mut sizes = Vec::with_capacity(3);
         for target in &self.output.targets {
-            if target.sink.live() && !sizes.contains(&target.size()) {
+            if (target.sink.live() || target.adjusting()) && !sizes.contains(&target.size()) {
                 sizes.push(target.size());
             }
         }
@@ -1685,7 +1835,7 @@ impl StudioState {
                 Ok(Some(frame)) => {
                     if let Some((bus, _)) = &audio {
                         for target in &mut self.output.targets {
-                            if target.sink.live() && target.size() == dims {
+                            if (target.sink.live() || target.adjusting()) && target.size() == dims {
                                 target.write(&frame, &bus.stream);
                             }
                         }
@@ -1707,7 +1857,7 @@ impl StudioState {
                 Ok(None) => unreachable!(),
                 Err(error) => {
                     for target in &mut self.output.targets {
-                        if target.sink.live() && target.size() == dims {
+                        if (target.sink.live() || target.adjusting()) && target.size() == dims {
                             target.fail(error.clone());
                         }
                     }
@@ -1770,13 +1920,9 @@ impl Worker {
                         {
                             output.recording.dropped += missed;
                         }
-                        if output.streaming.live() {
-                            output.streaming.dropped += missed;
-                        }
+                        output.streaming.missed(missed);
                         for target in &mut output.targets {
-                            if target.sink.live() {
-                                target.sink.dropped += missed;
-                            }
+                            target.missed(missed);
                         }
                         if !output.active() {
                             stop.store(true, Ordering::Release);
@@ -3137,6 +3283,326 @@ mod windows_output_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod finish_streams_tests {
+    use super::*;
+    use crate::multistream::StreamEncoder;
+    use flat_core::{StreamOrientation, StreamPlatform};
+    use flat_output::{
+        ffmpeg::{STREAM_FINISH_TIMEOUT, STREAM_REAP_TIMEOUT},
+        OutputError,
+    };
+    use std::sync::mpsc;
+
+    struct GatedEncoder {
+        frames: u64,
+        gate: Option<mpsc::Receiver<()>>,
+    }
+
+    impl StreamEncoder for GatedEncoder {
+        fn write(&mut self, _: &Frame, _: &[&[f32]]) -> Result<(), OutputError> {
+            Ok(())
+        }
+        fn stats(&self) -> OutputStats {
+            OutputStats::default()
+        }
+        fn finish(self: Box<Self>) -> Result<OutputStats, OutputError> {
+            if let Some(gate) = &self.gate {
+                gate.recv().unwrap();
+            }
+            Ok(OutputStats {
+                video_frames: self.frames,
+                ..Default::default()
+            })
+        }
+    }
+
+    fn target(id: &str, frames: u64, gate: Option<mpsc::Receiver<()>>) -> Target {
+        let resolved = StreamTargetRequest {
+            id: id.into(),
+            platform: StreamPlatform::Custom,
+            name: String::new(),
+            orientation: StreamOrientation::Landscape,
+            enabled: true,
+            url_base: None,
+            stream_key: None,
+            url: Some("rtmp://example.com/live/key".into()),
+            video_bitrate_kbps: None,
+        }
+        .resolve(&OutputConfig::default(), &Default::default())
+        .unwrap();
+        let gate = Mutex::new(gate);
+        let spawn = move |_: &FfmpegConfig, _: &StreamUrl| {
+            Ok(Box::new(GatedEncoder {
+                frames,
+                gate: lock(&gate).take(),
+            }) as Box<dyn StreamEncoder>)
+        };
+        Target::start(resolved, &spawn, None)
+    }
+
+    #[test]
+    fn reap_budget_covers_the_backend_teardown() {
+        assert!(STREAM_REAP_TIMEOUT >= STREAM_FINISH_TIMEOUT + Duration::from_secs(5));
+        if cfg!(windows) {
+            let limits = flat_output::ffmpeg::win_plan::Deadlines::default();
+            assert!(STREAM_REAP_TIMEOUT > limits.stream_finish + limits.reap + limits.stall);
+            assert!(STREAM_REAP_TIMEOUT >= Duration::from_secs(25));
+        }
+    }
+
+    #[test]
+    fn slow_target_within_the_budget_keeps_both_stats() {
+        const TEARDOWN: Duration = Duration::from_millis(100);
+        let engine = StudioEngine::new();
+        let (release, gate) = mpsc::channel();
+        let targets = vec![target("healthy", 11, None), target("slow", 22, Some(gate))];
+        let releaser = thread::spawn(move || {
+            thread::sleep(TEARDOWN);
+            release.send(()).unwrap();
+        });
+
+        let started = Instant::now();
+        let finished = engine.finish_streams(targets).unwrap();
+
+        assert!(started.elapsed() < STREAM_REAP_TIMEOUT);
+        releaser.join().unwrap();
+        let frames: Vec<_> = finished.iter().map(|t| t.snapshot().video_frames).collect();
+        assert_eq!(frames, [11, 22]);
+        assert!(lock(&engine.scene).output.retiring.is_empty());
+    }
+
+    #[test]
+    fn target_past_the_budget_stays_owned_until_reaped() {
+        let engine = StudioEngine::new();
+        let (release, gate) = mpsc::channel();
+        let targets = vec![target("healthy", 11, None), target("slow", 22, Some(gate))];
+
+        assert!(engine
+            .finish_streams_with_timeout(targets, Duration::from_millis(20))
+            .is_err());
+        assert!(!lock(&engine.scene).output.retiring.is_empty());
+
+        release.send(()).unwrap();
+        assert!(engine.finish_streams(Vec::new()).unwrap().is_empty());
+        assert!(lock(&engine.scene).output.retiring.is_empty());
+    }
+
+    #[test]
+    fn single_target_past_the_budget_stays_owned_until_reaped() {
+        let engine = StudioEngine::new();
+        let (release, gate) = mpsc::channel();
+        let (unblock, unblocked) = mpsc::channel::<()>();
+        // The fallback release makes an unbounded finish fail instead of hang.
+        let releaser = thread::spawn(move || {
+            let _ = unblocked.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+        });
+        let single = target("single", 11, Some(gate));
+        assert!(!single.draining());
+
+        assert!(engine
+            .finish_streams_with_timeout(vec![single], Duration::from_millis(20))
+            .is_err());
+        assert_eq!(lock(&engine.scene).output.retiring.len(), 1);
+
+        unblock.send(()).unwrap();
+        releaser.join().unwrap();
+        assert!(engine
+            .finish_streams_with_timeout(Vec::new(), STREAM_REAP_TIMEOUT)
+            .unwrap()
+            .is_empty());
+        assert!(lock(&engine.scene).output.retiring.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod unconfirmed_reap_tests {
+    use super::*;
+    use crate::multistream::{ReconnectClock, ReconnectPolicy, StreamEncoder};
+    use flat_core::{StreamOrientation, StreamPlatform};
+    use flat_output::OutputError;
+    use std::sync::{atomic::AtomicU64, mpsc};
+
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    #[derive(Default)]
+    struct Clock(AtomicU64);
+    impl ReconnectClock for Clock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Publisher {
+        dropped: Arc<AtomicU64>,
+        reapable: bool,
+    }
+    impl StreamEncoder for Publisher {
+        fn write(&mut self, _: &Frame, _: &[&[f32]]) -> Result<(), OutputError> {
+            Ok(())
+        }
+        fn stats(&self) -> OutputStats {
+            OutputStats {
+                dropped_frames: self.dropped.load(Ordering::SeqCst),
+                ..Default::default()
+            }
+        }
+        fn finish(self: Box<Self>) -> Result<OutputStats, OutputError> {
+            if self.reapable {
+                Ok(self.stats())
+            } else {
+                Err(OutputError::ReapFailed)
+            }
+        }
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + WATCHDOG;
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // A session whose bitrate candidate is blocked inside its spawn. Once released,
+    // the candidate arrives as an orphan that cannot be confirmed stopped.
+    struct Blocked {
+        engine: Arc<StudioEngine>,
+        spawn: Arc<StreamSpawner>,
+        resilience: StreamResilience,
+        spawned: Arc<AtomicU64>,
+        release: mpsc::Sender<()>,
+    }
+
+    impl Blocked {
+        fn new() -> Self {
+            let engine = Arc::new(StudioEngine::new());
+            {
+                let mut scene = lock(&engine.scene);
+                scene.project.output.dynamic_bitrate = true;
+                let canvas = &mut scene.project.dual_canvas.landscape;
+                (canvas.width, canvas.height, canvas.enabled) = (320, 180, true);
+            }
+            let clock = Arc::new(Clock::default());
+            let dropped = Arc::new(AtomicU64::new(0));
+            let spawned = Arc::new(AtomicU64::new(0));
+            let (release, gate) = mpsc::channel();
+            let gate = Mutex::new(gate);
+            let spawn: Arc<StreamSpawner> = {
+                let (dropped, spawned) = (dropped.clone(), spawned.clone());
+                Arc::new(move |_, _| {
+                    let candidate = spawned.fetch_add(1, Ordering::SeqCst) == 1;
+                    if candidate {
+                        lock(&gate).recv_timeout(WATCHDOG).unwrap();
+                    }
+                    Ok(Box::new(Publisher {
+                        dropped: dropped.clone(),
+                        reapable: !candidate,
+                    }))
+                })
+            };
+            let blocked = Self {
+                engine,
+                spawn,
+                resilience: StreamResilience::new(ReconnectPolicy::disabled(), clock.clone()),
+                spawned,
+                release,
+            };
+            blocked.start().unwrap();
+            dropped.store(10_000, Ordering::SeqCst);
+            clock.0.store(5_000, Ordering::SeqCst);
+            wait_for("the blocked candidate", || blocked.spawns() == 2);
+            blocked
+        }
+
+        fn spawns(&self) -> u64 {
+            self.spawned.load(Ordering::SeqCst)
+        }
+
+        fn start(&self) -> StudioResult<()> {
+            let request = StreamTargetRequest {
+                id: "primary".into(),
+                platform: StreamPlatform::Custom,
+                name: String::new(),
+                orientation: StreamOrientation::Landscape,
+                enabled: true,
+                url_base: None,
+                stream_key: None,
+                url: Some("rtmp://example.com/live/key".into()),
+                video_bitrate_kbps: None,
+            };
+            self.engine
+                .start_multi_stream_resilient(
+                    vec![request],
+                    self.spawn.clone(),
+                    self.resilience.clone(),
+                )
+                .map(drop)
+        }
+
+        fn assert_starts_refused(&self) {
+            // The refusal must not be consumed by the first attempt.
+            for _ in 0..2 {
+                assert_eq!(self.start().unwrap_err(), STOP_UNCONFIRMED);
+                assert_eq!(
+                    self.engine
+                        .start_streaming_adaptive_with(
+                            Some("rtmp://example.com/live/key".into()),
+                            self.spawn.clone(),
+                            self.resilience.clock.clone(),
+                        )
+                        .unwrap_err(),
+                    STOP_UNCONFIRMED
+                );
+            }
+            assert_eq!(self.spawns(), 2);
+        }
+    }
+
+    #[test]
+    fn stop_then_immediate_start_with_unreapable_orphan_spawns_nothing() {
+        let session = Arc::new(Blocked::new());
+        let stopping = session.clone();
+        let stop = thread::spawn(move || stopping.engine.stop_streaming());
+        // Once the target has left the scene, stop holds the worker lock and is
+        // waiting on the blocked candidate, so the start below queues behind it.
+        wait_for("stop to take the target", || {
+            lock(&session.engine.scene).output.targets.is_empty()
+        });
+        let starting = session.clone();
+        let start = thread::spawn(move || starting.start());
+        assert_eq!(session.spawns(), 2);
+
+        session.release.send(()).unwrap();
+
+        assert_eq!(stop.join().unwrap().unwrap_err(), STOP_UNCONFIRMED);
+        assert_eq!(start.join().unwrap().unwrap_err(), STOP_UNCONFIRMED);
+        session.assert_starts_refused();
+    }
+
+    #[test]
+    fn timed_out_stop_with_unreapable_orphan_refuses_the_next_start() {
+        let session = Blocked::new();
+        let targets = std::mem::take(&mut lock(&session.engine.scene).output.targets);
+        assert!(session
+            .engine
+            .finish_streams_with_timeout(targets, Duration::from_millis(20))
+            .is_err());
+        assert_eq!(lock(&session.engine.scene).output.retiring.len(), 1);
+
+        session.release.send(()).unwrap();
+
+        // The retiring generation is drained by the start itself.
+        assert_eq!(session.start().unwrap_err(), STOP_UNCONFIRMED);
+        assert!(lock(&session.engine.scene).output.retiring.is_empty());
+        // Replacing the project must not forget the unconfirmed publisher.
+        lock(&session.engine.scene).output.reset_idle();
+        session.assert_starts_refused();
+    }
+}
 #[path = "output/rate_control_acceptance.rs"] #[cfg(test)] mod rate_control_acceptance;
 #[path = "output/quality_tuning_acceptance.rs"]
 #[cfg(test)] mod quality_tuning_acceptance;
+#[cfg(test)] mod platform_rtmp_acceptance;

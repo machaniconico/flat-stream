@@ -2,6 +2,8 @@ mod highlight;
 pub mod magic_move;
 pub mod model;
 pub mod obs_import;
+mod platform;
+pub use platform::*;
 pub mod preset;
 mod privacy;
 pub mod probe;

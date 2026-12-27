@@ -291,6 +291,9 @@ export interface RecordingEncoderConfig extends OutputQualityTuning {
 }
 
 export interface OutputConfig extends OutputQualityTuning {
+  enhanced_rtmp?: boolean;
+  dynamic_bitrate?: boolean;
+  dynamic_bitrate_min_kbps?: number;
   rate_control?: RateControlMode;
   max_bitrate_kbps?: number;
   bufsize_kbps?: number;
@@ -446,6 +449,8 @@ export interface StreamTargetRequest {
   url_base?: string; stream_key?: string; url?: string; video_bitrate_kbps?: number;
 }
 export interface StreamTargetStatus {
+  effective_video_bitrate_kbps?: number;
+  adjusting?: boolean;
   id: string; name: string; platform: StreamPlatform; orientation: StreamOrientation;
   endpoint: string; width: number; height: number; video_bitrate_kbps: number;
   live: boolean; frames_written: number; dropped_frames: number; elapsed_ms: number;
@@ -491,6 +496,8 @@ export interface CaptureStatus {
 
 /** OutputStatus / SystemCapabilities は Rust 側で camelCase */
 export interface OutputStatus {
+  effectiveVideoBitrateKbps?: number;
+  streamingAdjusting?: boolean;
   textureShareLive?: boolean;
   textureShareName?: string | null;
   virtualCameraLive?: boolean;

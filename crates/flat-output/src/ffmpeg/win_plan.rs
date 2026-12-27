@@ -7,12 +7,10 @@ pub fn audio_pipe_name(pid: u32, seq: u64, nonce: u64) -> String {
     format!(r"\\.\pipe\flat-stream-audio-{pid}-{seq}-{nonce:016x}")
 }
 pub fn audio_input_args(pipe_path: &str) -> Vec<String> {
-    vec![
-        "-seekable".into(),
-        "0".into(),
-        "-i".into(),
-        format!("file:{pipe_path}"),
-    ]
+    pipe_input_args(format!("file:{pipe_path}"))
+}
+pub(super) fn pipe_input_args(input: String) -> Vec<String> {
+    vec!["-seekable".into(), "0".into(), "-i".into(), input]
 }
 pub fn output_supported(family: &str) -> bool {
     matches!(family, "unix" | "windows")
@@ -110,6 +108,10 @@ pub fn classify(op: PipeOp, win32_code: u32) -> PipeOutcome {
 pub fn accept_client(client_pid: u32, child_pid: u32, in_job: bool) -> bool {
     client_pid != 0 && (client_pid == child_pid || in_job)
 }
+/// Budget for writer and stderr thread joins after FFmpeg exits.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for the job to exit after it is terminated.
+pub const REAP_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone, Copy)]
 pub struct Deadlines {
     pub connect: Duration,
@@ -123,10 +125,10 @@ impl Default for Deadlines {
         let ten = Duration::from_secs(10);
         Self {
             connect: ten,
-            stall: ten,
-            stream_finish: Duration::from_secs(8),
+            stall: STALL_TIMEOUT,
+            stream_finish: super::STREAM_FINISH_TIMEOUT,
             probe: ten,
-            reap: Duration::from_secs(5),
+            reap: REAP_TIMEOUT,
         }
     }
 }
