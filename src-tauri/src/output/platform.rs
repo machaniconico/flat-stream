@@ -63,8 +63,24 @@ pub(super) fn evaluate(
                 ),
                 EnhancedSupported => {}
             }
-        } else if let Err(e) = config.validate_rtmp() {
-            issue(Fail, format!("{video} / {:?}：{e}", config.audio_codec));
+        } else if config.validate_rtmp().is_err() {
+            let audio = match config.audio_codec {
+                AudioCodec::Aac => "AAC",
+                AudioCodec::Opus => "Opus",
+                AudioCodec::Flac => "FLAC",
+                AudioCodec::Alac => "ALAC",
+                AudioCodec::Pcm => "PCM",
+            };
+            let msg = if config.enhanced_rtmp {
+                format!(
+                    "{video} / {audio} は Enhanced RTMP に対応していません（H.264・H.265・AV1 と AAC を選択してください）"
+                )
+            } else {
+                format!(
+                    "{video} / {audio} は RTMP に対応していません（H.264 と AAC を選択してください）"
+                )
+            };
+            issue(Fail, msg);
         }
         if config.rate_control != Cqp {
             let rate = rate.clamp(100, config.rate_control.target_limit());
