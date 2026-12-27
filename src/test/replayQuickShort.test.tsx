@@ -73,12 +73,12 @@ it("clamps browser exports to the buffer and respects marker duration", async ()
   expect(encode).toHaveBeenLastCalledWith(expect.objectContaining({ endAt: now - 1000, durationMs: 1500 }));
 });
 
-it("sends durationSecs to Tauri only when supplied", async () => {
+it("sends durationSecs to Tauri even when omitted", async () => {
   const invoke = vi.fn();
   const api = createTauriApi(invoke);
   const args = { path: "clip.mp4", vertical: true, markerId: null, includeSubtitles: false };
   await api.exportHighlightClip(args.path, true, null, false);
-  expect(invoke.mock.calls[0]).toStrictEqual(["export_highlight_clip", args]);
+  expect(invoke.mock.calls[0]).toStrictEqual(["export_highlight_clip", { ...args, durationSecs: undefined }]);
   for (const durationSecs of [0, 30]) {
     await api.exportHighlightClip(args.path, true, null, false, durationSecs);
     expect(invoke).toHaveBeenLastCalledWith("export_highlight_clip", { ...args, durationSecs });

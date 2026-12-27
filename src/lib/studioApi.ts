@@ -277,10 +277,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     exportHighlightDigest: (outputDir, vertical, markerIds, includeSubtitles) =>
       invoke("export_highlight_digest", { outputDir, vertical, markerIds, includeSubtitles }),
     exportHighlightClip: (path, vertical, markerId, includeSubtitles, durationSecs) =>
-      invoke("export_highlight_clip", {
-        path, vertical, markerId, includeSubtitles,
-        ...(durationSecs !== undefined && { durationSecs }),
-      }),
+      invoke("export_highlight_clip", { path, vertical, markerId, includeSubtitles, durationSecs }),
     pushSubtitle: (subtitle) => invoke("push_subtitle", { subtitle }),
     clearSubtitle: () => invoke("clear_subtitle"),
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),
