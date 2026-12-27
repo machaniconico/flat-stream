@@ -1,4 +1,4 @@
-import { Sparkles, RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Square } from "lucide-react";
+import { Sparkles, RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Smartphone, Square } from "lucide-react";
 import { useEffect, useId, useState } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
@@ -193,6 +193,11 @@ export function TopBar() {
             disabled={pending.exporting || !output?.highlightSeconds}
             onClick={() => void exportClip(false, null, clipPath(false))}>
             <Download size={15} />
+          </button>
+          <button type="button" className="btn btn-icon" aria-label="9:16 ショートを保存" title="直近 30 秒を 9:16 縦ショートで書き出し"
+            disabled={pending.exporting || !output?.highlightSeconds}
+            onClick={() => void exportClip(true, null, clipPath(true), false, 30)}>
+            <Smartphone size={15} aria-hidden="true" />
           </button>
           <button
             type="button"

@@ -1415,7 +1415,7 @@ impl StudioEngine {
         vertical: bool,
         marker_id: Option<&str>,
     ) -> StudioResult<ExportInfo> {
-        self.export_highlight_clip_with_options(path, vertical, marker_id, false)
+        self.export_highlight_clip_with_duration(path, vertical, marker_id, false, None)
     }
 
     pub fn export_highlight_clip_with_options(
@@ -1424,6 +1424,17 @@ impl StudioEngine {
         vertical: bool,
         marker_id: Option<&str>,
         include_subtitles: bool,
+    ) -> StudioResult<ExportInfo> {
+        self.export_highlight_clip_with_duration(path, vertical, marker_id, include_subtitles, None)
+    }
+
+    pub fn export_highlight_clip_with_duration(
+        &self,
+        path: PathBuf,
+        vertical: bool,
+        marker_id: Option<&str>,
+        include_subtitles: bool,
+        duration_secs: Option<u32>,
     ) -> StudioResult<ExportInfo> {
         require_format(&path, RecordFormat::Mp4)?;
         let path = std::path::absolute(path).map_err(err)?;
@@ -1464,7 +1475,7 @@ impl StudioEngine {
                 };
                 ring.snapshot_ending_at(*end, frames)
             } else {
-                ring.clone()
+                ring.snapshot_last_seconds(duration_secs.unwrap_or_default())
             };
             let cues = if include_subtitles {
                 clip_subtitle_cues(&ring, &scene.subtitle_history)
@@ -2608,6 +2619,51 @@ mod tests {
         assert_ne!(all.exported[0].path, result.exported[0].path);
         assert!(result.exported[0].path.is_file());
         assert!(all.failed.is_empty());
+    }
+
+    #[test]
+    fn exports_latest_seconds_unless_a_marker_sets_the_window() {
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        engine
+            .update_output_config(OutputConfig {
+                width: 160,
+                height: 90,
+                fps: 10,
+                encoder: VideoEncoderKind::X264,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut ring = HighlightRingBuffer::new(2.0, 10, 48_000, 2);
+        for _ in 0..15 {
+            ring.push_frame(Frame::filled(160, 90, [0, 0, 0, 255]))
+                .unwrap();
+        }
+        lock(&engine.scene).output.highlight = Some(ring);
+        engine
+            .add_highlight_marker(HighlightMarker {
+                id: "mark".into(),
+                duration_ms: 400,
+                ..Default::default()
+            })
+            .unwrap();
+        for (name, marker, seconds, frames) in [
+            ("short", None, 1, 10),
+            ("full", None, 0, 15),
+            ("marked", Some("mark"), 1, 4),
+        ] {
+            let info = engine
+                .export_highlight_clip_with_duration(
+                    dir.path().join(format!("{name}.mp4")),
+                    true,
+                    marker,
+                    false,
+                    Some(seconds),
+                )
+                .unwrap();
+            assert_eq!(info.frame_count, frames);
+            assert_eq!(info.duration_ms, frames as u64 * 100);
+        }
     }
 
     #[test]

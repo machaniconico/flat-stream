@@ -83,8 +83,10 @@ function subtitlesForFrames(history: readonly SubtitleCue[], frames: ClipFrame[]
 }
 
 export const browserClipSink: ClipSink = {
-  async export({ path, vertical, endAt, durationMs, subtitleHistory }) {
-    const selected = frames.filter((f) => f.at <= endAt && f.at >= endAt - durationMs);
+  async export({ path, vertical, endAt, durationMs, maxFrames, subtitleHistory }) {
+    const windowFrames = frames.filter((f) => f.at <= endAt && f.at >= endAt - durationMs);
+    // 両端にフレームがある場合も、秒数指定時は最新の指定枚数までに収める。
+    const selected = maxFrames === undefined ? windowFrames : windowFrames.slice(-maxFrames);
     if (selected.length === 0) return null;
     if (typeof MediaRecorder === "undefined") throw "This browser cannot encode video clips";
     const size = selected[0]!.canvas;

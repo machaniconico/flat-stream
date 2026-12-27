@@ -6,7 +6,7 @@ import { platformGuides } from "./platformGuides";
 import { localSettings, validTextureName } from "./localSettings";
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { validTranslationEndpoint } from "./translation";
-import { sliceClipSubtitles } from "./clipBuffer";
+import { CLIP_FPS, sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
@@ -62,6 +62,7 @@ export interface ClipSink {
     vertical: boolean;
     endAt: number;
     durationMs: number;
+    maxFrames?: number;
     subtitleHistory?: readonly SubtitleCue[];
   }): Promise<{
     width: number;
@@ -969,11 +970,12 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }
       return result;
     },
-    exportHighlightClip: async (path, vertical, markerId, includeSubtitles) => {
+    exportHighlightClip: async (path, vertical, markerId, includeSubtitles, durationSecs) => {
       if (!/\.mp4$/i.test(path)) throw "Select an output path ending in .mp4";
       if (highlightSeconds() <= 0) throw "The highlight buffer has no captured frames";
       let endAt = capturing() ? now() : lastCapture;
       let durationMs = project.output.replay_buffer_seconds * 1000;
+      let maxFrames: number | undefined;
       if (markerId !== null) {
         const marker = project.highlights.find((item) => item.id === markerId);
         if (!marker) throw missing("highlight", markerId);
@@ -981,11 +983,15 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (mark === undefined) throw "The highlighted frames are no longer available";
         endAt = mark;
         if (marker.duration_ms > 0) durationMs = Math.min(durationMs, marker.duration_ms);
+      } else if (durationSecs && durationSecs > 0) {
+        durationMs = Math.min(durationMs, durationSecs * 1000);
+        maxFrames = Math.ceil(durationMs * CLIP_FPS / 1000);
       }
       const webm = path.replace(/\.mp4$/i, ".webm");
       const history = includeSubtitles ? subtitleHistory.map((cue) => ({ ...cue })) : undefined;
       const result = await options.clip?.export({
         path: webm, vertical, endAt, durationMs,
+        ...(maxFrames !== undefined && { maxFrames }),
         ...(history && { subtitleHistory: history }),
       });
       if (!result) throw "The highlight buffer has no captured frames";

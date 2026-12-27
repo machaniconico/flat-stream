@@ -148,7 +148,7 @@ export interface StudioApi {
   setActiveTopic(topicId: string | null): Promise<string | null>;
   addHighlightMarker(marker: HighlightMarker): Promise<HighlightMarker>;
   exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<DigestExportResult>;
-  exportHighlightClip(path: string, vertical: boolean, markerId: string | null, includeSubtitles?: boolean): Promise<ExportInfo>;
+  exportHighlightClip(path: string, vertical: boolean, markerId: string | null, includeSubtitles?: boolean, durationSecs?: number): Promise<ExportInfo>;
   pushSubtitle(subtitle: SubtitleEntry): Promise<SubtitleEntry>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(enabled: boolean | null): Promise<boolean>;
@@ -276,8 +276,11 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     addHighlightMarker: (marker) => invoke("add_highlight_marker", { marker }),
     exportHighlightDigest: (outputDir, vertical, markerIds, includeSubtitles) =>
       invoke("export_highlight_digest", { outputDir, vertical, markerIds, includeSubtitles }),
-    exportHighlightClip: (path, vertical, markerId, includeSubtitles) =>
-      invoke("export_highlight_clip", { path, vertical, markerId, includeSubtitles }),
+    exportHighlightClip: (path, vertical, markerId, includeSubtitles, durationSecs) =>
+      invoke("export_highlight_clip", {
+        path, vertical, markerId, includeSubtitles,
+        ...(durationSecs !== undefined && { durationSecs }),
+      }),
     pushSubtitle: (subtitle) => invoke("push_subtitle", { subtitle }),
     clearSubtitle: () => invoke("clear_subtitle"),
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),

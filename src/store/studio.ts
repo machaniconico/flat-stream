@@ -201,7 +201,7 @@ export interface StudioState {
   toggleTopicDone(topicId: string): Promise<void>;
   addMarker(label: string): Promise<void>;
   exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<void>;
-  exportClip(vertical: boolean, markerId: string | null, path: string, includeSubtitles?: boolean): Promise<void>;
+  exportClip(vertical: boolean, markerId: string | null, path: string, includeSubtitles?: boolean, durationSecs?: number): Promise<void>;
   pushSubtitle(input: { speaker: string; text: string; translation: string }): Promise<boolean>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(): Promise<void>;
@@ -1678,12 +1678,14 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
-    async exportClip(vertical, markerId, path, includeSubtitles) {
+    async exportClip(vertical, markerId, path, includeSubtitles, durationSecs) {
       if (get().pending.exporting) return;
       setPending("exporting", true);
       try {
         // 書き出しは長いので書き込みキューを塞がない
-        const info = await api().exportHighlightClip(path, vertical, markerId, includeSubtitles);
+        const info = durationSecs === undefined
+          ? await api().exportHighlightClip(path, vertical, markerId, includeSubtitles)
+          : await api().exportHighlightClip(path, vertical, markerId, includeSubtitles, durationSecs);
         const subtitles = info.subtitleCount ? `（字幕 ${info.subtitleCount} 件）` : "";
         notify("success", `クリップを書き出しました: ${info.path}${subtitles}`);
       } catch (error) {

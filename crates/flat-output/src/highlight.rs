@@ -293,6 +293,16 @@ impl HighlightRingBuffer {
         Ok(())
     }
 
+    /// Returns the latest whole seconds of footage, or all retained frames for zero.
+    pub fn snapshot_last_seconds(&self, seconds: u32) -> Self {
+        if seconds == 0 {
+            return self.clone();
+        }
+        let max_frames =
+            (u128::from(seconds) * u128::from(self.fps)).min(self.capacity_frames as u128) as usize;
+        self.snapshot_ending_at(self.total_pushed, max_frames)
+    }
+
     /// Takes a cheap snapshot ending at an absolute frame count.
     pub fn snapshot_ending_at(&self, end: u64, max_frames: usize) -> Self {
         let first = self.total_pushed - self.entries.len() as u64;
@@ -561,6 +571,32 @@ fn mp4_io(source: std::io::Error) -> OutputError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_last_seconds_handles_empty_and_partially_filled_buffers() {
+        let mut ring = HighlightRingBuffer::new(60.0, 10, 48_000, 2);
+        assert!(ring.snapshot_last_seconds(30).is_empty());
+        assert!(ring.snapshot_last_seconds(0).is_empty());
+        ring.push_frame(Frame::filled(2, 2, [0; 4])).unwrap();
+        assert_eq!(ring.snapshot_last_seconds(30).len(), 1);
+    }
+
+    #[test]
+    fn snapshot_last_seconds_selects_the_tail_after_wraparound() {
+        let mut ring = HighlightRingBuffer::new(60.0, 10, 48_000, 2);
+        for at in 0..650 {
+            ring.push_captured_frame(Frame::filled(2, 2, [0; 4]), BusOutputs::default(), at * 100)
+                .unwrap();
+        }
+        for (seconds, count) in [(0, 600), (1, 10), (30, 300), (60, 600), (u32::MAX, 600)] {
+            let clip = ring.snapshot_last_seconds(seconds);
+            assert_eq!(clip.len(), count);
+            assert_eq!(clip.total_pushed(), 650);
+            assert!(clip
+                .capture_timestamps_ms()
+                .eq((650 - count as u64..650).map(|i| Some(i * 100))));
+        }
+    }
 
     fn cue(start_ms: u64, end_ms: u64, text: &str) -> SubtitleCue {
         SubtitleCue {
