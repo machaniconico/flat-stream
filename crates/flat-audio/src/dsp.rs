@@ -313,6 +313,7 @@ pub struct DspChain {
     sample_rate: u32,
     gate_env: f32,
     comp_env: f32,
+    last_gain_reduction_db: f32,
 }
 
 impl Default for DspChain {
@@ -334,11 +335,18 @@ impl DspChain {
             filters: Vec::new(),
             gate_env: 0.0,
             comp_env: 0.0,
+            last_gain_reduction_db: 0.0,
         }
     }
 
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Greatest compressor attenuation in the last processed block, in dB.
+    /// Excludes makeup gain, the gate, and the limiter.
+    pub fn last_gain_reduction_db(&self) -> f32 {
+        self.last_gain_reduction_db
     }
 
     pub fn reset(&mut self) {
@@ -438,6 +446,7 @@ impl DspChain {
         noise_gate_db: f32,
         limiter_enabled: bool,
     ) -> Vec<f32> {
+        self.last_gain_reduction_db = 0.0;
         let filtered;
         let samples = if self.suppressor.is_active() {
             filtered = self.suppressor.process(samples, self.channels as u16);
@@ -487,6 +496,10 @@ impl DspChain {
                     if env_db > params.comp_threshold_db {
                         let reduction =
                             (env_db - params.comp_threshold_db) * (1.0 - 1.0 / params.comp_ratio);
+                        if gated_abs > 0.0 {
+                            self.last_gain_reduction_db =
+                                self.last_gain_reduction_db.min(-reduction);
+                        }
                         y *= db_to_linear(-reduction + params.makeup_db);
                     } else {
                         y *= db_to_linear(params.makeup_db);

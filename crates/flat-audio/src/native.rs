@@ -96,6 +96,8 @@ pub struct HybridAudioStats {
     pub rejected_packets: u64,
     pub isolated: bool,
     pub fallback_reason: Option<String>,
+    pub reconnect_attempts: u64,
+    pub reconnect_successes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -137,10 +139,10 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Condvar, Mutex, MutexGuard,
+        mpsc, Arc, Condvar, Mutex, MutexGuard, TryLockError,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use NativeAudioError as Error;
 
@@ -432,15 +434,23 @@ impl NativeAudioRing {
 #[derive(Clone)]
 pub struct AudioStopHandle {
     stopped: Arc<AtomicBool>,
-    ring: NativeAudioRing,
+    ring: Arc<Mutex<NativeAudioRing>>,
 }
 impl AudioStopHandle {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.ring.close()
+        lock(&self.ring).close()
     }
     pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
+    }
+    fn ring(&self) -> NativeAudioRing {
+        lock(&self.ring).clone()
+    }
+    fn wait_during_backoff(&self, backoff: Duration) {
+        let ring = self.ring();
+        let (queue, wake) = &*ring.shared;
+        let _ = wake.wait_timeout_while(lock(queue), backoff, |_| !self.is_stopped());
     }
 }
 struct Converter {
@@ -690,10 +700,14 @@ pub struct HybridAudioCaptureSource {
     name: String,
     config: NativeAudioConfig,
     stop: AudioStopHandle,
+    backend: Option<Arc<Mutex<Box<dyn NativeAudioBackendImpl>>>>,
     session: Option<Box<dyn NativeAudioSession>>,
     factory: Option<AudioFallbackFactory>,
     fallback: Option<Fallback>,
     stats: HybridAudioStats,
+    max_reconnect_attempts: u32,
+    consecutive_reconnect_failures: u32,
+    reconnect_backoff: Duration,
 }
 impl HybridAudioCaptureSource {
     pub fn new(
@@ -710,32 +724,44 @@ impl HybridAudioCaptureSource {
             config,
             stop: AudioStopHandle {
                 stopped: Arc::default(),
-                ring,
+                ring: Arc::new(Mutex::new(ring)),
             },
+            backend: Some(Arc::new(Mutex::new(backend))),
             session: None,
             factory: Some(fallback),
             fallback: None,
             stats: Default::default(),
+            max_reconnect_attempts: 0,
+            consecutive_reconnect_failures: 0,
+            reconnect_backoff: Duration::ZERO,
         };
         match policy {
             NativeAudioPolicy::Off => source.switch(DISABLED.into()),
             NativeAudioPolicy::Auto if !source.target().is_per_app() => {
                 source.switch("automatic policy uses fallback for default audio".into())
             }
-            _ => match source.start(backend) {
+            _ => match source.start() {
                 Ok(session) => source.session = Some(session),
                 Err(e) => source.switch(e.to_string()),
             },
         }
         Ok(source)
     }
-    fn start(
-        &self,
-        mut backend: Box<dyn NativeAudioBackendImpl>,
-    ) -> Result<Box<dyn NativeAudioSession>, Error> {
+    /// Retry native capture after a running session fails. Each attempt waits
+    /// for `backoff` before starting. Zero attempts selects immediate fallback.
+    /// A read that returns native frames replenishes the attempt budget.
+    pub fn with_reconnect(mut self, max_attempts: u32, backoff: Duration) -> Self {
+        self.max_reconnect_attempts = max_attempts;
+        self.reconnect_backoff = backoff;
+        self
+    }
+
+    fn start(&self) -> Result<Box<dyn NativeAudioSession>, Error> {
+        const STOP_POLL: Duration = Duration::from_millis(25);
         let config = self.config.clone();
+        let backend = Arc::clone(self.backend.as_ref().ok_or(Error::Stopped)?);
         let sink = AudioSink {
-            ring: self.stop.ring.clone(),
+            ring: self.stop.ring(),
             rate: config.sample_rate,
             converter: Arc::default(),
         };
@@ -744,6 +770,21 @@ impl HybridAudioCaptureSource {
         thread::Builder::new()
             .name("flat-audio-start".into())
             .spawn(move || {
+                // A timed-out start can still produce a session. Hold the lock
+                // through cleanup of that session before starting the backend again.
+                let mut backend = loop {
+                    if sink.is_stopped() {
+                        return;
+                    }
+                    match backend.try_lock() {
+                        Ok(guard) => break guard,
+                        Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                        Err(TryLockError::WouldBlock) => thread::sleep(STOP_POLL),
+                    }
+                };
+                if sink.is_stopped() {
+                    return;
+                }
                 let result = catch_unwind(AssertUnwindSafe(|| backend.start(&config, sink)))
                     .unwrap_or_else(|_| Err(Error::Backend("backend start panicked".into())));
                 if let Err(mpsc::SendError(Ok(mut late))) = tx.send(result) {
@@ -751,11 +792,20 @@ impl HybridAudioCaptureSource {
                 }
             })
             .map_err(|e| Error::Backend(e.to_string()))?;
-        rx.recv_timeout(self.config.start_timeout)
-            .map_err(|e| Error::Timeout(e.to_string()))?
+        let start = Instant::now();
+        loop {
+            if self.stop.is_stopped() {
+                return Err(Error::Stopped);
+            }
+            let remaining = self.config.start_timeout.saturating_sub(start.elapsed());
+            match rx.recv_timeout(remaining.min(STOP_POLL)) {
+                Err(mpsc::RecvTimeoutError::Timeout) if remaining > STOP_POLL => continue,
+                result => return result.map_err(|e| Error::Timeout(e.to_string()))?,
+            }
+        }
     }
     fn end_native(&mut self) {
-        self.stop.ring.close();
+        self.stop.ring().close();
         if let Some(mut session) = self.session.take() {
             let (tx, rx) = mpsc::channel();
             if thread::Builder::new()
@@ -771,8 +821,54 @@ impl HybridAudioCaptureSource {
             }
         }
     }
+    fn reconnect(&mut self, mut error: Error) -> Result<(), AudioError> {
+        self.end_native();
+        while self.consecutive_reconnect_failures < self.max_reconnect_attempts {
+            self.stop.wait_during_backoff(self.reconnect_backoff);
+            {
+                // Keep retired sinks closed even when a backend worker stops late.
+                let mut current = lock(&self.stop.ring);
+                if self.stop.is_stopped() {
+                    return Err(stopped());
+                }
+                let next = NativeAudioRing::new(self.config.sample_rate, self.config.channels)
+                    .map_err(|e| AudioError::InvalidConfig(e.to_string()))?;
+                {
+                    let q = lock(&current.shared.0);
+                    self.stats.dropped_frames += q.stats.dropped_frames;
+                    self.stats.underruns += q.stats.underruns;
+                    self.stats.rejected_packets += q.rejected;
+                }
+                *current = next;
+            }
+            // Starting a session consumes an attempt until it delivers native frames.
+            self.consecutive_reconnect_failures += 1;
+            self.stats.reconnect_attempts += 1;
+            match self.start() {
+                Ok(session) => {
+                    self.session = Some(session);
+                    if self.stop.is_stopped() {
+                        self.end_native();
+                        return Err(stopped());
+                    }
+                    self.stats.reconnect_successes += 1;
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.stop.ring().close();
+                    error = e;
+                }
+            }
+        }
+        if self.stop.is_stopped() {
+            return Err(stopped());
+        }
+        self.switch(error.to_string());
+        Ok(())
+    }
     fn switch(&mut self, mut reason: String) {
         self.end_native();
+        self.backend = None;
         if let Some(factory) = self.factory.take() {
             match Fallback::start(factory, &self.config) {
                 Ok(f) => self.fallback = Some(f),
@@ -822,11 +918,12 @@ impl HybridAudioCaptureSource {
         }
     }
     pub fn stats(&self) -> HybridAudioStats {
-        let stats = self.stop.ring.stats();
+        let ring = self.stop.ring();
+        let q = lock(&ring.shared.0);
         HybridAudioStats {
-            dropped_frames: stats.dropped_frames,
-            underruns: stats.underruns,
-            rejected_packets: lock(&self.stop.ring.shared.0).rejected,
+            dropped_frames: self.stats.dropped_frames + q.stats.dropped_frames,
+            underruns: self.stats.underruns + q.stats.underruns,
+            rejected_packets: self.stats.rejected_packets + q.rejected,
             isolated: self.state() == HybridAudioState::Native && self.target().is_per_app(),
             ..self.stats.clone()
         }
@@ -855,18 +952,26 @@ impl AudioCapture for HybridAudioCaptureSource {
         if frames == 0 {
             return Ok(vec![]);
         }
-        if self.stop.ring.read_sample_count(frames).is_none() {
+        if self.stop.ring().read_sample_count(frames).is_none() {
             return Err(AudioError::InvalidConfig("audio read too large".into()));
         }
-        if self.session.is_some() {
-            let (data, real) = self.stop.ring.pop(frames, self.config.read_timeout);
+        while self.session.is_some() {
+            let ring = self.stop.ring();
+            let (data, real) = ring.pop(frames, self.config.read_timeout);
             if self.stop.is_stopped() {
                 return Err(stopped());
             }
-            let failure = lock(&self.stop.ring.shared.0).failure.take();
+            let failure = lock(&ring.shared.0).failure.take();
             if let Some(error) = failure {
-                self.switch(error.to_string())
+                if self.consecutive_reconnect_failures >= self.max_reconnect_attempts {
+                    self.switch(error.to_string());
+                } else {
+                    self.reconnect(error)?;
+                }
             } else {
+                if real > 0 {
+                    self.consecutive_reconnect_failures = 0;
+                }
                 self.stats.native_frames += real as u64;
                 return Ok(data);
             }
