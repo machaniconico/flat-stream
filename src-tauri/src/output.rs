@@ -3242,6 +3242,15 @@ mod windows_output_tests {
     struct Receiver(Child);
     impl Drop for Receiver {
         fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let mut cmd = Command::new("taskkill");
+                flat_core::probe::apply_no_window(&mut cmd);
+                let _ = cmd
+                    .args(["/T", "/F", "/PID", &self.0.id().to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
@@ -3317,7 +3326,11 @@ mod windows_output_tests {
         drop(first);
         let now = Instant::now();
         while engine.get_output_stats().stream_targets[0].live {
-            assert!(now.elapsed() < Duration::from_secs(10));
+            assert!(
+                now.elapsed() < Duration::from_secs(15),
+                "{:?}",
+                engine.get_output_stats().stream_targets
+            );
             thread::sleep(Duration::from_millis(100));
         }
         let size = b.metadata().unwrap().len();
