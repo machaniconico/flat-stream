@@ -1270,6 +1270,9 @@ fn adaptive_restart_rolls_back_then_reconnects_at_last_committed_rate_on_failure
                 vec![6000, 4500]
             }
         );
+        wait_for("failed publisher reaped", || {
+            fake.0.lock().unwrap().live.values().all(|count| *count == 0)
+        });
         fake.assert_reaped();
     }
 }
