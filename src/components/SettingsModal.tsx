@@ -14,7 +14,7 @@ import { loadHotkeys, saveHotkeys } from "../lib/hotkeys";
 import { HotkeySettings } from "./HotkeySettings";
 import { audioLabels, codecError, codecIssue, configuredDestinations, destinationError, effectiveRecordingConfig, exceedsSvtLimit, isSvt, qualityControls, videoLabels } from "../lib/codecs";
 import { parseEncoder, parseOutput } from "../lib/projectJson";
-import { RATE_CONTROL_MODES, type RateControlMode, type RecordingEncoderConfig, type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
+import { MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, recordFormatExtension, RATE_CONTROL_MODES, type RateControlMode, type RecordingEncoderConfig, type RendererPreference, type OptimizeGoal, type OutputOptimization, VIDEO_CODECS, AUDIO_CODECS, type VideoCodec, type AudioCodec, RECORD_FORMATS, type ObsWsStatus, type OutputConfig, type RecordFormat, type VideoEncoderKind } from "../lib/types";
 import { isOnAir, useStudio } from "../store/studio";
 import { Modal, NumberField, RecordingTracks, Segmented } from "./ui";
 
@@ -309,6 +309,11 @@ function EncoderFields({ profile, change, targetId, codecId, invalid, advisory, 
   </div>;
 }
 
+const splitFields = [
+  { key: "split_minutes", label: "分割時間（分）", max: MAX_RECORD_SPLIT_MINUTES },
+  { key: "split_size_mb", label: "分割サイズ（MB）", max: MAX_RECORD_SPLIT_SIZE_MB },
+] as const;
+
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [tab, setTab] = useState<(typeof sections)[number]>("出力");
   const immediateTab = tab === "診断・最適化" || tab === "スマホ操作" || tab === "外部連携";
@@ -317,10 +322,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [config, setConfig] = useState(() => {
     const output = useStudio.getState().project.output;
     return output.record_path === "recording.mp4" && output.record_format !== "mp4"
-      ? { ...output, record_path: "recording." + output.record_format } : output;
+      ? { ...output, record_path: "recording." + recordFormatExtension(output.record_format) } : output;
   });
   const targets = useStudio((s) => s.project.stream_targets);
   const browser = useStudio((s) => s.api.backend !== "tauri");
+  const [splitDrafts, setSplitDrafts] = useState(() => ({
+    split_minutes: String(config.split_minutes ?? 0),
+    split_size_mb: String(config.split_size_mb ?? 0),
+  }));
   const [floorDraft, setFloorDraft] = useState<string>();
   const cqp = config.rate_control === "cqp";
   const floorEnabled = config.dynamic_bitrate && !cqp;
@@ -365,7 +374,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   };
   const changeFormat = (record_format: RecordFormat) => {
     const stem = config.record_path.replace(/\.[^./\\]+$/, "");
-    patch({ record_format, record_path: stem ? `${stem}.${record_format}` : "" });
+    patch({ record_format, record_path: stem ? `${stem}.${recordFormatExtension(record_format)}` : "" });
   };
   const id = useId();
   const recording = effectiveRecordingConfig(config);
@@ -406,8 +415,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       setError(null);
       return;
     }
-    if (!config.record_path.toLowerCase().endsWith("." + config.record_format)) {
-      reportError(`録画先のファイル名は .${config.record_format} で終わるようにしてください。`, id + "-path");
+    for (const { key, label, max } of splitFields) {
+      if (!/^\d+$/.test(splitDrafts[key]) || Number(splitDrafts[key]) > max) {
+        reportError(`${label}は 0〜${max} の整数で入力してください。`, id + key);
+        return;
+      }
+    }
+    if (!config.record_path.toLowerCase().endsWith("." + recordFormatExtension(config.record_format))) {
+      reportError(`録画先のファイル名は .${recordFormatExtension(config.record_format)} で終わるようにしてください。`, id + "-path");
       return;
     }
     if (transport || invalidFloor) {
@@ -517,16 +532,42 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               <select id={id + "-format"} className="field" value={config.record_format}
                 aria-invalid={!!incompatible} aria-describedby={codecId}
                 onChange={(e) => changeFormat(e.target.value as RecordFormat)}>
-                {RECORD_FORMATS.map((f) => <option key={f} value={f}>{f.toUpperCase()}</option>)}
+                {RECORD_FORMATS.map((f) => <option key={f} value={f}>{f === "fmp4" ? "fMP4（クラッシュ対策）" : f.toUpperCase()}</option>)}
               </select>
             </label>
             {incompatible && <p id={codecId} role="alert" aria-live="polite" className="text-xs text-warn">{incompatible}</p>}
+            {config.record_format === "fmp4" && <p className="text-xs text-muted">
+              異常終了時も、書き込み済みの断片は再生できる場合があります。
+            </p>}
+            {config.record_format === "mkv" && <>
+              <label className="flex min-h-11 cursor-pointer items-center gap-2">
+                <input type="checkbox" checked={!!config.auto_remux_mp4} aria-describedby={id + "-remux-help"}
+                  onChange={(e) => patch({ auto_remux_mp4: e.target.checked })} />
+                録画停止後に MP4 へ変換
+              </label>
+              <p id={id + "-remux-help"} className="text-xs text-muted">元の MKV ファイルは残ります。</p>
+            </>}
+            <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
+              {splitFields.map(({ key, label, max }) => <label key={key} className="label min-w-0">{label}
+                <input className="field" id={id + key} inputMode="numeric" value={splitDrafts[key]}
+                  aria-invalid={invalidId === id + key}
+                  aria-describedby={id + "-split-help" + (invalidId === id + key ? " " + id + "-error" : "")}
+                  onChange={(e) => {
+                    const draft = e.target.value;
+                    setSplitDrafts({ ...splitDrafts, [key]: draft });
+                    patch(/^\d+$/.test(draft) && Number(draft) <= max ? { [key]: Number(draft) } : {});
+                  }} />
+              </label>)}
+            </div>
+            <p className="text-xs text-muted" id={id + "-split-help"}>
+              自動分割は 0＝無効。時間かサイズのどちらかに達すると、次のファイルに切り替えます。
+            </p>
             <label className="label min-w-0">録画先
               <input className="field" id={id + "-path"} value={config.record_path} aria-invalid={invalidId === id + "-path"}
                 aria-describedby={id + "-path-help" + (invalidId === id + "-path" ? " " + id + "-error" : "")}
                 onChange={(e) => patch({ record_path: e.target.value })} />
             </label>
-            <p id={id + "-path-help"} className="text-xs text-muted">標準の録画先では日時をファイル名に使います。指定したファイルは上書きされます。</p>
+            <p id={id + "-path-help"} className="text-xs text-muted">標準の録画先では日時をファイル名に使います。{config.split_minutes || config.split_size_mb ? "分割時はファイル名に連番を付けます。" : "指定したファイルは上書きされます。"}</p>
             <RecordingTracks output mask={config.record_audio_tracks}
               onChange={(record_audio_tracks) => patch({ record_audio_tracks })} />
             <label className="flex min-h-11 cursor-pointer items-center gap-2">

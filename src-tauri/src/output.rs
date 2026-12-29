@@ -148,10 +148,15 @@ fn publish_digest_clip(mut info: ExportInfo, dir: &Path, stem: &str) -> StudioRe
     Ok(info)
 }
 
+mod recording;
+pub use recording::RecordingProbe;
+
 #[derive(Default)]
 struct Sink {
+    session: Option<recording::Session>,
+    manual_ticks: bool,
     encoder: Option<FfmpegOutput>,
-    cleanup: Option<JoinHandle<()>>,
+    cleanup: Option<recording::Cleanup>,
     #[cfg(all(test, windows))]
     before_reap: Option<Box<dyn FnOnce() + Send>>,
     stats: OutputStats,
@@ -885,6 +890,21 @@ impl StudioEngine {
     }
 
     pub fn start_recording(&self, path: Option<PathBuf>) -> StudioResult<OutputStats> {
+        self.start_recording_with_probe(path, false, Arc::new(recording::SystemProbe))
+    }
+
+    #[doc(hidden)]
+    pub fn tick_output_for_test(&self) {
+        lock(&self.scene).output_tick();
+    }
+
+    #[doc(hidden)]
+    pub fn start_recording_with_probe(
+        &self,
+        path: Option<PathBuf>,
+        manual_ticks: bool,
+        probe: Arc<dyn RecordingProbe>,
+    ) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
         let mut scene = lock(&self.scene);
         if scene.output.recording.encoder.is_some() {
@@ -894,29 +914,31 @@ impl StudioEngine {
         let cleanup = scene.output.recording.cleanup.take();
         drop(scene);
         if let Some(cleanup) = cleanup {
-            let _ = cleanup.join();
+            let _ = cleanup.worker.join();
         }
-        let config = OutputPipeline::recording_config(&settings)?;
+        let mut config = OutputPipeline::recording_config(&settings)?;
+        config.ffmpeg_bin = probe.ffmpeg_bin().into();
         let path = path.unwrap_or_else(|| PathBuf::from(&settings.record_path));
         require_format(&path, config.record_format)?;
-        let encoder =
-            FfmpegOutput::record_file(config.clone(), std::path::absolute(path).map_err(err)?)
-                .map_err(err)?;
+        let mut sink = recording::Session::start(
+            std::path::absolute(path).map_err(err)?,
+            &settings,
+            config.clone(),
+            probe,
+        )?;
+        sink.manual_ticks = manual_ticks;
         self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
-        self.ensure_worker(&mut worker)?;
+        if !manual_ticks {
+            self.ensure_worker(&mut worker)?;
+        }
         if !scene.output.active() {
             scene.output.audio_remainder = 0;
         }
         let seconds = scene.project.output.replay_buffer_seconds;
         scene.output.prepare_highlight(&config, seconds);
-        let stats = encoder.stats().clone();
-        scene.output.recording = Sink {
-            encoder: Some(encoder),
-            stats: stats.clone(),
-            started: Some(Instant::now()),
-            ..Sink::default()
-        };
+        let stats = sink.stats.clone();
+        scene.output.recording = sink;
         scene.sync_output_flags();
         Ok(stats)
     }
@@ -1030,8 +1052,18 @@ impl StudioEngine {
             return Err("Output is already running".into());
         }
         let settings = scene.project.output.clone();
+        let recording = scene.output.recording.encoder.is_some();
         drop(scene);
-        let config = OutputPipeline::config(&settings)?;
+        let mut config = OutputPipeline::config(&settings)?;
+        // An ad-hoc RTMP stream needs AAC even when the running MKV uses PCM.
+        if recording
+            && settings.rtmp_url.is_none()
+            && settings.record_format == RecordFormat::Mkv
+            && settings.recording_encoder.is_none()
+            && config.audio_codec == flat_core::AudioCodec::Pcm
+        {
+            config.audio_codec = flat_core::AudioCodec::Aac;
+        }
         let url = url
             .as_deref()
             .or(settings.rtmp_url.as_deref())
@@ -1224,7 +1256,7 @@ impl StudioEngine {
     }
     pub fn stop_recording(&self) -> StudioResult<OutputStats> {
         let mut worker = lock(&self.worker);
-        let (encoder, cleanup, active, dropped, elapsed) = {
+        let (encoder, session, cleanup, active, mut stats) = {
             let mut scene = lock(&self.scene);
             let sink = &scene.output.recording;
             // An immediate stop may precede the worker's first render.
@@ -1232,14 +1264,15 @@ impl StudioEngine {
                 scene.output_tick();
             }
             let sink = &mut scene.output.recording;
-            let elapsed = sink.snapshot().elapsed_ms;
-            let encoder = sink.encoder.take();
-            let cleanup = sink.cleanup.take();
-            let dropped = sink.dropped;
-            sink.stats.elapsed_ms = elapsed;
+            sink.stats = sink.snapshot();
             sink.stats.live = false;
+            sink.manual_ticks = false;
+            let stats = sink.stats.clone();
+            let encoder = sink.encoder.take();
+            let session = sink.session.take();
+            let cleanup = sink.cleanup.take();
             scene.sync_output_flags();
-            (encoder, cleanup, scene.output.active(), dropped, elapsed)
+            (encoder, session, cleanup, scene.output.active(), stats)
         };
         let joined = if active {
             Ok(())
@@ -1247,7 +1280,7 @@ impl StudioEngine {
             worker.take().map_or(Ok(()), Worker::stop)
         };
         if let Some(cleanup) = cleanup {
-            let _ = cleanup.join();
+            let _ = cleanup.worker.join();
         }
         let Some(encoder) = encoder else {
             joined?;
@@ -1258,14 +1291,11 @@ impl StudioEngine {
                 .clone()
                 .map_or_else(|| Ok(sink.stats.clone()), Err);
         };
-        let result = encoder
-            .finish()
-            .map(|mut stats| {
-                stats.elapsed_ms = elapsed;
-                stats.dropped_frames += dropped;
-                stats
-            })
-            .map_err(err);
+        let result = if let Some(session) = session {
+            session.finish(Some(encoder), &mut stats).map(|()| stats)
+        } else {
+            encoder.finish().map_err(err).map(|_| stats)
+        };
         let mut scene = lock(&self.scene);
         let sink = &mut scene.output.recording;
         match &result {
@@ -1441,12 +1471,19 @@ impl StudioEngine {
         let _worker = lock(&self.worker);
         let (ring, config, cues) = {
             let scene = lock(&self.scene);
-            if scene
-                .output
-                .recording
+            let recording = &scene.output.recording;
+            if recording
                 .encoder
                 .as_ref()
-                .is_some_and(|encoder| encoder.targets_file(&path))
+                .is_some_and(|e| e.targets_file(&path))
+                || recording
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.targets_file(&path))
+                || recording
+                    .cleanup
+                    .as_ref()
+                    .is_some_and(|c| c.targets_file(&path))
             {
                 return Err("The highlight path is already used by the active recording".into());
             }
@@ -1573,6 +1610,7 @@ fn retire(mut target: Target) -> std::sync::mpsc::Receiver<(Target, bool)> {
 impl OutputPipeline {
     pub(crate) fn reset_idle(&mut self) {
         let old = std::mem::take(self);
+        self.recording.cleanup = old.recording.cleanup;
         self.retiring = old.retiring;
         self.unreaped = old.unreaped;
         for target in old.targets.into_iter().chain([old.streaming]) {
@@ -1726,30 +1764,24 @@ impl Sink {
         stats
     }
 
-    fn write(&mut self, frame: &Frame, audio: &[&[f32]]) {
-        if self.started.is_none() {
-            return;
-        }
-        if let Some(encoder) = &mut self.encoder {
-            match encoder.write_realtime_tracks(frame, audio) {
-                Ok(()) => self.stats = encoder.stats().clone(),
-                Err(error) => self.fail(err(error)),
-            }
-        }
-    }
-
     fn fail(&mut self, error: String) {
         if let Some(encoder) = self.encoder.take() {
             // The worker lock serializes restart/stop; neither joins under scene.
             #[cfg(all(test, windows))]
             let before_reap = self.before_reap.take();
-            self.cleanup = Some(thread::spawn(move || {
+            let session = self.session.take();
+            let targets = recording::CleanupTargets::new(&encoder, session.as_ref());
+            let worker = thread::spawn(move || {
                 #[cfg(all(test, windows))]
                 if let Some(hook) = before_reap {
                     hook();
                 }
                 drop(encoder);
-            }));
+                if let Some(session) = session {
+                    let _ = session.finish(None, &mut OutputStats::default());
+                }
+            });
+            self.cleanup = Some(recording::Cleanup { worker, targets });
         }
         self.error = Some(error);
         self.stats = self.snapshot();
@@ -1924,7 +1956,9 @@ impl Worker {
                         {
                             scene.output.texture = None;
                         }
-                        scene.output_tick();
+                        if !scene.output.recording.manual_ticks {
+                            scene.output_tick();
+                        }
                         let missed = (started.elapsed().as_nanos() / interval.as_nanos()) as u64;
                         let output = &mut scene.output;
                         if output.recording.encoder.is_some() && output.recording.started.is_some()
@@ -1998,17 +2032,8 @@ fn clip_subtitle_cues(
         .collect()
 }
 
-pub(crate) fn record_extension(format: RecordFormat) -> &'static str {
-    match format {
-        RecordFormat::Mp4 => "mp4",
-        RecordFormat::Mkv => "mkv",
-        RecordFormat::Webm => "webm",
-        RecordFormat::Flv => "flv",
-    }
-}
-
 fn require_format(path: &std::path::Path, format: RecordFormat) -> StudioResult<()> {
-    let extension = record_extension(format);
+    let extension = format.extension();
     if path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
@@ -3044,6 +3069,120 @@ mod tests {
 #[cfg(all(test, any(unix, windows)))]
 mod recording_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_split_keeps_finalizing_recording_protected_during_cleanup() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        struct SplitOnce(String);
+        impl RecordingProbe for SplitOnce {
+            fn ffmpeg_bin(&self) -> &str {
+                &self.0
+            }
+            fn segment_elapsed(&self, index: u32, elapsed: Duration) -> Duration {
+                if index == 1 {
+                    Duration::from_secs(60)
+                } else {
+                    elapsed
+                }
+            }
+        }
+
+        let engine = StudioEngine::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = root.join("ffmpeg-wrapper");
+        // Hold the first finalizer after EOF and expose the second encoder's PID.
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+for arg do
+    if [ "$arg" = rawvideo ]; then
+        if mkdir "$dir/first" 2>/dev/null; then
+            ffmpeg "$@"
+            : > "$dir/finalizing"
+            for i in $(seq 1 400); do
+                [ -f "$dir/finalizing" ] || exit 0
+                sleep 0.05
+            done
+            exit 1
+        fi
+        echo $$ > "$dir/second.pid"
+        break
+    fi
+done
+exec ffmpeg "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        engine
+            .update_output_config(OutputConfig {
+                width: 160,
+                height: 90,
+                fps: 10,
+                encoder: VideoEncoderKind::X264,
+                record_format: RecordFormat::Mp4,
+                split_minutes: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .start_recording_with_probe(
+                Some(root.join("split.mp4")),
+                true,
+                Arc::new(SplitOnce(script.to_str().unwrap().into())),
+            )
+            .unwrap();
+        let tick_until = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                engine.tick_output_for_test();
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let finalizing = root.join("finalizing");
+        tick_until(&|| {
+            let stats = engine.get_output_stats();
+            stats.recording.recording_files.len() == 2
+                && stats.highlight_seconds > 1.0
+                && finalizing.exists()
+        });
+        let pid = fs::read_to_string(root.join("second.pid")).unwrap();
+        assert!(Command::new("kill")
+            .args(["-KILL", pid.trim()])
+            .status()
+            .unwrap()
+            .success());
+        tick_until(&|| engine.get_output_stats().recording_error.is_some());
+
+        let first = root.join("split_part001.mp4");
+        let alias = root.join("alias.mp4");
+        let renamed = root.join("renamed.mp4");
+        fs::hard_link(&first, &alias).unwrap();
+        let assert_protected = |path: &Path| {
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(
+                engine
+                    .export_highlight_clip(path.into(), false, None)
+                    .unwrap_err(),
+                "The highlight path is already used by the active recording"
+            );
+            assert!(fs::read(path).unwrap() == bytes);
+        };
+        assert_protected(&root.join("split_part002.mp4"));
+        assert_protected(&first);
+        fs::rename(&first, &renamed).unwrap();
+        assert_protected(&renamed);
+        assert_protected(&alias);
+        fs::remove_file(finalizing).unwrap();
+        assert!(engine.stop_recording().is_err());
+    }
+
     #[test]
     fn six_track_recording_and_automatic_chat_marker() {
         let engine = StudioEngine::new();

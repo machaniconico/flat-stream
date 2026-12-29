@@ -3,7 +3,7 @@ import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
 import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
-import { H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
+import { MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -342,6 +342,8 @@ export function parseOutput(raw: Json): OutputConfig {
     typeMax = U32_MAX,
   ) => clamp(integer(raw[key], `output.${key}`, base[key], typeMax), min, max);
   // Rust と同じく型は確認したうえで、録画・配信の状態は引き継がない
+  const split_minutes = Math.min(MAX_RECORD_SPLIT_MINUTES, integer(raw.split_minutes, "output.split_minutes", 0, U32_MAX));
+  const split_size_mb = Math.min(MAX_RECORD_SPLIT_SIZE_MB, integer(raw.split_size_mb, "output.split_size_mb", 0, U32_MAX));
   bool(raw.record_enabled, "output.record_enabled", false);
   bool(raw.stream_enabled, "output.stream_enabled", false);
   const encoder = parseEncoder(raw);
@@ -367,6 +369,9 @@ export function parseOutput(raw: Json): OutputConfig {
     }),
     audio_sample_rate: u("audio_sample_rate", 8000, 192000),
     audio_channels: u("audio_channels", 1, 8, U16_MAX),
+    ...(bool(raw.auto_remux_mp4, "output.auto_remux_mp4", false) && { auto_remux_mp4: true }),
+    ...(split_minutes && { split_minutes }),
+    ...(split_size_mb && { split_size_mb }),
     record_format: oneOf(raw.record_format, RECORD_FORMATS, "output.record_format", base.record_format),
     replay_buffer_seconds: u("replay_buffer_seconds", 5, 300),
     record_enabled: false,
@@ -425,6 +430,9 @@ export function parseDirector(raw: Json): DirectorConfig {
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
   rest.output = sparseQuality(project.output);
+  if (!rest.output.auto_remux_mp4) delete rest.output.auto_remux_mp4;
+  if (!rest.output.split_minutes) delete rest.output.split_minutes;
+  if (!rest.output.split_size_mb) delete rest.output.split_size_mb;
   if (!rest.output.enhanced_rtmp) delete rest.output.enhanced_rtmp;
   if (!rest.output.dynamic_bitrate) delete rest.output.dynamic_bitrate;
   if (rest.output.dynamic_bitrate_min_kbps == null) {

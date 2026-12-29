@@ -189,7 +189,7 @@ fn failed(status: impl ToString, stderr: String) -> OutputError {
     }
 }
 
-fn identity(f: &File) -> Option<FileIdentity> {
+pub(super) fn identity(f: &File) -> Option<FileIdentity> {
     let mut id = FileIdInfo::default();
     let mut info = FileInfo::default();
     const FILE_ID_INFO: u32 = 18;
@@ -235,7 +235,7 @@ fn open_output(path: &Path) -> io::Result<(Option<FileIdentity>, bool)> {
     };
     Ok((identity(&file), created))
 }
-fn rollback(path: &Path, recorded: Option<FileIdentity>, created: bool) {
+pub(super) fn rollback(path: &Path, recorded: Option<FileIdentity>, created: bool) {
     if !created || recorded.is_none() {
         return;
     }
@@ -517,6 +517,13 @@ fn reader(
         .map_err(io_error("ffmpeg reader"))
 }
 pub(super) fn probe(bin: &str, cmd: &mut Command) -> Result<String, OutputError> {
+    run_bounded(bin, cmd, deadlines().probe)
+}
+pub(super) fn run_bounded(
+    bin: &str,
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Result<String, OutputError> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -532,7 +539,7 @@ pub(super) fn probe(bin: &str, cmd: &mut Command) -> Result<String, OutputError>
     };
     let result = p
         .resume()
-        .and_then(|()| wait(&mut p.child, Instant::now() + deadlines().probe));
+        .and_then(|()| wait(&mut p.child, Instant::now() + timeout));
     // Close any descendants still holding the probe's redirected handles.
     p.terminate();
     let deadline = Instant::now() + p.reap;
@@ -798,12 +805,14 @@ pub(super) fn start(
     config: FfmpegConfig,
     target: OutputTarget,
     pipes: Vec<Pipe>,
+    reserved: Option<FileIdentity>,
 ) -> Result<FfmpegOutput, OutputError> {
     // Use a local read end for Stdio so video also supports cancellable writes.
     let (name, video) = new_pipe().map_err(io_error("video pipe"))?;
     let stdin = File::open(name).map_err(io_error("video stdin"))?;
     cmd.stdin(Stdio::from(stdin));
     let (file_id, created) = match &target {
+        OutputTarget::File(_) if reserved.is_some() => (reserved, false),
         OutputTarget::File(path) => open_output(path).map_err(io_error("output file"))?,
         _ => (None, false),
     };

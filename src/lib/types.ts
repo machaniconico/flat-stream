@@ -235,8 +235,13 @@ export type VideoEncoderKind =
   | "vaapi"
   | "video_toolbox";
 
-export const RECORD_FORMATS = ["mp4", "mkv", "webm", "flv"] as const;
+export const RECORD_FORMATS = ["mp4", "fmp4", "mkv", "webm", "flv"] as const;
 export type RecordFormat = (typeof RECORD_FORMATS)[number];
+export function recordFormatExtension(format: RecordFormat): "mp4" | "mkv" | "webm" | "flv" {
+  return format === "fmp4" ? "mp4" : format;
+}
+export const MAX_RECORD_SPLIT_MINUTES = 1440;
+export const MAX_RECORD_SPLIT_SIZE_MB = 1_048_576;
 
 export type PcPerformanceTier = "ultra" | "high" | "standard" | "light";
 export type OptimizeGoal = "auto" | "game" | "talk" | "presentation" | "quality_2k" | "quality_4k";
@@ -311,6 +316,9 @@ export interface OutputConfig extends OutputQualityTuning {
   loudness_target_lufs?: number;
   record_audio_tracks?: number;
   record_format: RecordFormat;
+  auto_remux_mp4?: boolean;
+  split_minutes?: number;
+  split_size_mb?: number;
   keyframe_interval_secs: number;
   replay_buffer_seconds: number;
   encoder_preset: string;
@@ -467,7 +475,15 @@ export interface StreamTargetStatus {
   next_retry_in_ms?: number | null;
 }
 
+export interface RecordingFileResult {
+  path: string;
+  remux_path?: string;
+  warning?: string;
+}
+
 export interface OutputStats {
+  recording_files?: RecordingFileResult[];
+  warning?: string;
   video_frames: number;
   audio_blocks: number;
   video_bytes: number;

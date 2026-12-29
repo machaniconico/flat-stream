@@ -12,6 +12,8 @@ pub mod os_hooks;
 pub mod multistream;
 pub use multistream::{StreamTargetRequest, StreamTargetStatus};
 mod output;
+#[doc(hidden)]
+pub use output::RecordingProbe;
 pub mod updater;
 pub mod whisper;
 

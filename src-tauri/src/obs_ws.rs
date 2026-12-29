@@ -844,8 +844,11 @@ fn dispatch(engine: &StudioEngine, kind: &str, data: &Value) -> Result<Value, Fa
                     return Err(500u16.into());
                 }
                 let path = engine.get_project().output.record_path;
-                engine.stop_recording()?;
+                let stats = engine.stop_recording()?;
                 if kind == "StopRecord" {
+                    if let Some(file) = stats.recording_files.first() {
+                        return Ok(json!({"outputPath":file.path}));
+                    }
                     let path = std::path::absolute(&path).unwrap_or_else(|_| path.into());
                     return Ok(json!({"outputPath":path.to_string_lossy()}));
                 }

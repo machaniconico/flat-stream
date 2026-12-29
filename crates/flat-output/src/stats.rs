@@ -9,7 +9,20 @@ fn now_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordingFileResult {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remux_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutputStats {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_files: Vec<RecordingFileResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub video_frames: u64,
     pub audio_blocks: u64,
     pub video_bytes: u64,

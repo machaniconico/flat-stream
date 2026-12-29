@@ -58,6 +58,7 @@ export function codecIssue(config: OutputConfig, url?: string) {
   switch (url !== undefined ? "flv" : config.record_format) {
     case "webm":
       return issue(video !== "vp9" && video !== "av1", audio !== "opus", "WebM は VP9 または AV1 と Opus を選択してください。");
+    case "fmp4":
     case "mp4":
       return issue(video === "vp9", audio === "pcm", "MP4 で VP9 と PCM は使用できません。MKV を選択してください。");
     case "flv":

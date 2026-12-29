@@ -16,8 +16,10 @@ pub const STREAM_REAP_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 pub const STREAM_REAP_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(STREAM_FINISH_TIMEOUT.as_secs() + 7);
 
+mod recording;
 #[doc(hidden)]
 pub mod win_plan;
+pub use recording::*;
 #[cfg(windows)]
 mod windows;
 #[cfg(all(windows, feature = "test-helpers"))]
@@ -214,7 +216,9 @@ pub fn validate_codec_container_compatibility(
         {
             "WebM は VP9 または AV1 と Opus を選択してください。"
         }
-        RecordFormat::Mp4 if video == VideoCodec::Vp9 || audio == AudioCodec::Pcm => {
+        RecordFormat::Mp4 | RecordFormat::Fmp4
+            if video == VideoCodec::Vp9 || audio == AudioCodec::Pcm =>
+        {
             "MP4 で VP9 と PCM は使用できません。MKV を選択してください。"
         }
         RecordFormat::Flv if audio != AudioCodec::Aac || video != VideoCodec::H264 => {
@@ -553,7 +557,9 @@ impl FfmpegConfig {
         let q = index.to_string();
         let positive = index.max(1).to_string();
         let tail: &[&str] = match (name, mode) {
-            ("libx264", Cbr) if self.record_format == RecordFormat::Mp4 => {
+            ("libx264", Cbr)
+                if matches!(self.record_format, RecordFormat::Mp4 | RecordFormat::Fmp4) =>
+            {
                 &["-x264-params", "filler=1"]
             }
             ("libx264", Cbr) => &["-nal-hrd", "cbr"],
@@ -866,6 +872,68 @@ impl FfmpegConfig {
         ]
     }
 
+    fn muxer_args(&self) -> &'static [&'static str] {
+        match self.record_format {
+            RecordFormat::Mp4 => &["-f", "mp4", "-movflags", "+faststart"],
+            RecordFormat::Fmp4 => &[
+                "-f",
+                "mp4",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-flush_packets",
+                "1",
+            ],
+            RecordFormat::Mkv => &["-f", "matroska"],
+            RecordFormat::Webm => &["-f", "webm"],
+            RecordFormat::Flv => &["-f", "flv"],
+        }
+    }
+
+    fn check_extension(&self, path: &Path) -> Result<(), OutputError> {
+        let extension = self.record_format.extension();
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(extension))
+        {
+            Ok(())
+        } else {
+            Err(OutputError::InvalidConfig(format!(
+                "Select an output path ending in .{extension}"
+            )))
+        }
+    }
+
+    pub fn recording_command_args(
+        &self,
+        inputs: &[(u8, String)],
+        path: &Path,
+    ) -> Result<Vec<String>, OutputError> {
+        self.check_extension(path)?;
+        self.validate()?;
+        let mut config = self.clone();
+        (config.video_codec, config.audio_codec) = self.recording_codecs();
+        validate_codec_container_compatibility(
+            config.record_format,
+            config.video_codec,
+            config.audio_codec,
+        )?;
+        let mut args = config.filtered_encoding_args(
+            inputs,
+            None,
+            #[cfg(windows)]
+            false,
+        )?;
+        #[cfg(unix)]
+        if config.encoder == Vaapi {
+            args.splice(0..0, ["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+        }
+        args.extend_from_slice(&self.extra_output_args);
+        args.extend(self.muxer_args().iter().map(|s| s.to_string()));
+        args.push(path.to_string_lossy().into_owned());
+        Ok(args)
+    }
+
     #[cfg(all(test, unix))]
     fn encoding_args(&self, inputs: &[(u8, String)]) -> Result<Vec<String>, OutputError> {
         self.filtered_encoding_args(inputs, None)
@@ -925,7 +993,7 @@ impl FfmpegConfig {
                     format!("-metadata:s:a:{index}"),
                     format!("title=Track {track}"),
                 ]);
-                if self.record_format == RecordFormat::Mp4 {
+                if matches!(self.record_format, RecordFormat::Mp4 | RecordFormat::Fmp4) {
                     args.extend([
                         format!("-metadata:s:a:{index}"),
                         format!("handler_name=Track {track}"),
@@ -956,7 +1024,7 @@ impl FfmpegConfig {
         if matches!(audio, AudioCodec::Aac | AudioCodec::Opus) {
             args.extend(["-b:a".into(), format!("{}k", self.audio_bitrate_kbps)]);
         }
-        if self.record_format == RecordFormat::Mp4 {
+        if matches!(self.record_format, RecordFormat::Mp4 | RecordFormat::Fmp4) {
             if video == VideoCodec::H265 {
                 args.extend(["-tag:v".into(), "hvc1".into()]);
             }
@@ -1221,7 +1289,7 @@ pub struct FfmpegOutput {
 
 impl FfmpegOutput {
     pub fn new(config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
-        Self::new_filtered(config, target, None)
+        Self::new_filtered(config, target, None, None)
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -1229,6 +1297,7 @@ impl FfmpegOutput {
         config: FfmpegConfig,
         _target: OutputTarget,
         _video_filter: Option<&str>,
+        _reservation: Option<&RecordingReservation>,
     ) -> Result<Self, OutputError> {
         config.validate()?;
         Err(OutputError::InvalidConfig(
@@ -1241,6 +1310,7 @@ impl FfmpegOutput {
         mut config: FfmpegConfig,
         target: OutputTarget,
         video_filter: Option<&str>,
+        reservation: Option<&RecordingReservation>,
     ) -> Result<Self, OutputError> {
         config.validate()?;
         match &target {
@@ -1314,6 +1384,11 @@ impl FfmpegOutput {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        if reservation.is_some_and(|file| !file.target.unchanged()) {
+            return Err(OutputError::InvalidConfig(
+                "Recording reservation changed".into(),
+            ));
+        }
         #[cfg(unix)]
         let mut created_file = None;
         #[cfg(unix)]
@@ -1321,7 +1396,9 @@ impl FfmpegOutput {
         match &target {
             OutputTarget::File(path) => {
                 #[cfg(unix)]
-                {
+                if let Some(part) = reservation {
+                    file_id = part.target.id;
+                } else {
                     // Create the file before FFmpeg starts so its identity is known
                     // immediately. FFmpeg opens it with O_TRUNC under `-y` and
                     // `+faststart` rewrites in place, so the inode stays the same.
@@ -1335,12 +1412,20 @@ impl FfmpegOutput {
                         created_file = Some(path.clone());
                     }
                 }
-                command.args(match config.record_format {
-                    RecordFormat::Mp4 => &["-f", "mp4", "-movflags", "+faststart"][..],
-                    RecordFormat::Mkv => &["-f", "matroska"],
-                    RecordFormat::Webm => &["-f", "webm"],
-                    RecordFormat::Flv => &["-f", "flv"],
-                });
+                command.args(config.muxer_args());
+                // Faststart reopens its output to relocate moov. Keep a stable
+                // seekable path even if the user renames the active part.
+                #[cfg(target_os = "linux")]
+                let path = if let Some(part) = reservation {
+                    let file = part.file.try_clone().map_err(|source| OutputError::Io {
+                        stream: "recording part",
+                        source,
+                    })?;
+                    command.stdout(Stdio::from(file));
+                    Path::new("/proc/self/fd/1")
+                } else {
+                    path.as_path()
+                };
                 command.arg(path);
             }
             OutputTarget::Stream(url) => {
@@ -1355,7 +1440,13 @@ impl FfmpegOutput {
         }
 
         #[cfg(windows)]
-        return windows::start(command, config, target, pipes);
+        return windows::start(
+            command,
+            config,
+            target,
+            pipes,
+            reservation.and_then(|part| part.target.id),
+        );
         #[cfg(unix)]
         {
             let child = command.spawn().map_err(|source| {
@@ -1423,7 +1514,12 @@ impl FfmpegOutput {
         video_filter: Option<&str>,
     ) -> Result<Self, OutputError> {
         config.record_format = RecordFormat::Mp4;
-        Self::new_filtered(config, OutputTarget::File(path.to_path_buf()), video_filter)
+        Self::new_filtered(
+            config,
+            OutputTarget::File(path.to_path_buf()),
+            video_filter,
+            None,
+        )
     }
 
     pub fn stream_url(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
@@ -1431,6 +1527,7 @@ impl FfmpegOutput {
     }
 
     pub fn record_file(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {
+        config.check_extension(path.as_ref())?;
         Self::new(config, OutputTarget::File(path.as_ref().to_path_buf()))
     }
 

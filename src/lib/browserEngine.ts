@@ -12,7 +12,7 @@ import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, effectiveTiming, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
-import { DIGEST_LIMIT, type DigestExportResult } from "./types";
+import { recordFormatExtension, DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
   OptimizeGoal, OutputConfig, OutputOptimization,
@@ -1080,7 +1080,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         validateEncoder(effectiveRecordingConfig(project.output));
         const error = codecError(project.output);
         if (error) throw error;
-        const extension = "." + project.output.record_format;
+        const extension = "." + recordFormatExtension(project.output.record_format);
         if (!(path ?? project.output.record_path).toLowerCase().endsWith(extension)) {
           throw "Select an output path ending in " + extension;
         }

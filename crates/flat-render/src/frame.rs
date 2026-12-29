@@ -56,6 +56,22 @@ impl Frame {
         })
     }
 
+    /// Decode a local PNG or JPEG with bounded dimensions and decoder allocations.
+    pub fn decode_still(path: impl AsRef<std::path::Path>) -> Option<Self> {
+        let path = path.as_ref();
+        if !path.is_file() {
+            return None;
+        }
+        let mut reader = image::ImageReader::open(path).ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_CANVAS_LONG_SIDE);
+        limits.max_image_height = Some(MAX_CANVAS_LONG_SIDE);
+        limits.max_alloc = Some(128 * 1024 * 1024);
+        reader.limits(limits);
+        let rgba = reader.decode().ok()?.into_rgba8();
+        Self::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()).ok()
+    }
+
     pub fn filled(width: u32, height: u32, color: [u8; 4]) -> Self {
         let mut frame = Self::new(width, height);
         frame.fill(color);

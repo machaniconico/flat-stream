@@ -1,6 +1,7 @@
 import { textureName } from "../lib/localSettings";
 import { definition, streamError } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
+import { recordFormatExtension } from "../lib/types";
 import type { OAuthStatus, OAuthStreamKey, StreamPlatform, StreamTarget, StreamTargetRequest } from "../lib/types";
 import { defaultInvite, createRoomId } from "../lib/webrtcGuest";
 import { create } from "zustand";
@@ -2088,17 +2089,22 @@ export const useStudio = create<StudioState>()((set, get) => {
       try {
         if (get().output?.recording.live) {
           const stats = await enqueue(() => api().stopRecording());
+          const files = stats.recording_files ?? [];
+          const paths = files.flatMap((file) => file.remux_path ? [file.path, file.remux_path] : [file.path]);
+          const warnings = [...new Set([stats.warning, ...files.map((file) => file.warning)].filter(Boolean))];
+          const saved = paths.join("、") || get().recordingPath || "録画ファイル";
           notify(
             "success",
             api().backend === "tauri"
-              ? `録画を保存しました: ${get().recordingPath ?? "録画ファイル"}`
+              ? [`録画を保存しました: ${saved}`, ...warnings].join("\n")
               : `録画シミュレーションを終了しました（${stats.video_frames} フレーム）`,
           );
         } else {
           const stamp = new Date().toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
           const { record_format, record_path } = get().project.output;
-          const path = record_path === `recording.${record_format}`
-            ? `flat-stream-${stamp}.${record_format}` : record_path;
+          const extension = recordFormatExtension(record_format);
+          const path = record_path === `recording.${extension}`
+            ? `flat-stream-${stamp}.${extension}` : record_path;
           await enqueue(() => api().startRecording(path));
           set({ recordingPath: path });
         }

@@ -663,10 +663,11 @@ struct OutputState {
     startable: bool,
     path: String,
     format: RecordFormat,
+    split: bool,
 }
 trait DeckOutput {
     fn state(&self) -> OutputState;
-    fn record(&self, path: PathBuf) -> StudioResult<()>;
+    fn record(&self, path: PathBuf) -> StudioResult<PathBuf>;
     fn stop_record(&self) -> StudioResult<()>;
     fn stream(&self) -> StudioResult<()>;
     fn stop_stream(&self) -> StudioResult<()>;
@@ -682,10 +683,16 @@ impl DeckOutput for StudioEngine {
             startable: crate::engine::stream_configured(config.rtmp_url.as_deref()),
             path: config.record_path.clone(),
             format: config.record_format,
+            split: config.split_minutes > 0 || config.split_size_mb > 0,
         }
     }
-    fn record(&self, path: PathBuf) -> StudioResult<()> {
-        self.start_recording(Some(path)).map(drop)
+    fn record(&self, path: PathBuf) -> StudioResult<PathBuf> {
+        self.start_recording(Some(path.clone())).map(|stats| {
+            stats
+                .recording_files
+                .first()
+                .map_or(path, |file| PathBuf::from(&file.path))
+        })
     }
     fn stop_record(&self) -> StudioResult<()> {
         self.stop_recording().map(drop)
@@ -698,15 +705,25 @@ impl DeckOutput for StudioEngine {
     }
 }
 
+#[cfg(test)]
 fn reserve_recording_path(
     configured: &str,
     format: RecordFormat,
     stamp_ms: u64,
 ) -> StudioResult<PathBuf> {
+    recording_path(configured, format, stamp_ms, false)
+}
+
+fn recording_path(
+    configured: &str,
+    format: RecordFormat,
+    stamp_ms: u64,
+    split: bool,
+) -> StudioResult<PathBuf> {
     const ERROR: &str = "Cannot reserve recording";
     let configured = std::path::absolute(configured).map_err(|_| ERROR)?;
     let parent = configured.parent().ok_or(ERROR)?;
-    let ext = crate::output::record_extension(format);
+    let ext = format.extension();
     let stem = match configured
         .file_stem()
         .and_then(|s| s.to_str())
@@ -722,6 +739,9 @@ fn reserve_recording_path(
             format!("-{i}")
         };
         let path = parent.join(format!("{stem}-{stamp_ms}{suffix}.{ext}"));
+        if split {
+            return Ok(path);
+        }
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => return Ok(path),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -845,13 +865,12 @@ impl Session {
         })
     }
     fn record(&self, output: &dyn DeckOutput, state: &OutputState) -> StudioResult<()> {
-        let path = reserve_recording_path(&state.path, state.format, epoch_ms())?;
-        if let Err(error) = output.record(path.clone()) {
-            if path.metadata().is_ok_and(|m| m.len() == 0) {
-                let _ = fs::remove_file(path);
+        let path = recording_path(&state.path, state.format, epoch_ms(), state.split)?;
+        let path = output.record(path.clone()).inspect_err(|_| {
+            if !state.split && path.metadata().is_ok_and(|m| m.len() == 0) {
+                let _ = fs::remove_file(&path);
             }
-            return Err(error);
-        }
+        })?;
         *lock(&self.history.recording) = Some(path.to_string_lossy().into_owned());
         Ok(())
     }
@@ -1067,9 +1086,10 @@ mod tests {
                     .to_string_lossy()
                     .into_owned(),
                 format: RecordFormat::Mp4,
+                split: false,
             }
         }
-        fn record(&self, path: PathBuf) -> StudioResult<()> {
+        fn record(&self, path: PathBuf) -> StudioResult<PathBuf> {
             assert!(path.is_absolute() && path.exists());
             *lock(&self.path) = Some(path.clone());
             lock(&self.calls).push("record");
@@ -1079,7 +1099,7 @@ mod tests {
                 }
                 return Err("rtmp://secret /private/path".into());
             }
-            Ok(())
+            Ok(path)
         }
         fn stop_record(&self) -> StudioResult<()> {
             if let Some(b) = &self.barrier {

@@ -477,7 +477,9 @@ pub(crate) fn capture<'a>(layer: &Layer, frames: &'a HashMap<String, Frame>) -> 
         }
         LayerKind::Camera { device_id } => frames.get(device_id),
         LayerKind::Guest { room_id, .. } => frames.get(&layer.id).or_else(|| frames.get(room_id)),
-        LayerKind::Media { path, .. } => frames.get(&layer.id).or_else(|| frames.get(path)),
+        LayerKind::Image { path } | LayerKind::Media { path, .. } => {
+            frames.get(&layer.id).or_else(|| frames.get(path))
+        }
         LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
         _ => None,
     }

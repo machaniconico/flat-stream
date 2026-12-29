@@ -15,7 +15,8 @@ pub use highlight::{
     format_srt, slice_cues_for_window, ClipOrientation, ExportInfo, HighlightRingBuffer, SubtitleCue,
 };
 pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
-pub use stats::OutputStats;
+pub use stats::{OutputStats, RecordingFileResult};
+pub use ffmpeg::remux_to_mp4;
 pub use virtual_cam::{
     build_virtual_camera_args, default_virtual_camera_device, detect_virtual_camera_capability,
     validate_virtual_camera_device, validate_virtual_camera_device_for, VirtualCameraBackend,

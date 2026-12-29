@@ -29,6 +29,7 @@ mod companion;
 pub(crate) use companion::stream_configured;
 pub use companion::CompanionStudioState;
 mod guest;
+mod stills;
 mod soundboard;
 pub use guest::*;
 use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
@@ -277,6 +278,7 @@ pub(crate) struct StudioState {
     renderer: CompositorRenderer,
     capture_devices: CaptureDevices,
     media_sources: HashMap<String, MediaInput>,
+    stills: stills::ImageCache,
     guest_frames: HashMap<String, (Instant, Frame)>,
     video_sources: HashMap<(VideoKind, String), VideoInput>,
     pub(crate) whisper_tap: Option<AudioTap>,
@@ -435,6 +437,7 @@ impl StudioEngine {
             renderer: CompositorRenderer::software(),
             capture_devices,
             media_sources: HashMap::new(),
+            stills: stills::ImageCache::default(),
             guest_frames: HashMap::new(),
             video_sources: HashMap::new(),
             whisper_tap: None,
@@ -1275,6 +1278,7 @@ impl StudioState {
         self.pending_swap = None;
         self.preview_media.clear();
         self.media_sources.clear();
+        self.stills = stills::ImageCache::default();
         self.guest_frames.clear();
         self.video_sources.clear();
         self.active_topic = None;
@@ -1626,6 +1630,12 @@ impl StudioState {
         let mut bindings = Vec::new();
         for layer in slide.layers.iter_mut().filter(|layer| layer.transform.visible) {
             let (kind, source_id) = match &mut layer.kind {
+                LayerKind::Image { path } => {
+                    if let Some(frame) = self.stills.frame(path) {
+                        frames.insert(layer.id.clone(), frame);
+                    }
+                    continue;
+                }
                 LayerKind::Guest { room_id, .. } => {
                     if let Some((_, frame)) = self.guest_frames.get(room_id) {
                         frames.insert(layer.id.clone(), frame.clone());

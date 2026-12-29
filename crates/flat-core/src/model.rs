@@ -1628,9 +1628,28 @@ impl DualCanvasConfig {
 pub enum RecordFormat {
     #[default]
     Mp4,
+    Fmp4,
     Mkv,
     Webm,
     Flv,
+}
+
+impl RecordFormat {
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Mp4 | Self::Fmp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Webm => "webm",
+            Self::Flv => "flv",
+        }
+    }
+}
+
+pub const MAX_RECORD_SPLIT_MINUTES: u32 = 1440;
+pub const MAX_RECORD_SPLIT_SIZE_MB: u32 = 1_048_576;
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -2021,6 +2040,12 @@ pub struct OutputConfig {
     pub audio_channels: u16,
     pub encoder: VideoEncoderKind,
     pub record_format: RecordFormat,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_remux_mp4: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub split_minutes: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub split_size_mb: u32,
     pub encoder_preset: String,
     #[serde(deserialize_with = "encoder_number")]
     pub keyframe_interval_secs: u32,
@@ -2090,6 +2115,9 @@ impl Default for OutputConfig {
             audio_channels: 2,
             encoder: VideoEncoderKind::Auto,
             record_format: RecordFormat::Mp4,
+            auto_remux_mp4: false,
+            split_minutes: 0,
+            split_size_mb: 0,
             encoder_preset: DEFAULT_ENCODER_PRESET.into(),
             keyframe_interval_secs: DEFAULT_KEYFRAME_INTERVAL_SECS,
             replay_buffer_seconds: 30,
@@ -2129,6 +2157,8 @@ impl OutputConfig {
     }
 
     pub fn sanitize(&mut self) {
+        self.split_minutes = self.split_minutes.min(MAX_RECORD_SPLIT_MINUTES);
+        self.split_size_mb = self.split_size_mb.min(MAX_RECORD_SPLIT_SIZE_MB);
         (self.width, self.height) = clamp_canvas_size(self.width, self.height);
         self.fps = self.fps.clamp(1, 240);
         self.loudness_target_lufs = sanitize_loudness_target(self.loudness_target_lufs);

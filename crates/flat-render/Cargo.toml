@@ -13,7 +13,7 @@ swash = "0.2"
 unicode-segmentation = "1.12"
 flat-core.workspace = true
 png.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["png"] }
 thiserror.workspace = true
 wgpu = { version = "25.0.2", default-features = false, features = ["vulkan", "dx12", "metal", "wgsl"] }
 pollster = "0.4.0"

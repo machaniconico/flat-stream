@@ -386,8 +386,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         frame.save_png(dir.join("preview.png")).unwrap();
         frame.save_jpeg(dir.join("preview.jpg"), 75).unwrap();
-        assert!(dir.join("preview.png").metadata().unwrap().len() > 8);
-        assert!(dir.join("preview.jpg").metadata().unwrap().len() > 2);
+        assert_eq!(Frame::decode_still(dir.join("preview.png")).unwrap(), frame);
+        let jpeg = Frame::decode_still(dir.join("preview.jpg")).unwrap();
+        assert_eq!((jpeg.width, jpeg.height), (frame.width, frame.height));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

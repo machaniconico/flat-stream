@@ -968,7 +968,7 @@ impl Target {
     }
 }
 
-fn add_counts(sum: &mut OutputStats, s: &OutputStats) {
+pub(crate) fn add_counts(sum: &mut OutputStats, s: &OutputStats) {
     sum.video_frames += s.video_frames;
     sum.dropped_frames += s.dropped_frames;
     sum.audio_blocks += s.audio_blocks;
