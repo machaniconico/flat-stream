@@ -107,14 +107,7 @@ impl StudioEngine {
                 MacroStep::SetLayerVisible { layer_id, visible } => {
                     let mut scene = lock(&self.scene);
                     let id = scene.selected.clone().ok_or("No slide selected")?;
-                    let layer = scene
-                        .slide_mut(&id)?
-                        .layers
-                        .iter_mut()
-                        .find(|l| l.id == layer_id)
-                        .ok_or_else(|| missing("layer", &layer_id))?;
-                    layer.transform.visible = visible;
-                    scene.prune_media();
+                    scene.set_visibility(&id, &layer_id, visible)?;
                 }
                 MacroStep::SetAudioMute { channel_id, muted } => {
                     self.set_audio_source_muted(&channel_id, Some(muted))?;

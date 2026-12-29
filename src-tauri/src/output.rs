@@ -847,6 +847,9 @@ impl StudioEngine {
         let sink = &mut scene.output.recording;
         if let Some(start) = sink.started.take() {
             sink.accumulated += start.elapsed();
+            if sink.encoder.is_some() {
+                scene.record_event("PAUSED", None);
+            }
         }
         Ok(())
     }
@@ -857,7 +860,10 @@ impl StudioEngine {
         if sink.encoder.is_none() {
             return Err("Recording is not running".into());
         }
-        sink.started.get_or_insert_with(Instant::now);
+        if sink.started.is_none() {
+            sink.started = Some(Instant::now());
+            scene.record_event("RESUMED", None);
+        }
         Ok(())
     }
 
@@ -939,6 +945,7 @@ impl StudioEngine {
         scene.output.prepare_highlight(&config, seconds);
         let stats = sink.stats.clone();
         scene.output.recording = sink;
+        scene.record_event("STARTED", None);
         scene.sync_output_flags();
         Ok(stats)
     }
@@ -1302,6 +1309,11 @@ impl StudioEngine {
             Ok(stats) => sink.stats = stats.clone(),
             Err(error) => sink.fail(error.clone()),
         }
+        let path = result
+            .as_ref()
+            .ok()
+            .and_then(|stats| stats.recording_files.first());
+        scene.record_event("STOPPED", path.map(|file| file.path.as_str()));
         result.and_then(|stats| joined.map(|()| stats))
     }
 
@@ -1790,9 +1802,28 @@ impl Sink {
 }
 
 impl StudioState {
+    fn record_event(&self, state: &str, path: Option<&str>) {
+        self.obs.hub.publish(
+            64,
+            "RecordStateChanged",
+            &[path.unwrap_or_default()],
+            || {
+                serde_json::json!({"outputActive":state != "STOPPED",
+                "outputState":format!("OBS_WEBSOCKET_OUTPUT_{state}"), "outputPath":path})
+            },
+        );
+    }
+
     fn sync_output_flags(&mut self) {
         self.project.output.record_enabled = self.output.recording.encoder.is_some();
-        self.project.output.stream_enabled = self.output.stream_live();
+        let live = self.output.stream_live();
+        if self.project.output.stream_enabled != live {
+            self.project.output.stream_enabled = live;
+            self.obs.hub.publish(64, "StreamStateChanged", &[], || {
+                let state = if live { "STARTED" } else { "STOPPED" };
+                serde_json::json!({"outputActive":live,"outputState":format!("OBS_WEBSOCKET_OUTPUT_{state}")})
+            });
+        }
     }
 
     pub(crate) fn render_program_dual(
@@ -1827,6 +1858,10 @@ impl StudioState {
                     target.fail(error.clone());
                 }
             }
+        }
+        // Explicit stops detach before finalization and publish their own result.
+        if self.project.output.record_enabled && self.output.recording.encoder.is_none() {
+            self.record_event("STOPPED", None);
         }
         self.sync_output_flags();
     }

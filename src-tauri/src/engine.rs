@@ -29,6 +29,7 @@ mod companion;
 pub(crate) use companion::stream_configured;
 pub use companion::CompanionStudioState;
 mod guest;
+pub(crate) mod obs;
 mod stills;
 mod soundboard;
 pub use guest::*;
@@ -266,6 +267,7 @@ pub(crate) struct SurfaceSample {
 }
 
 pub(crate) struct StudioState {
+    pub(crate) obs: obs::ObsState,
     pub(crate) os_evaluator: OsAutomationEvaluator,
     pub(crate) os_simulation_time: (u64, Instant),
     pub(crate) os_privacy_masked: bool,
@@ -273,7 +275,7 @@ pub(crate) struct StudioState {
     pub(crate) project: Project,
     selected: Option<String>,
     transition: Option<Transition>,
-    studio_mode: bool,
+    pub(crate) studio_mode: bool,
     program_slide: Option<Slide>,
     program_transition: Option<Transition>,
     pending_swap: Option<String>,
@@ -425,6 +427,7 @@ impl StudioEngine {
 
     fn with_capture_devices(capture_devices: CaptureDevices) -> Self {
         let mut scene = StudioState {
+            obs: Default::default(),
             os_evaluator: Default::default(),
             os_simulation_time: (0, Instant::now()),
             os_privacy_masked: false,
@@ -529,6 +532,7 @@ impl StudioEngine {
                 scene.prune_media();
             }
         }
+        scene.publish_selection();
         let mut state = scene.mode_state();
         state.selected_slide_id = scene.selected.clone();
         state
@@ -550,40 +554,7 @@ impl StudioEngine {
         swap: bool,
     ) -> StudioModeState {
         let mut scene = lock(&self.scene);
-        if !scene.studio_mode {
-            return scene.mode_state();
-        }
-        let Some(target) = scene.selected_slide().cloned() else {
-            return scene.mode_state();
-        };
-        let mut timing = target.transition;
-        if let Some(ms) = duration_ms {
-            timing.duration_ms = u64::from(ms);
-        }
-        timing.easing = easing.unwrap_or(timing.easing);
-        timing.kind = kind.unwrap_or(timing.kind);
-        timing.sanitize();
-        scene.pending_swap = None;
-        // A second take starts at the frame currently on air.
-        scene.program_transition = (!timing.is_instant() && scene.program_slide.is_some())
-            .then(|| Transition {
-                from: scene.sample_program().0,
-                outgoing_media: if timing.kind.is_default() { HashMap::new() } else {
-                    std::mem::take(&mut scene.media_sources)
-                },
-                timing: Some(timing),
-                started: Instant::now(),
-            });
-        if scene.program_slide.as_ref().is_some_and(|s| s.id != target.id) {
-            scene.note_scene_switch();
-        }
-        if swap {
-            scene.pending_swap = scene.program_slide.as_ref()
-                .filter(|slide| slide.id != target.id)
-                .map(|slide| slide.id.clone());
-        }
-        scene.program_slide = Some(target);
-        scene.mode_state()
+        scene.take_program(duration_ms, easing, kind, swap)
     }
 
     pub fn apply_preset(&self, preset: PresetKind) -> StudioResult<Project> {
@@ -617,32 +588,8 @@ impl StudioEngine {
 
     pub fn select_slide(&self, slide_id: &str) -> StudioResult<Slide> {
         let mut scene = lock(&self.scene);
-        let target = scene
-            .project
-            .slide(slide_id)
-            .cloned()
-            .ok_or_else(|| missing("slide", slide_id))?;
-        scene.pending_swap = None;
-        if scene.selected.as_deref() != Some(slide_id) {
-            let from = scene.sample_slide().0;
-            scene.transition = (scene.selected.is_some() && !target.transition.is_instant())
-                .then(|| Transition {
-                    timing: None,
-                    outgoing_media: if target.transition.kind.is_default() {
-                        HashMap::new()
-                    } else if scene.studio_mode {
-                        std::mem::take(&mut scene.preview_media)
-                    } else {
-                        std::mem::take(&mut scene.media_sources)
-                    },
-                    from,
-                    started: Instant::now(),
-                });
-            scene.select_for_output(Some(slide_id.into()));
-            if scene.transition.is_none() {
-                scene.prune_media();
-            }
-        }
+        let target = scene.select(slide_id)?;
+        scene.publish_selection();
         Ok(target)
     }
 
@@ -651,7 +598,7 @@ impl StudioEngine {
         Ok(())
     }
 
-    /// Replace only the editable slides, preserving the program snapshot and audio pipeline.
+    /// Replace editable slides without rebuilding audio or interrupting live program.
     pub fn replace_slides(&self, mut slides: Vec<Slide>, slide_id: &str) -> StudioResult<()> {
         validate_slides(&slides)?;
         let selected = if slides.is_empty() && slide_id.is_empty() {
@@ -669,6 +616,8 @@ impl StudioEngine {
         scene.select_for_output(selected);
         scene.transition = None;
         scene.prune_media();
+        scene.publish_selection();
+        scene.publish_items();
         Ok(())
     }
 
@@ -681,6 +630,8 @@ impl StudioEngine {
         slide.sanitize();
         scene.selected.get_or_insert_with(|| slide.id.clone());
         scene.project.slides.push(slide.clone());
+        scene.publish_selection();
+        scene.publish_items();
         Ok(slide)
     }
 
@@ -708,6 +659,8 @@ impl StudioEngine {
             scene.select_for_output(selected);
             scene.transition = None;
         }
+        scene.publish_selection();
+        scene.publish_items();
         Ok(())
     }
 
@@ -732,6 +685,7 @@ impl StudioEngine {
         layer.validate_filter_ids().map_err(err)?;
         layer.sanitize();
         slide.layers.push(layer.clone());
+        scene.publish_items();
         Ok(layer)
     }
 
@@ -747,6 +701,7 @@ impl StudioEngine {
         layer.sanitize();
         *existing = layer.clone();
         scene.prune_media();
+        scene.publish_visibility(slide_id, &layer.id, layer.transform.visible);
         Ok(layer)
     }
 
@@ -759,6 +714,7 @@ impl StudioEngine {
             .ok_or_else(|| missing("layer", layer_id))?;
         layers.remove(index);
         scene.prune_media();
+        scene.publish_items();
         Ok(())
     }
 
@@ -915,18 +871,7 @@ impl StudioEngine {
 
     pub fn set_audio_source_muted(&self, id: &str, muted: Option<bool>) -> StudioResult<bool> {
         let mut scene = lock(&self.scene);
-        let StudioState { project, mixer, .. } = &mut *scene;
-        let source = project.audio_sources.iter_mut()
-            .find(|source| source.id == id)
-            .ok_or_else(|| missing("audio source", id))?;
-        let channel = mixer.source_mut(id).ok_or_else(|| missing("audio source", id))?;
-        let value = muted.unwrap_or(!source.muted);
-        source.muted = value;
-        channel.config.muted = value;
-        if value {
-            channel.reset_processing();
-        }
-        Ok(value)
+        scene.set_mute(id, muted)
     }
 
     pub fn update_audio_source(
@@ -956,7 +901,8 @@ impl StudioEngine {
             let input = scene.audio_input(&source);
             scene.audio_sources.insert(id.clone(), input);
         }
-        scene.project.audio_sources[index] = source.clone();
+        let old = std::mem::replace(&mut scene.project.audio_sources[index], source.clone());
+        scene.obs.audio_change(&source, old.muted, old.gain_db);
         Ok(source)
     }
 
@@ -1223,6 +1169,109 @@ fn subtitle_text(entry: &SubtitleEntry) -> String {
 }
 
 impl StudioState {
+    pub(crate) fn set_mute(&mut self, id: &str, muted: Option<bool>) -> StudioResult<bool> {
+        let StudioState { project, mixer, .. } = self;
+        let source = project
+            .audio_sources
+            .iter_mut()
+            .find(|source| source.id == id)
+            .ok_or_else(|| missing("audio source", id))?;
+        let channel = mixer
+            .source_mut(id)
+            .ok_or_else(|| missing("audio source", id))?;
+        let previous = source.muted;
+        let value = muted.unwrap_or(!previous);
+        source.muted = value;
+        channel.config.muted = value;
+        if value {
+            channel.reset_processing();
+        }
+        self.obs.audio_change(source, previous, source.gain_db);
+        Ok(value)
+    }
+
+    pub(crate) fn select(&mut self, slide_id: &str) -> StudioResult<Slide> {
+        let target = self
+            .project
+            .slide(slide_id)
+            .cloned()
+            .ok_or_else(|| missing("slide", slide_id))?;
+        self.pending_swap = None;
+        if self.selected.as_deref() != Some(slide_id) {
+            let from = self.sample_slide().0;
+            self.transition =
+                (self.selected.is_some() && !target.transition.is_instant()).then(|| Transition {
+                    timing: None,
+                    outgoing_media: if target.transition.kind.is_default() {
+                        HashMap::new()
+                    } else if self.studio_mode {
+                        std::mem::take(&mut self.preview_media)
+                    } else {
+                        std::mem::take(&mut self.media_sources)
+                    },
+                    from,
+                    started: Instant::now(),
+                });
+            self.select_for_output(Some(slide_id.into()));
+            if self.transition.is_none() {
+                self.prune_media();
+            }
+        }
+        Ok(target)
+    }
+
+    pub(crate) fn take_program(
+        &mut self,
+        duration_ms: Option<u32>,
+        easing: Option<Easing>,
+        kind: Option<TransitionKind>,
+        swap: bool,
+    ) -> StudioModeState {
+        if !self.studio_mode {
+            return self.mode_state();
+        }
+        let Some(target) = self.selected_slide().cloned() else {
+            return self.mode_state();
+        };
+        let mut timing = target.transition;
+        if let Some(ms) = duration_ms {
+            timing.duration_ms = u64::from(ms);
+        }
+        timing.easing = easing.unwrap_or(timing.easing);
+        timing.kind = kind.unwrap_or(timing.kind);
+        timing.sanitize();
+        self.pending_swap = None;
+        // A second take starts at the frame currently on air.
+        self.program_transition =
+            (!timing.is_instant() && self.program_slide.is_some()).then(|| Transition {
+                from: self.sample_program().0,
+                outgoing_media: if timing.kind.is_default() {
+                    HashMap::new()
+                } else {
+                    std::mem::take(&mut self.media_sources)
+                },
+                timing: Some(timing),
+                started: Instant::now(),
+            });
+        if self
+            .program_slide
+            .as_ref()
+            .is_some_and(|s| s.id != target.id)
+        {
+            self.note_scene_switch();
+        }
+        if swap {
+            self.pending_swap = self
+                .program_slide
+                .as_ref()
+                .filter(|slide| slide.id != target.id)
+                .map(|slide| slide.id.clone());
+        }
+        self.program_slide = Some(target);
+        self.publish_selection();
+        self.mode_state()
+    }
+
     pub(crate) fn mix_for_whisper(&mut self) -> StudioResult<()> {
         if !self.output.active() {
             self.mix((self.mixer.sample_rate() / 10) as usize)?;
@@ -1314,7 +1363,16 @@ impl StudioState {
         self.last_scene_switch_ms = None;
         self.output.reset_idle();
         self.project_epoch += 1;
-        self.project = project;
+        let old = std::mem::replace(&mut self.project, project);
+        self.publish_selection();
+        let sources: HashMap<_, _> = old.audio_sources.iter().map(|s| (&s.id, s)).collect();
+        for source in &self.project.audio_sources {
+            if let Some(previous) = sources.get(&source.id) {
+                self.obs
+                    .audio_change(source, previous.muted, previous.gain_db);
+            }
+        }
+        self.publish_items();
         Ok(())
     }
 
@@ -1435,15 +1493,27 @@ impl StudioState {
         self.selected.as_deref().and_then(|id| self.project.slide(id))
     }
 
-    fn mode_state(&mut self) -> StudioModeState {
+    pub(crate) fn program(&self) -> Option<&Slide> {
+        if self.studio_mode {
+            self.program_slide.as_ref()
+        } else {
+            self.selected_slide()
+        }
+    }
+
+    pub(crate) fn finish_due_swap(&mut self) -> Option<String> {
         if self.program_transition.as_ref().is_some_and(|t| {
             t.timing.is_some_and(|timing| t.started.elapsed().as_millis() >= u128::from(timing.duration_ms))
         }) {
             self.program_transition = None;
         }
+        self.finish_swap()
+    }
+
+    fn mode_state(&mut self) -> StudioModeState {
         StudioModeState {
             enabled: self.studio_mode,
-            selected_slide_id: self.finish_swap(),
+            selected_slide_id: self.finish_due_swap(),
             program_slide_id: self.program_slide.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
             program_slide: self.program_slide.clone(),
             transitioning: self.program_transition.is_some(),
@@ -1465,6 +1535,7 @@ impl StudioState {
         self.select_for_output(Some(id.clone()));
         self.transition = None;
         self.prune_media();
+        self.publish_selection();
         Some(id)
     }
 

@@ -105,11 +105,7 @@ impl StudioEngine {
         let scene = lock(&self.scene);
         let p = &scene.project;
         let mut truncated = p.slides.len() > 500 || p.audio_sources.len() > 500;
-        let active = if scene.studio_mode {
-            scene.program_slide.as_ref().map(|s| &s.id)
-        } else {
-            scene.selected.as_ref()
-        };
+        let active = scene.program().map(|s| &s.id);
         let slides = Slides {
             active_id: active.filter(|id| id.len() <= 256).cloned(),
             items: p

@@ -341,7 +341,12 @@ impl Ws {
 
     fn connect_identified(port: u16, password: Option<&str>) -> Ws {
         let mut ws = Ws::connect(port);
-        ws.identify(password);
+        let mut message = ws.identify_message(password);
+        message["d"]["eventSubscriptions"] = json!(0);
+        ws.send_json(&message);
+        let reply = ws.recv_json();
+        assert_eq!(reply["op"], 2, "{reply}");
+        assert_eq!(reply["d"]["negotiatedRpcVersion"], 1);
         ws
     }
 
@@ -461,8 +466,24 @@ impl Ws {
             d["requestData"] = data;
         }
         self.send_json(&json!({"op": 6, "d": d}));
-        let reply = self.recv_json();
-        assert_eq!(reply["op"], 7, "{reply}");
+        let end = Instant::now() + READ_TIMEOUT;
+        let reply = loop {
+            self.stream
+                .set_read_timeout(Some(end.duration_since(Instant::now())))
+                .unwrap();
+            let frame = self.recv_json();
+            assert!(Instant::now() <= end, "response deadline exceeded");
+            if frame["op"] == 7 {
+                break frame;
+            }
+            assert_eq!(frame["op"], 5, "{frame}");
+            assert!(frame["d"]["eventType"].is_string());
+            assert!(frame["d"]["eventIntent"]
+                .as_u64()
+                .is_some_and(u64::is_power_of_two));
+            assert!(frame["d"]["eventData"].is_object());
+        };
+        let _ = self.stream.set_read_timeout(Some(READ_TIMEOUT));
         assert_eq!(reply["d"]["requestType"], kind);
         assert_eq!(reply["d"]["requestId"], id);
         reply["d"].clone()
@@ -1273,7 +1294,7 @@ fn request_missing_type_or_id_closes_connection() {
 
 // ================================================================ E. Request
 
-const ALL_REQUESTS: [&str; 16] = [
+const ALL_REQUESTS: [&str; 26] = [
     "GetVersion",
     "GetSceneList",
     "SetCurrentProgramScene",
@@ -1290,6 +1311,16 @@ const ALL_REQUESTS: [&str; 16] = [
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
+    "GetCurrentPreviewScene",
+    "SetCurrentPreviewScene",
+    "GetInputList",
+    "GetInputVolume",
+    "SetInputVolume",
+    "GetSceneItemList",
+    "GetSceneItemEnabled",
+    "SetSceneItemEnabled",
+    "GetInputSettings",
+    "SetInputSettings",
 ];
 
 fn identified() -> (Srv, Ws) {

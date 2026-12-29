@@ -1,6 +1,10 @@
 //! Local OBS WebSocket v5 JSON control endpoint.
+mod events;
+mod pro;
 use crate::engine::{err, lock, StudioEngine, StudioResult};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+pub(crate) use events::Hub;
+use events::Outbox;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
@@ -89,6 +93,7 @@ struct Server {
 struct Shared {
     status: Mutex<ObsWsStatus>,
     stopping: AtomicBool,
+    hub: Arc<Hub>,
     dispatch: Mutex<Arc<StudioEngine>>,
     config: ObsWsConfig,
     salt: String,
@@ -122,9 +127,11 @@ impl ObsWsManager {
             auth_required: secret.is_some(),
             ..Default::default()
         };
+        let hub = lock(&engine.scene).obs.hub.clone();
         let shared = Arc::new(Shared {
             status: Mutex::new(status.clone()),
             stopping: AtomicBool::new(false),
+            hub,
             dispatch: Mutex::new(engine),
             config,
             salt,
@@ -199,6 +206,7 @@ fn accept_loop(listener: TcpListener, state: Arc<Shared>) {
         let mut client = Client {
             stream,
             state: state.clone(),
+            outbox: Arc::default(),
             identified: false,
             deadline: Instant::now().checked_add(state.config.handshake_timeout),
         };
@@ -216,6 +224,7 @@ fn accept_loop(listener: TcpListener, state: Arc<Shared>) {
 struct Client {
     stream: TcpStream,
     state: Arc<Shared>,
+    outbox: Arc<Outbox>,
     identified: bool,
     deadline: Option<Instant>,
 }
@@ -341,9 +350,40 @@ fn upgrade(head: &[u8]) -> Result<String, u16> {
 // Absolute deadlines also apply to partial frames and interleaved pings.
 type Wire<T> = Result<T, u16>;
 
+fn parse_message(text: &str) -> Wire<Value> {
+    // Value rejects numbers outside f64. Only on failure, use RawValue to
+    // distinguish a valid but unrepresentable number from malformed JSON.
+    fn object(text: &str, depth: u8) -> Wire<Value> {
+        let fields: HashMap<String, &serde_json::value::RawValue> =
+            serde_json::from_str(text).map_err(|_| 4002u16)?;
+        let mut result = serde_json::Map::new();
+        for (key, raw) in fields {
+            let token = raw.get();
+            let value = match serde_json::from_str(token) {
+                Ok(value) => value,
+                Err(_) => match (depth, key.as_str()) {
+                    (0, "d") | (1, "requestData") => object(token, depth + 1)?,
+                    // A non-null, non-numeric value preserves field presence
+                    // and lets normal request validation apply its precedence.
+                    (1, "eventSubscriptions")
+                    | (2, "sceneItemId" | "inputVolumeMul" | "inputVolumeDb")
+                        if matches!(token.as_bytes()[0], b'-' | b'0'..=b'9') =>
+                    {
+                        Value::Bool(false)
+                    }
+                    _ => return Err(4002),
+                },
+            };
+            result.insert(key, value);
+        }
+        Ok(Value::Object(result))
+    }
+    serde_json::from_str(text).or_else(|_| object(text, 0))
+}
+
 impl Client {
     fn check(&self) -> Wire<()> {
-        if self.state.stopping.load(Ordering::Acquire) {
+        if self.state.stopping.load(Ordering::Acquire) || self.outbox.closed() {
             return Err(1001);
         }
         if self.deadline.is_some_and(|end| Instant::now() >= end) {
@@ -399,9 +439,22 @@ impl Client {
                 }
             }
         }
-        if let Err(code) = self.session() {
-            let _ = self.send(8, &code.to_be_bytes());
-            let _ = self.stream.shutdown(Shutdown::Write);
+        let Ok(stream) = self.stream.try_clone() else {
+            return;
+        };
+        let outbox = self.outbox.clone();
+        let state = self.state.clone();
+        let Ok(writer) = thread::Builder::new().spawn(move || outbox.write_loop(stream, &state))
+        else {
+            return;
+        };
+        let result = self.session();
+        self.state.hub.remove(&self.outbox);
+        if let Err(code) = result {
+            self.outbox.close(&code.to_be_bytes());
+        }
+        let _ = writer.join();
+        if result.is_err() {
             let deadline = Instant::now() + Duration::from_millis(50);
             let mut buf = [0; 4096];
             let mut drained = 0;
@@ -416,36 +469,6 @@ impl Client {
                 }
             }
         }
-    }
-
-    fn send(&mut self, op: u8, payload: &[u8]) -> Wire<()> {
-        let len = payload.len();
-        let mut bytes = Vec::with_capacity(len + 10);
-        bytes.push(0x80 | op);
-        match len {
-            0..=125 => bytes.push(len as u8),
-            126..=65535 => {
-                bytes.push(126);
-                bytes.extend((len as u16).to_be_bytes());
-            }
-            _ => {
-                bytes.push(127);
-                bytes.extend((len as u64).to_be_bytes());
-            }
-        }
-        bytes.extend_from_slice(payload);
-        let mut remaining = bytes.as_slice();
-        while !remaining.is_empty() {
-            if op != 8 && self.state.stopping.load(Ordering::Acquire) {
-                return Err(1001);
-            }
-            match self.stream.write(remaining) {
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Ok(0) | Err(_) => return Err(1001),
-                Ok(n) => remaining = &remaining[n..],
-            }
-        }
-        Ok(())
     }
 
     fn message(&mut self) -> Wire<Option<Value>> {
@@ -503,15 +526,15 @@ impl Client {
                         }
                         std::str::from_utf8(&payload[2..]).map_err(|_| 1007u16)?;
                     }
-                    self.send(8, payload)?;
+                    self.outbox.close(payload);
                     return Ok(None);
                 }
-                9 => self.send(10, payload)?,
+                9 => self.outbox.control(10, payload)?,
                 10 => (),
                 _ if !fin => fragmented = true,
                 _ => {
                     let s = std::str::from_utf8(&text).map_err(|_| 1007u16)?;
-                    let value: Value = serde_json::from_str(s).map_err(|_| 4002u16)?;
+                    let value = parse_message(s)?;
                     if !value.is_object() {
                         return Err(4002);
                     }
@@ -527,7 +550,8 @@ impl Client {
         if self.state.secret.is_some() {
             hello["authentication"] = json!({"salt":self.state.salt,"challenge":challenge});
         }
-        self.send(1, json!({"op":0,"d":hello}).to_string().as_bytes())?;
+        self.outbox
+            .control(1, json!({"op":0,"d":hello}).to_string().as_bytes())?;
         self.deadline = Instant::now().checked_add(self.state.config.identify_timeout);
         while let Some(msg) = self.message()? {
             self.check()?;
@@ -566,15 +590,24 @@ impl Client {
                                 return Err(4009);
                             }
                         }
+                    }
+                    let mask = match d.get("eventSubscriptions") {
+                        None => 0x7ff,
+                        Some(v) => v
+                            .as_u64()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .ok_or(4004u16)?,
+                    };
+                    if op == 1 {
                         self.identified = true;
                         self.deadline = None;
                         lock(&self.state.status).identified += 1;
                     }
-                    self.send(1, br#"{"op":2,"d":{"negotiatedRpcVersion":1}}"#)?;
+                    self.state.hub.subscribe(&self.outbox, mask)?;
                 }
                 6 => {
                     let reply = self.request(d)?;
-                    self.send(1, reply.to_string().as_bytes())?;
+                    self.outbox.response(reply)?;
                 }
                 _ => return Err(4006),
             }
@@ -620,7 +653,11 @@ impl Client {
 struct Failure(u16, String);
 impl From<String> for Failure {
     fn from(message: String) -> Self {
-        Self(702, message)
+        if message.is_empty() {
+            702u16.into()
+        } else {
+            Self(702, message)
+        }
     }
 }
 impl From<u16> for Failure {
@@ -631,12 +668,15 @@ impl From<u16> for Failure {
                 204 => "Unknown request type",
                 300 => "Missing field",
                 301 => "Expected requestData object",
+                400 => "Invalid field value",
                 401 => "Invalid field type",
                 403 => "Empty field",
                 500 => "Output already active",
                 501 => "Output inactive",
                 506 => "Studio mode disabled",
                 600 => "Resource not found",
+                602 => "Input does not support text settings",
+                702 => "Engine processing failed",
                 _ => "Request failed",
             }
             .into(),
@@ -672,7 +712,7 @@ fn target<'a>(
     Ok(move |id: &str, label: &str| if by_id { id == value } else { label == value })
 }
 
-const REQUESTS: [&str; 16] = [
+const REQUESTS: [&str; 26] = [
     "GetVersion",
     "GetSceneList",
     "SetCurrentProgramScene",
@@ -689,31 +729,17 @@ const REQUESTS: [&str; 16] = [
     "GetInputMute",
     "SetInputMute",
     "ToggleInputMute",
+    "GetCurrentPreviewScene",
+    "SetCurrentPreviewScene",
+    "GetInputList",
+    "GetInputVolume",
+    "SetInputVolume",
+    "GetSceneItemList",
+    "GetSceneItemEnabled",
+    "SetSceneItemEnabled",
+    "GetInputSettings",
+    "SetInputSettings",
 ];
-
-fn scene_list(engine: &StudioEngine) -> Value {
-    let project = engine.get_project();
-    let mode = engine.get_studio_mode();
-    let selected = engine.selected_slide_id().and_then(|id| project.slide(&id));
-    let (program, preview) = if mode.enabled {
-        (mode.program_slide.as_ref(), selected)
-    } else {
-        (selected, None)
-    };
-    let scenes: Vec<_> = project
-        .slides
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(index, s)| {
-            json!({
-                "sceneIndex":index,"sceneName":s.name,"sceneUuid":s.id
-            })
-        })
-        .collect();
-    json!({"scenes":scenes,"currentProgramSceneName":program.map(|s|&s.name),"currentProgramSceneUuid":program.map(|s|&s.id),
-        "currentPreviewSceneName":preview.map(|s|&s.name),"currentPreviewSceneUuid":preview.map(|s|&s.id)})
-}
 
 fn output_status(engine: &StudioEngine, record: bool) -> Value {
     let status = engine.get_output_stats();
@@ -790,49 +816,23 @@ fn dispatch(engine: &StudioEngine, kind: &str, data: &Value) -> Result<Value, Fa
             "platform":std::env::consts::OS,"platformDescription":"flat-stream"}),
             )
         }
-        "GetSceneList" => return Ok(scene_list(engine)),
-        "SetCurrentProgramScene" => {
-            let matches = target(data, "sceneUuid", "sceneName")?;
-            let slide = engine
-                .get_project()
-                .slides
-                .into_iter()
-                .find(|s| matches(&s.id, &s.name))
-                .ok_or(600u16)?;
-            engine.select_slide(&slide.id)?;
-            if engine.get_studio_mode().enabled {
-                engine.transition_to_program(None, None);
-            }
+        "GetSceneList"
+        | "SetCurrentProgramScene"
+        | "GetCurrentPreviewScene"
+        | "SetCurrentPreviewScene"
+        | "TriggerStudioModeTransition" => return pro::scenes(engine, kind, data),
+        "GetInputList" | "GetInputMute" | "SetInputMute" | "ToggleInputMute" | "GetInputVolume"
+        | "SetInputVolume" | "GetInputSettings" | "SetInputSettings" => {
+            return pro::inputs(engine, kind, data)
+        }
+        "GetSceneItemList" | "GetSceneItemEnabled" | "SetSceneItemEnabled" => {
+            return pro::items(engine, kind, data)
         }
         "GetStudioModeEnabled" => {
             return Ok(json!({"studioModeEnabled":engine.get_studio_mode().enabled}))
         }
         "SetStudioModeEnabled" => {
             engine.set_studio_mode(boolean(data, "studioModeEnabled")?);
-        }
-        "TriggerStudioModeTransition" => {
-            if !engine.get_studio_mode().enabled {
-                return Err(506u16.into());
-            }
-            engine.transition_to_program(None, None);
-        }
-        "GetInputMute" | "SetInputMute" | "ToggleInputMute" => {
-            let matches = target(data, "inputUuid", "inputName")?;
-            let source = engine
-                .get_audio_state()
-                .into_iter()
-                .find(|s| matches(&s.id, &s.name))
-                .ok_or(600u16)?;
-            if kind == "SetInputMute" {
-                engine.set_audio_source_muted(&source.id, Some(boolean(data, "inputMuted")?))?;
-            } else {
-                let muted = if kind == "GetInputMute" {
-                    source.muted
-                } else {
-                    engine.set_audio_source_muted(&source.id, None)?
-                };
-                return Ok(json!({"inputMuted":muted}));
-            }
         }
         "GetRecordStatus" | "GetStreamStatus" => {
             return Ok(output_status(engine, kind == "GetRecordStatus"))
