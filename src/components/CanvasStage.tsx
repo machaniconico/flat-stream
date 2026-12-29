@@ -5,6 +5,8 @@ import { composeProgram, drawOverlaysOnRendered, viewTransform } from "../lib/co
 import { cropByDrag, hitTest, resizeRect, visibleRect, visibleRectToFullRect, type DragMode } from "../lib/interaction";
 import { decodePreviewRaw } from "../lib/previewRaw";
 import {
+  QUICK_FADE,
+  studioStatus,
   isPrivacyLayer,
   needsNonAsciiGlyphs,
   resolveOverlays,
@@ -688,12 +690,24 @@ export function CanvasStage() {
   const take = useStudio((s) => s.programTransition);
   const busy = useStudio((s) => s.pending.studio || s.pending.project);
   const send = useStudio((s) => s.transitionToProgram);
+  const swap = useStudio((s) => s.swapAfterTransition);
+  const setSwap = useStudio((s) => s.setSwapAfterTransition);
+  const mode = useStudio((s) => s.studioMode);
+  const status = useMemo(() => studioStatus(slide, mode), [slide, mode]);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const [stripHeight, setStripHeight] = useState(104);
   const stacked = studio && size.width < 640;
   const vertical = viewMode === "portrait";
   const spec = project.dual_canvas[vertical ? "portrait" : "landscape"];
   const aspect = spec.width / spec.height;
-  const paneWidth = stacked ? size.width - 4 : (size.width - 112 - GAP * 2) / 2;
-  const stripHeight = size.width < 315 ? 76 : 48;
+  const paneWidth = stacked ? size.width - 4 : (size.width - 144 - GAP * 2) / 2;
+  useEffect(() => {
+    const strip = stripRef.current;
+    if (!stacked || !strip || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => setStripHeight(strip.offsetHeight));
+    observer.observe(strip);
+    return () => observer.disconnect();
+  }, [stacked]);
   const paneHeight = stacked ? (size.height - stripHeight - GAP * 2) / 2 : size.height;
   const height = Math.max(1, Math.floor(Math.min(paneHeight - CAPTION, paneWidth / aspect)));
   const dimensions = { vertical, height, width: Math.round(height * aspect) };
@@ -735,39 +749,58 @@ export function CanvasStage() {
 
   const fps = surface.native ? surface.fps : backend === "tauri" ? preview.fps : browserFps;
   return (
-    <section aria-label="キャンバス" className="flex min-h-0 flex-1 flex-col">
+    <section aria-label="キャンバス" className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         ref={stageRef}
         className={`m-3 flex flex-1 items-center justify-center ${stacked
           ? "min-h-80 flex-col max-[1023px]:min-h-[440px]"
-          : "min-h-56"} ${studio ? "overflow-auto" : "overflow-hidden"}`}
+          : studio ? "min-h-64" : "min-h-56"} ${studio ? "overflow-auto" : "overflow-hidden"}`}
         style={{ gap: GAP }}
       >
         {studio ? (
           <>
             <CanvasView native={surface.native} pane="PREVIEW" {...dimensions} images={images} onFps={setBrowserFps} />
             <div
+              ref={stripRef}
               role="group"
               aria-label="番組出力の切り替え"
-              className={`flex shrink-0 items-center gap-2 ${stacked ? "flex-wrap justify-center" : "w-28 flex-col"}`}
+              className={`flex shrink-0 items-center justify-center gap-2 ${stacked ? "w-full flex-wrap" : "w-36 flex-col"}`}
             >
               <button
                 type="button"
-                className="btn btn-primary min-h-11 min-w-24"
+                className="btn btn-primary min-h-11 min-w-20 self-stretch"
                 disabled={!slide || busy}
-                onClick={() => void send()}
+                onClick={() => void send({ swap })}
               >
                 <ArrowRightLeft size={16} aria-hidden="true" />送出
               </button>
               <button
                 type="button"
-                className="btn min-h-11 min-w-24"
+                className="btn min-h-11 self-stretch"
                 disabled={!slide || busy}
-                onClick={() => void send({ duration_ms: 0 })}
+                onClick={() => void send({ duration_ms: 0, swap })}
               >
                 カット <span className="num text-xs text-muted">0ms</span>
               </button>
-              <span role="status" className="num text-xs text-muted">
+              <button
+                type="button"
+                className="btn min-h-11 self-stretch"
+                disabled={!slide || busy}
+                onClick={() => void send({ ...QUICK_FADE, swap })}
+              >
+                フェード <span className="num text-xs text-muted">300ms</span>
+              </button>
+              <label className="flex min-h-11 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs">
+                <input type="checkbox" checked={swap} onChange={(event) => setSwap(event.currentTarget.checked)} />
+                送出後に入れ替え
+              </label>
+              {status && (
+                <span role="status" aria-live="polite"
+                  className={`whitespace-nowrap rounded-full border border-line px-2 py-0.5 text-xs ${status === "未送出の変更あり" ? "text-warn" : "text-ink"}`}>
+                  {status}
+                </span>
+              )}
+              <span role="status" className="num whitespace-nowrap text-xs text-muted">
                 {take ? "送出中 " : ""}{take?.timing.duration_ms ?? slide?.transition.duration_ms ?? 0}ms
               </span>
             </div>

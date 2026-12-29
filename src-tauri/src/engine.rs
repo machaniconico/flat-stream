@@ -272,6 +272,7 @@ pub(crate) struct StudioState {
     studio_mode: bool,
     program_slide: Option<Slide>,
     program_transition: Option<Transition>,
+    pending_swap: Option<String>,
     preview_media: HashMap<String, MediaInput>,
     renderer: CompositorRenderer,
     capture_devices: CaptureDevices,
@@ -429,6 +430,7 @@ impl StudioEngine {
             studio_mode: false,
             program_slide: None,
             program_transition: None,
+            pending_swap: None,
             preview_media: HashMap::new(),
             renderer: CompositorRenderer::software(),
             capture_devices,
@@ -495,10 +497,9 @@ impl StudioEngine {
 
     pub fn get_studio_mode(&self) -> StudioModeState {
         let mut scene = lock(&self.scene);
-        StudioModeState {
-            selected_slide_id: scene.selected.clone(),
-            ..scene.mode_state()
-        }
+        let mut state = scene.mode_state();
+        state.selected_slide_id = scene.selected.clone();
+        state
     }
 
     pub fn set_studio_mode(&self, enabled: bool) -> StudioModeState {
@@ -514,18 +515,31 @@ impl StudioEngine {
                 None
             };
             scene.program_transition = None;
+            scene.pending_swap = None;
             scene.preview_media.clear();
             if !enabled {
                 scene.prune_media();
             }
         }
-        scene.mode_state()
+        let mut state = scene.mode_state();
+        state.selected_slide_id = scene.selected.clone();
+        state
     }
 
     pub fn transition_to_program(
         &self,
         duration_ms: Option<u32>,
         easing: Option<Easing>,
+    ) -> StudioModeState {
+        self.transition_to_program_with_options(duration_ms, easing, None, false)
+    }
+
+    pub fn transition_to_program_with_options(
+        &self,
+        duration_ms: Option<u32>,
+        easing: Option<Easing>,
+        kind: Option<TransitionKind>,
+        swap: bool,
     ) -> StudioModeState {
         let mut scene = lock(&self.scene);
         if !scene.studio_mode {
@@ -539,7 +553,9 @@ impl StudioEngine {
             timing.duration_ms = u64::from(ms);
         }
         timing.easing = easing.unwrap_or(timing.easing);
+        timing.kind = kind.unwrap_or(timing.kind);
         timing.sanitize();
+        scene.pending_swap = None;
         // A second take starts at the frame currently on air.
         scene.program_transition = (!timing.is_instant() && scene.program_slide.is_some())
             .then(|| Transition {
@@ -552,6 +568,11 @@ impl StudioEngine {
             });
         if scene.program_slide.as_ref().is_some_and(|s| s.id != target.id) {
             scene.note_scene_switch();
+        }
+        if swap {
+            scene.pending_swap = scene.program_slide.as_ref()
+                .filter(|slide| slide.id != target.id)
+                .map(|slide| slide.id.clone());
         }
         scene.program_slide = Some(target);
         scene.mode_state()
@@ -593,6 +614,7 @@ impl StudioEngine {
             .slide(slide_id)
             .cloned()
             .ok_or_else(|| missing("slide", slide_id))?;
+        scene.pending_swap = None;
         if scene.selected.as_deref() != Some(slide_id) {
             let from = scene.sample_slide().0;
             scene.transition = (scene.selected.is_some() && !target.transition.is_instant())
@@ -614,6 +636,11 @@ impl StudioEngine {
             }
         }
         Ok(target)
+    }
+
+    pub fn rename_slide(&self, slide_id: &str, name: String) -> StudioResult<()> {
+        lock(&self.scene).slide_mut(slide_id)?.name = name;
+        Ok(())
     }
 
     /// Replace only the editable slides, preserving the program snapshot and audio pipeline.
@@ -658,6 +685,9 @@ impl StudioEngine {
             .position(|s| s.id == slide_id)
             .ok_or_else(|| missing("slide", slide_id))?;
         scene.project.slides.remove(index);
+        if scene.pending_swap.as_deref() == Some(slide_id) {
+            scene.pending_swap = None;
+        }
         scene.prune_media();
         if scene.selected.as_deref() == Some(slide_id) {
             let replacement =
@@ -1242,6 +1272,7 @@ impl StudioState {
         self.transition = None;
         self.program_slide = project.slides.first().filter(|_| self.studio_mode).cloned();
         self.program_transition = None;
+        self.pending_swap = None;
         self.preview_media.clear();
         self.media_sources.clear();
         self.guest_frames.clear();
@@ -1391,7 +1422,7 @@ impl StudioState {
         }
         StudioModeState {
             enabled: self.studio_mode,
-            selected_slide_id: None,
+            selected_slide_id: self.finish_swap(),
             program_slide_id: self.program_slide.as_ref().map(|s| s.id.clone()).unwrap_or_default(),
             program_slide: self.program_slide.clone(),
             transitioning: self.program_transition.is_some(),
@@ -1399,7 +1430,21 @@ impl StudioState {
     }
 
     fn sample_program(&mut self) -> (Slide, bool) {
-        Self::sample(self.program_slide.as_ref(), &mut self.program_transition)
+        let sample = Self::sample(self.program_slide.as_ref(), &mut self.program_transition);
+        self.finish_swap();
+        sample
+    }
+
+    fn finish_swap(&mut self) -> Option<String> {
+        if self.program_transition.is_some() {
+            return None;
+        }
+        let id = self.pending_swap.take()?;
+        self.project.slide(&id)?;
+        self.select_for_output(Some(id.clone()));
+        self.transition = None;
+        self.prune_media();
+        Some(id)
     }
 
     fn sample_slide(&mut self) -> (Slide, bool) {
@@ -1846,6 +1891,7 @@ impl StudioState {
         if !self.studio_mode && self.selected != selected {
             self.note_scene_switch();
         }
+        self.pending_swap = None;
         self.selected = selected;
     }
 

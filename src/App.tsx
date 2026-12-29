@@ -12,6 +12,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TopBar } from "./components/TopBar";
 import { actions, DEFAULT_HOTKEYS, formatEventCombo, isEditableTarget, loadHotkeys } from "./lib/hotkeys";
 import { clipPath, CLIP_FPS, nextClipFrame } from "./lib/clipBuffer";
+import { QUICK_FADE } from "./lib/scene";
 import { composeProgram } from "./lib/compositor";
 import { programSlide, isCapturing, isOnAir, needsLivePolling, useStudio } from "./store/studio";
 
@@ -133,8 +134,9 @@ function handleHotkey(event: KeyboardEvent) {
       if (s.output?.highlightSeconds && !s.pending.exporting) void s.exportClip(false, null, clipPath(false));
       break;
     case "toggle_studio_mode": void s.toggleStudioMode(); break;
-    case "studio_transition": void s.transitionToProgram(); break;
-    case "studio_cut": void s.transitionToProgram({ duration_ms: 0 }); break;
+    case "studio_transition": void s.transitionToProgram({ swap: s.swapAfterTransition }); break;
+    case "studio_fade": void s.transitionToProgram({ ...QUICK_FADE, swap: s.swapAfterTransition }); break;
+    case "studio_cut": void s.transitionToProgram({ duration_ms: 0, swap: s.swapAfterTransition }); break;
     case "toggle_mic_mute": {
       const mic = s.project.audio_sources.find((source) => source.kind === "microphone");
       if (mic) s.patchAudio(mic.id, { muted: !mic.muted });

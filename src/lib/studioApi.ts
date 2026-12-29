@@ -17,6 +17,7 @@ import type {
   DirectorConfig,
   DualCanvasConfig,
   Easing,
+  TransitionKind,
   StudioModeState,
   DigestExportResult,
   ExportInfo,
@@ -109,7 +110,7 @@ export interface StudioApi {
   updateDirector?(config: DirectorConfig): Promise<void>;
   getStudioMode(): Promise<StudioModeState>;
   setStudioMode(enabled: boolean): Promise<StudioModeState>;
-  transitionToProgram(durationMs?: number, easing?: Easing): Promise<StudioModeState>;
+  transitionToProgram(durationMs?: number, easing?: Easing, kind?: TransitionKind, swap?: boolean): Promise<StudioModeState>;
   getProject(): Promise<Project>;
   applyPreset(preset: PresetKind): Promise<Project>;
   exportProjectJson(): Promise<string>;
@@ -122,6 +123,7 @@ export interface StudioApi {
   removeStudioMacro(macroId: string): Promise<Project>;
   runStudioMacro(macroId: string): Promise<number>;
   selectSlide(slideId: string): Promise<Slide>;
+  renameSlide(slideId: string, name: string): Promise<void>;
   replaceSlides(slides: Slide[], slideId: string): Promise<void>;
   addSlide(slide: Slide): Promise<Slide>;
   deleteSlide(slideId: string): Promise<void>;
@@ -233,8 +235,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     setGuestFrame: (roomId, jpeg) => invoke("set_guest_frame", { roomId, jpeg }),
     getStudioMode: () => invoke("get_studio_mode"),
     setStudioMode: (enabled) => invoke("set_studio_mode", { enabled }),
-    transitionToProgram: (durationMs, easing) =>
-      invoke("transition_to_program", { durationMs, easing }),
+    transitionToProgram: (durationMs, easing, kind, swap) =>
+      invoke("transition_to_program", { durationMs, easing, kind, swap }),
     getProject: () => invoke("get_project"),
     applyPreset: (preset) => invoke("apply_preset", { preset }),
     exportProjectJson: () => invoke("export_project_json"),
@@ -247,6 +249,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     removeStudioMacro: (macroId) => invoke("remove_studio_macro", { macroId }),
     runStudioMacro: (macroId) => invoke("run_studio_macro", { macroId }),
     selectSlide: (slideId) => invoke("select_slide", { slideId }),
+    renameSlide: (slideId, name) => invoke("rename_slide", { slideId, name }),
     replaceSlides: (slides, slideId) => invoke("replace_slides", { slides, slideId }),
     addSlide: (slide) => invoke("add_slide", { slide }),
     deleteSlide: (slideId) => invoke("delete_slide", { slideId }),

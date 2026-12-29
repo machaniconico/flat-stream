@@ -974,3 +974,122 @@ fn guest_frame_storage_is_bounded() {
     assert_eq!(scene.guest_frames.len(), 4);
     assert!(!scene.guest_frames.contains_key("a"));
 }
+
+fn studio_pair() -> StudioEngine {
+    let engine = StudioEngine::new();
+    let mut a = Slide::new("a", "A");
+    a.background = "#ff0000".into();
+    let mut b = Slide::new("b", "B");
+    b.background = "#0000ff".into();
+    b.transition.kind = TransitionKind::Cut;
+    engine
+        .replace_slides(vec![a, b, Slide::new("c", "C")], "a")
+        .unwrap();
+    engine.set_studio_mode(true);
+    engine.select_slide("b").unwrap();
+    engine
+}
+
+fn take_fade(engine: &StudioEngine) {
+    let state = engine.transition_to_program_with_options(
+        Some(300),
+        Some(Easing::Linear),
+        Some(TransitionKind::Fade),
+        true,
+    );
+    assert!(state.transitioning);
+    assert_eq!(
+        state.program_slide.unwrap().transition.kind,
+        TransitionKind::Cut
+    );
+    assert_eq!(engine.selected_slide_id().as_deref(), Some("b"));
+}
+
+#[test]
+fn renaming_preview_preserves_the_swap_and_program_snapshot() {
+    let engine = studio_pair();
+    take_fade(&engine);
+    engine.rename_slide("b", "Renamed".into()).unwrap();
+    lock(&engine.scene).program_transition.as_mut().unwrap().started =
+        Instant::now() - std::time::Duration::from_millis(300);
+    let mode = engine.get_studio_mode();
+    assert_eq!(mode.selected_slide_id.as_deref(), Some("a"));
+    assert_eq!(mode.program_slide.unwrap().name, "B");
+    assert_eq!(engine.get_project().slide("b").unwrap().name, "Renamed");
+}
+
+#[test]
+fn fade_swaps_after_program_sampling_and_cut_swaps_immediately() {
+    let engine = studio_pair();
+    take_fade(&engine);
+    {
+        let mut scene = lock(&engine.scene);
+        let mut sample = |ms| {
+            scene.program_transition.as_mut().unwrap().started =
+                Instant::now() - std::time::Duration::from_millis(ms);
+            scene.render_program((8, 4)).unwrap().0.pixel(0, 0).unwrap()
+        };
+        let [r, g, b, a] = sample(150);
+        assert!((115..=140).contains(&r) && (115..=140).contains(&b));
+        assert_eq!((g, a), (0, 255));
+        assert_eq!(sample(300), [0, 0, 255, 255]);
+        assert!(scene.transition.is_none());
+    }
+    assert_eq!(
+        engine.get_studio_mode().selected_slide_id.as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        engine.get_project().slide("b").unwrap().transition.kind,
+        TransitionKind::Cut
+    );
+    let cut = engine.transition_to_program_with_options(Some(0), None, None, true);
+    assert_eq!(cut.selected_slide_id.as_deref(), Some("b"));
+    assert_eq!(cut.program_slide_id, "a");
+    engine.select_slide("a").unwrap();
+    assert!(engine
+        .transition_to_program_with_options(Some(0), None, None, true)
+        .selected_slide_id
+        .is_none());
+}
+
+#[test]
+fn swap_respects_live_selection_and_committed_program() {
+    for action in ["complete", "delete", "select", "take", "exit", "replace"] {
+        let engine = studio_pair();
+        take_fade(&engine);
+        let expected = match action {
+            "delete" => {
+                engine.delete_slide("a").unwrap();
+                "b"
+            }
+            "select" => {
+                engine.select_slide("c").unwrap();
+                "c"
+            }
+            "take" => {
+                engine.transition_to_program_with_options(Some(0), None, None, true);
+                "b"
+            }
+            "exit" => {
+                engine.set_studio_mode(false);
+                "b"
+            }
+            "replace" => {
+                let mut project = engine.get_project();
+                project.slides.rotate_right(1);
+                engine.replace_project(project).unwrap();
+                "c"
+            }
+            _ => "a",
+        };
+        if let Some(t) = &mut lock(&engine.scene).program_transition {
+            t.started -= std::time::Duration::from_secs(1);
+        }
+        assert_eq!(
+            engine.get_studio_mode().selected_slide_id.as_deref(),
+            Some(expected),
+            "{action}"
+        );
+    }
+}

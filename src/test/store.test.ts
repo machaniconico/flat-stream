@@ -21,6 +21,8 @@ import {
   privacyPriority,
   resolveOverlays,
   sampleTransition,
+  studioStatus,
+  QUICK_FADE,
   sanitizeTransform,
   sortByZ,
 } from "../lib/scene";
@@ -2183,4 +2185,679 @@ it("samples Program independently and keeps coalesced edits on their side of the
   expect(programSlide(state())!.slide).toEqual(state().project.slides[0]);
   await state().toggleStudioMode();
   expect(programSlide(state())).toEqual(displaySlide(state()));
+});
+
+it("compares frozen saved content independently of names, progress and serialization defaults", async () => {
+  await useGameStream();
+  await state().toggleStudioMode();
+  const mode = state().studioMode;
+  const saved = mode.programSlide!;
+  const layer = saved.layers[0]!;
+  const preview = structuredClone(saved);
+  preview.name = "Renamed";
+  preview.transition.kind = "magic_move";
+  preview.transition.fade_color = [0, 0, 0];
+  preview.layers[0] = { ...layer, filters: [], transform: Object.fromEntries(
+    Object.entries(layer.transform).reverse(),
+  ) as typeof layer.transform };
+  Object.freeze(preview.layers);
+  Object.freeze(preview.transition);
+  Object.freeze(preview);
+  Object.freeze(saved);
+  expect(studioStatus(preview, { ...mode, transitioning: true })).toBe("同期済み");
+  expect(studioStatus({ ...preview, id: "other" }, mode)).toBe("別シーン選択中");
+  for (const patch of [
+    { background: "#abcdef" },
+    { layers: [...preview.layers].reverse() },
+    { layers: [{ ...layer, transform: { ...layer.transform, x: layer.transform.x + 1 } }, ...preview.layers.slice(1)] },
+    { transition: { ...preview.transition, duration_ms: 1234 } },
+    { transition: { ...preview.transition, kind: "cut" as const } },
+    { transition: { ...preview.transition, fade_color: [1, 2, 3] as [number, number, number] } },
+  ]) {
+    expect(studioStatus({ ...preview, ...patch }, mode)).toBe("未送出の変更あり");
+  }
+  expect(studioStatus(null, mode)).toBeNull();
+  expect(studioStatus(preview, { ...mode, enabled: false })).toBeNull();
+  expect(studioStatus(preview, { ...mode, programSlide: null })).toBeNull();
+});
+
+it("samples the one-shot Fade across queued edits and reconciles the completed swap", async () => {
+  vi.useFakeTimers();
+  try {
+    const [a, b] = state().project.slides;
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    state().updateTransition({ kind: "cut", easing: "linear", duration_ms: 900 });
+    const take = state().transitionToProgram({ ...QUICK_FADE, swap: true });
+    state().updateTransition({ duration_ms: 700 });
+    await take;
+    await flushWrites();
+    const { startedAt, timing } = state().programTransition!;
+    expect(timing).toMatchObject({ ...QUICK_FADE, easing: "linear" });
+    expect(programSlide(state(), startedAt + 150)).toMatchObject({ blend: { progress: 0.5 } });
+    expect(state().studioMode.programSlide!.transition).toMatchObject({ kind: "cut", duration_ms: 900 });
+    expect((await engine()).slides[1]!.transition.duration_ms).toBe(700);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(state().currentSlideId).toBe(b!.id);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushWrites();
+    expect(state()).toMatchObject({ currentSlideId: a!.id, selectedLayerId: null, transition: null, programTransition: null });
+    await state().transitionToProgram({ duration_ms: 0, swap: true });
+    expect(state().currentSlideId).toBe(b!.id);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(["instant", "animated", "replace", "supersede"])("ignores stale swap selection after %s", async scenario => {
+  vi.useFakeTimers();
+  try {
+    const [, b, c] = state().project.slides;
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    const gate = deferred<void>();
+    const entered = deferred<void>();
+    const delay = async <T,>(value: T) => {
+      entered.resolve();
+      await gate.promise;
+      return value;
+    };
+    if (scenario === "instant") {
+      const original = api.transitionToProgram;
+      vi.spyOn(api, "transitionToProgram").mockImplementationOnce(async (...args) => delay(await original(...args)));
+    } else if (scenario === "animated") {
+      const original = api.getStudioMode;
+      vi.spyOn(api, "getStudioMode").mockImplementationOnce(async () => delay(await original()));
+    }
+    const take = state().transitionToProgram({ duration_ms: scenario === "instant" ? 0 : 300, kind: "fade", swap: true });
+    if (scenario !== "instant") await take;
+    if (scenario === "replace") {
+      await state().applyPreset("talk_camera");
+    } else if (scenario === "supersede") {
+      await state().transitionToProgram({ duration_ms: 0 });
+    } else {
+      if (scenario === "animated") await vi.advanceTimersByTimeAsync(300);
+      await entered.promise;
+      const select = state().selectSlide(c!.id);
+      gate.resolve();
+      await Promise.all([take, select]);
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    await flushWrites();
+    const expected = scenario === "replace" ? state().project.slides[0] : scenario === "supersede" ? b : c;
+    expect(state().currentSlideId).toBe(expected!.id);
+    expect(state().studioMode.programSlideId).toBe(scenario === "replace" ? expected!.id : b!.id);
+    expect(state().programTransition).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+describe("Studio swap completion", () => {
+  async function startFade(preview = state().project.slides[1]!.id) {
+    const previous = state().project.slides[0]!.id;
+    await state().toggleStudioMode();
+    await state().selectSlide(preview);
+    await state().transitionToProgram({ ...QUICK_FADE, swap: true });
+    return { previous, preview };
+  }
+
+  async function delaySwapResponse(gate: ReturnType<typeof deferred<void>>, previous: string, preview: string) {
+    const read = api.getStudioMode;
+    const entered = deferred<void>();
+    vi.spyOn(api, "getStudioMode").mockImplementationOnce(async () => {
+      const mode = await read();
+      entered.resolve();
+      await gate.promise;
+      return mode;
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    await entered.promise;
+    expect(await read()).toMatchObject({ selectedSlideId: previous, programSlideId: preview, transitioning: false });
+    expect(state().currentSlideId).toBe(preview);
+  }
+
+  it.each([false, true])("keeps Cut ahead of a later selection during a Fade swap (failed undo: %s)", async (undoFails) => {
+    vi.useFakeTimers();
+    try {
+      const [a, , c] = state().project.slides;
+      if (undoFails) await state().renameSlide(a!.id, "Renamed");
+      const { preview } = await startFade();
+      const next = c!.id;
+      const replace = vi.spyOn(api, "replaceSlides");
+      if (undoFails) replace.mockRejectedValueOnce(new Error("Undo failed"));
+
+      const undo = undoFails ? state().undo() : undefined;
+      await Promise.all([state().transitionToProgram({ duration_ms: 0 }), state().selectSlide(next)]);
+      await undo;
+
+      if (undoFails) expect(replace).toHaveBeenCalledWith(expect.any(Array), a!.id);
+      expect(state()).toMatchObject({ currentSlideId: next, studioMode: { programSlideId: preview } });
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: next, programSlideId: preview });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a queued Preview selection through a wait-only macro after a Cut swap", async () => {
+    const [a, b, c] = state().project.slides;
+    const waitId = "preview-wait";
+    await state().upsertStudioMacro({ id: waitId, name: "Wait", steps: [{ type: "delay", ms: 10 }] });
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    expect(state().studioMode.programSlideId).toBe(a!.id);
+
+    await Promise.all([
+      state().transitionToProgram({ duration_ms: 0, swap: true }),
+      state().runStudioMacro(waitId),
+      state().selectSlide(c!.id),
+    ]);
+
+    expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id, programSlideId: b!.id });
+    expect(state().currentSlideId).toBe(c!.id);
+
+    await state().transitionToProgram({ duration_ms: 0 });
+    expect(state().studioMode.programSlideId).toBe(c!.id);
+    expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id, programSlideId: c!.id });
+  });
+
+  it("runs and syncs a slide-switch macro when its initial Studio Mode read fails", async () => {
+    const [, b, c] = state().project.slides;
+    const macroId = "preview-next";
+    await state().upsertStudioMacro({
+      id: macroId,
+      name: "Select next Preview",
+      steps: [{ type: "switch_slide", slide_id: c!.id }],
+    });
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    vi.spyOn(api, "getStudioMode").mockRejectedValueOnce(new Error("Studio Mode unavailable"));
+
+    expect(await state().runStudioMacro(macroId)).toBe(1);
+    expect(state().currentSlideId).toBe(c!.id);
+    expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id });
+  });
+
+  it("settles a 300 ms Fade swap while a 1200 ms wait-only macro is still running", async () => {
+    vi.useFakeTimers();
+    try {
+      const macroId = "long-preview-wait";
+      await state().upsertStudioMacro({ id: macroId, name: "Wait", steps: [{ type: "delay", ms: 1200 }] });
+      const { previous, preview } = await startFade();
+      expect(state()).toMatchObject({ currentSlideId: preview, studioMode: { transitioning: true } });
+
+      const macro = state().runStudioMacro(macroId);
+      try {
+        await vi.advanceTimersByTimeAsync(800);
+        expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, transitioning: false });
+        expect(state()).toMatchObject({ currentSlideId: previous, studioMode: { transitioning: false } });
+      } finally {
+        await vi.advanceTimersByTimeAsync(400);
+        await macro;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("settles a Fade swap when it finishes during a wait-only macro's initial Studio Mode read", async () => {
+    vi.useFakeTimers();
+    try {
+      const macroId = "long-preview-wait";
+      await state().upsertStudioMacro({ id: macroId, name: "Wait", steps: [{ type: "delay", ms: 1200 }] });
+      const { previous, preview } = await startFade();
+      expect(state()).toMatchObject({ currentSlideId: preview, studioMode: { transitioning: true } });
+
+      await vi.advanceTimersByTimeAsync(285);
+      const read = api.getStudioMode;
+      vi.spyOn(api, "getStudioMode").mockImplementationOnce(async () => {
+        const mode = await read();
+        await new Promise<void>(resolve => setTimeout(resolve, 40));
+        return mode;
+      });
+      const macro = state().runStudioMacro(macroId);
+      try {
+        await vi.advanceTimersByTimeAsync(800 - 285);
+        expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, transitioning: false });
+        expect(state()).toMatchObject({ currentSlideId: previous, studioMode: { transitioning: false } });
+      } finally {
+        await vi.advanceTimersByTimeAsync(285 + 40 + 1200 - 800);
+        await macro;
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a queued Preview selection through a 400 ms wait macro during a 300 ms Fade swap", async () => {
+    vi.useFakeTimers();
+    try {
+      const [a, b, c] = state().project.slides;
+      const macroId = "preview-wait";
+      await state().upsertStudioMacro({ id: macroId, name: "Wait", steps: [{ type: "delay", ms: 400 }] });
+      await state().toggleStudioMode();
+      await state().selectSlide(b!.id);
+
+      const operations = Promise.all([
+        state().transitionToProgram({ kind: "fade", duration_ms: 300, swap: true }),
+        state().runStudioMacro(macroId),
+        state().selectSlide(c!.id),
+      ]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: a!.id, programSlideId: b!.id });
+      await vi.advanceTimersByTimeAsync(100);
+      await operations;
+
+      expect(state().currentSlideId).toBe(c!.id);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id, programSlideId: b!.id });
+
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().studioMode.programSlideId).toBe(c!.id);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id, programSlideId: c!.id });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a queued Preview selection ahead of a slide-switch macro refresh", async () => {
+    const [a, b, c] = state().project.slides;
+    const macroId = "preview-next";
+    await state().upsertStudioMacro({
+      id: macroId,
+      name: "Select next Preview",
+      steps: [{ type: "switch_slide", slide_id: b!.id }],
+    });
+    expect(state().currentSlideId).toBe(a!.id);
+
+    const [steps] = await Promise.all([state().runStudioMacro(macroId), state().selectSlide(c!.id)]);
+
+    expect(steps).toBe(1);
+    expect(state().currentSlideId).toBe(c!.id);
+    expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: c!.id });
+  });
+
+  it("keeps the macro-selected Preview through a wait-only macro between Cuts during a Fade swap", async () => {
+    vi.useFakeTimers();
+    try {
+      const next = state().project.slides[2]!.id;
+      const macroId = "preview-next";
+      await state().upsertStudioMacro({
+        id: macroId,
+        name: "Select next Preview",
+        steps: [{ type: "switch_slide", slide_id: next }],
+      });
+      const waitId = "preview-wait";
+      await state().upsertStudioMacro({
+        id: waitId,
+        name: "Wait",
+        steps: [{ type: "delay", ms: 10 }],
+      });
+      const { preview } = await startFade();
+      expect(state().studioMode.transitioning).toBe(true);
+
+      await Promise.all([state().runStudioMacro(macroId), state().transitionToProgram({ duration_ms: 0 })]);
+      expect(state()).toMatchObject({ currentSlideId: next, studioMode: { programSlideId: preview } });
+      const afterFirstCut = await api.getStudioMode();
+
+      const wait = state().runStudioMacro(waitId);
+      await vi.advanceTimersByTimeAsync(10);
+      await wait;
+      expect(state().currentSlideId).toBe(next);
+      expect(afterFirstCut).toMatchObject({ selectedSlideId: next, programSlideId: preview });
+
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state()).toMatchObject({ currentSlideId: next, studioMode: { programSlideId: next } });
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: next, programSlideId: next });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("shows the engine's selected slide when leaving Studio Mode during a delayed swap response", async () => {
+    vi.useFakeTimers();
+    const gate = deferred<void>();
+    try {
+      const { previous, preview } = await startFade();
+      await state().addLayer("text");
+      expect(state().selectedLayerId).not.toBeNull();
+      await delaySwapResponse(gate, previous, preview);
+
+      const exit = state().toggleStudioMode();
+      gate.resolve();
+      await exit;
+
+      expect(await api.getStudioMode()).toMatchObject({ enabled: false, selectedSlideId: previous });
+      expect(state().studioMode.enabled).toBe(false);
+      expect(state()).toMatchObject({ currentSlideId: previous, selectedLayerId: null, transition: null, programTransition: null });
+      expect(programSlide(state())?.slide.id).toBe(previous);
+    } finally {
+      gate.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles a completed swap when leaving Studio Mode fails before it applies", async () => {
+    vi.useFakeTimers();
+    const swapResponse = deferred<void>();
+    const exitResponse = deferred<void>();
+    const exitEntered = deferred<void>();
+    try {
+      const { previous, preview } = await startFade();
+      await delaySwapResponse(swapResponse, previous, preview);
+      const setMode = vi.spyOn(api, "setStudioMode").mockImplementationOnce(async () => {
+        exitEntered.resolve();
+        await exitResponse.promise;
+        throw new Error("Studio Mode exit failed");
+      });
+
+      const exit = state().toggleStudioMode();
+      swapResponse.resolve();
+      await exitEntered.promise;
+      expect(setMode).toHaveBeenCalledWith(false);
+      expect(state().currentSlideId).toBe(preview);
+      exitResponse.resolve();
+      await exit;
+
+      const mode = await api.getStudioMode();
+      expect(mode).toMatchObject({ enabled: true, selectedSlideId: previous, programSlideId: preview });
+      const displayedPreview = state().currentSlideId;
+      const displayedMode = state().studioMode;
+      await state().transitionToProgram({ duration_ms: 0 });
+
+      expect((await api.getStudioMode()).programSlideId).toBe(displayedPreview);
+      expect(displayedPreview).toBe(previous);
+      expect(displayedMode).toEqual(mode);
+    } finally {
+      swapResponse.resolve();
+      exitResponse.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles an in-flight Fade swap after leaving Studio Mode fails", async () => {
+    vi.useFakeTimers();
+    try {
+      const { previous, preview } = await startFade();
+      const setMode = vi.spyOn(api, "setStudioMode").mockRejectedValueOnce(new Error("Studio Mode exit failed"));
+
+      expect(state().studioMode.transitioning).toBe(true);
+      await state().toggleStudioMode();
+      expect(setMode).toHaveBeenCalledWith(false);
+      expect(state()).toMatchObject({ currentSlideId: preview, studioMode: { enabled: true, transitioning: true } });
+
+      await vi.advanceTimersByTimeAsync(350);
+      await flushWrites();
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, transitioning: false });
+      expect(state()).toMatchObject({ currentSlideId: previous, programTransition: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["reselecting Preview", "selecting another slide"])("reconciles an in-flight Fade swap after %s fails", async (selection) => {
+    vi.useFakeTimers();
+    try {
+      const { previous, preview } = await startFade();
+      const target = selection === "reselecting Preview" ? preview : state().project.slides[2]!.id;
+      const select = vi.spyOn(api, "selectSlide").mockRejectedValueOnce(new Error("Slide selection failed"));
+
+      expect(state().studioMode.transitioning).toBe(true);
+      await state().selectSlide(target);
+      expect(select).toHaveBeenCalledWith(target);
+
+      await vi.advanceTimersByTimeAsync(350);
+      await flushWrites();
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, programSlideId: preview, transitioning: false });
+      expect(state()).toMatchObject({ currentSlideId: previous, programTransition: null });
+
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().studioMode.programSlideId).toBe(previous);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, programSlideId: previous });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the displayed Preview for the next Cut when deleting the swapped-to slide", async () => {
+    vi.useFakeTimers();
+    const gate = deferred<void>();
+    try {
+      const [a, c, b] = state().project.slides;
+      const { previous, preview } = await startFade(b!.id);
+      await delaySwapResponse(gate, previous, preview);
+
+      const deletion = state().deleteSlide(a!.id);
+      gate.resolve();
+      await deletion;
+
+      expect((await engine()).slides.map(slide => slide.id)).toEqual([c!.id, preview]);
+      expect(state().currentSlideId).toBe(preview);
+      expect((await api.getStudioMode()).selectedSlideId).toBe(preview);
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().studioMode.programSlideId).toBe(preview);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: preview, programSlideId: preview });
+    } finally {
+      gate.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps selection aligned when deleting the swapped-to slide during Studio Mode exit", async () => {
+    vi.useFakeTimers();
+    const swapResponse = deferred<void>();
+    const exitResponse = deferred<void>();
+    const exitEntered = deferred<void>();
+    try {
+      const [a, c, b] = state().project.slides;
+      const { previous, preview } = await startFade(b!.id);
+      await delaySwapResponse(swapResponse, previous, preview);
+      const setMode = api.setStudioMode;
+      vi.spyOn(api, "setStudioMode").mockImplementationOnce(async enabled => {
+        const mode = await setMode(enabled);
+        exitEntered.resolve();
+        await exitResponse.promise;
+        return mode;
+      });
+
+      const exit = state().toggleStudioMode();
+      swapResponse.resolve();
+      await exitEntered.promise;
+      expect(await api.getStudioMode()).toMatchObject({ enabled: false, selectedSlideId: a!.id });
+      expect(state()).toMatchObject({ currentSlideId: b!.id, pending: { studio: true } });
+      const deletion = state().deleteSlide(a!.id);
+      exitResponse.resolve();
+      await Promise.all([exit, deletion]);
+
+      expect((await engine()).slides.map(slide => slide.id)).toEqual([c!.id, b!.id]);
+      expect(state().studioMode.enabled).toBe(false);
+      expect((await api.getStudioMode()).selectedSlideId).toBe(state().currentSlideId);
+    } finally {
+      swapResponse.resolve();
+      exitResponse.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("Cuts the displayed Preview while the engine's completed swap response is delayed", async () => {
+    vi.useFakeTimers();
+    const gate = deferred<void>();
+    try {
+      const { previous, preview } = await startFade();
+      const read = api.getStudioMode;
+      vi.spyOn(api, "getStudioMode").mockImplementationOnce(async () => {
+        const mode = await read();
+        await gate.promise;
+        return mode;
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect((await read()).selectedSlideId).toBe(previous);
+      expect(state().currentSlideId).toBe(preview);
+      const cut = state().transitionToProgram({ duration_ms: 0 });
+      gate.resolve();
+      await cut;
+      expect(state().currentSlideId).toBe(preview);
+      expect(state().studioMode.programSlideId).toBe(preview);
+      expect(await read()).toMatchObject({ selectedSlideId: preview, programSlideId: preview });
+    } finally {
+      gate.resolve();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reconciles a lost swap response before the next Cut", async () => {
+    vi.useFakeTimers();
+    try {
+      const { previous } = await startFade();
+      const read = api.getStudioMode;
+      vi.spyOn(api, "getStudioMode").mockImplementationOnce(async () => {
+        await read();
+        throw new Error("lost response");
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      expect((await read()).selectedSlideId).toBe(previous);
+      await vi.advanceTimersByTimeAsync(100);
+      await flushWrites();
+      expect(state().currentSlideId).toBe(previous);
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().studioMode.programSlideId).toBe(previous);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("reconciles the Fade swap after Cut's internal selection fails (recovery read fails: %s)", async (readFails) => {
+    vi.useFakeTimers();
+    try {
+      const { previous, preview } = await startFade();
+      const select = vi.spyOn(api, "selectSlide").mockRejectedValueOnce(new Error("Preview selection failed"));
+      const take = vi.spyOn(api, "transitionToProgram");
+      if (readFails) vi.spyOn(api, "getStudioMode").mockRejectedValueOnce(new Error("State read failed"));
+
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(select).toHaveBeenCalledWith(preview);
+      expect(take).not.toHaveBeenCalled();
+      expect(state()).toMatchObject({ currentSlideId: preview, studioMode: { transitioning: true } });
+
+      await vi.advanceTimersByTimeAsync(350);
+      await flushWrites();
+      const mode = await api.getStudioMode();
+      expect(mode).toMatchObject({ selectedSlideId: previous, programSlideId: preview, transitioning: false });
+      expect(state()).toMatchObject({ currentSlideId: mode.selectedSlideId, studioMode: mode, programTransition: null });
+
+      const displayedPreview = state().currentSlideId;
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().studioMode.programSlideId).toBe(displayedPreview);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: displayedPreview, programSlideId: displayedPreview });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["undo", "replay"])("reconciles an in-flight Fade swap after %s rejects", async (operation) => {
+    vi.useFakeTimers();
+    try {
+      const { previous, preview } = await startFade(state().project.slides[2]!.id);
+      const active = state().programTransition;
+      if (operation === "undo") {
+        await state().renameSlide(preview, "Renamed");
+        vi.spyOn(api, "replaceSlides").mockRejectedValueOnce(new Error("Undo failed"));
+        await state().undo();
+      } else {
+        vi.spyOn(api, "selectSlide").mockRejectedValueOnce(new Error("Replay selection failed"));
+        await state().replayTransition();
+      }
+      expect(state().programTransition).toBe(active);
+      expect(state().currentSlideId).toBe(preview);
+
+      await vi.advanceTimersByTimeAsync(350);
+      await flushWrites();
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, programSlideId: preview });
+      expect(state()).toMatchObject({ currentSlideId: previous, programTransition: null });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["undo", "redo", "replayTransition"] as const)("Cuts the recovered Preview when %s rejects during a Fade swap", async (operation) => {
+    vi.useFakeTimers();
+    try {
+      const [a, b] = state().project.slides;
+      if (operation !== "replayTransition") await state().renameSlide(a!.id, "Renamed");
+      if (operation === "redo") await state().undo();
+      const { preview } = await startFade(b!.id);
+      const failure = new Error("Selection write failed");
+      const replace = vi.spyOn(api, "replaceSlides");
+      const select = vi.spyOn(api, "selectSlide");
+      if (operation === "replayTransition") select.mockRejectedValueOnce(failure);
+      else replace.mockRejectedValueOnce(failure);
+
+      await Promise.all([state()[operation](), state().transitionToProgram({ duration_ms: 0 })]);
+      await vi.advanceTimersByTimeAsync(400);
+      await flushWrites();
+
+      if (operation === "replayTransition") expect(select).toHaveBeenNthCalledWith(1, a!.id);
+      else expect(replace).toHaveBeenCalledWith(expect.any(Array), a!.id);
+      expect(state()).toMatchObject({ currentSlideId: preview, programTransition: null });
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: preview, programSlideId: preview, transitioning: false });
+
+      await state().transitionToProgram({ duration_ms: 0 });
+      expect(state().currentSlideId).toBe(preview);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: preview, programSlideId: preview });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reasserts Preview before Cut when undo and its selection read both fail without a swap", async () => {
+    const [a, b] = state().project.slides;
+    await state().renameSlide(a!.id, "Renamed");
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    vi.spyOn(api, "replaceSlides").mockRejectedValueOnce(new Error("Undo failed"));
+    vi.spyOn(api, "getStudioMode").mockRejectedValueOnce(new Error("State read failed"));
+
+    await Promise.all([state().undo(), state().transitionToProgram({ duration_ms: 0 })]);
+
+    expect(state().currentSlideId).toBe(a!.id);
+    expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: a!.id, programSlideId: a!.id });
+  });
+
+  it("reconciles a lost Cut+swap command response before sending the next Cut", async () => {
+    const [a, b] = state().project.slides;
+    await state().toggleStudioMode();
+    await state().selectSlide(b!.id);
+    const take = api.transitionToProgram;
+    vi.spyOn(api, "transitionToProgram").mockImplementationOnce(async (...args) => {
+      await take(...args);
+      throw new Error("lost response");
+    });
+
+    await state().transitionToProgram({ duration_ms: 0, swap: true });
+
+    const mode = await api.getStudioMode();
+    expect(mode).toMatchObject({ enabled: true, selectedSlideId: a!.id, programSlideId: b!.id });
+    const displayedPreview = state().currentSlideId;
+    const displayedMode = state().studioMode;
+    await state().transitionToProgram({ duration_ms: 0 });
+
+    expect((await api.getStudioMode()).programSlideId).toBe(displayedPreview);
+    expect(displayedPreview).toBe(mode.selectedSlideId);
+    expect(displayedMode).toEqual(mode);
+  });
+
+  it("keeps a pending swap when renaming Preview", async () => {
+    vi.useFakeTimers();
+    try {
+      const { previous, preview } = await startFade();
+      await state().renameSlide(preview, "Renamed");
+      expect(state().currentSlideId).toBe(preview);
+      await vi.advanceTimersByTimeAsync(300);
+      await flushWrites();
+      expect(state().currentSlideId).toBe(previous);
+      expect(await api.getStudioMode()).toMatchObject({ selectedSlideId: previous, programSlideId: preview });
+      expect((await engine()).slides.find(s => s.id === preview)?.name).toBe("Renamed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

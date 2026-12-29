@@ -8,6 +8,7 @@ import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
 import { parseDirector, serializeProject } from "../lib/projectJson";
 import { defaultAudioSource, emptyProject } from "../lib/presets";
 import {
+  effectiveTiming,
   defaultTransform,
   defaultWidget,
   initialSubtitle,
@@ -35,7 +36,7 @@ import type {
   DirectorConfig,
   Keystroke,
   DualCanvasConfig,
-  Easing,
+  ProgramTakeOptions,
   StudioModeState,
   Layer,
   MagicMoveTransition,
@@ -90,9 +91,11 @@ export interface StudioState {
   project: Project;
   currentSlideId: string;
   studioMode: StudioModeState;
-  programTransition: { from: Slide; startedAt: number; timing: MagicMoveTransition } | null;
+  programTransition: { from: Slide; startedAt: number; timing: MagicMoveTransition; swap?: boolean } | null;
   toggleStudioMode(): Promise<void>;
-  transitionToProgram(opts?: { duration_ms?: number; easing?: Easing }): Promise<void>;
+  swapAfterTransition: boolean;
+  setSwapAfterTransition(value: boolean): void;
+  transitionToProgram(opts?: ProgramTakeOptions): Promise<void>;
   selectedLayerId: string | null;
   transition: { from: Slide; startedAt: number } | null;
   viewMode: ViewMode;
@@ -306,6 +309,7 @@ const initialData = () => ({
   project: emptyProject(),
   currentSlideId: "",
   studioMode: { enabled: false, programSlideId: "", programSlide: null, transitioning: false },
+  swapAfterTransition: false,
   programTransition: null,
   selectedLayerId: null,
   transition: null,
@@ -487,15 +491,19 @@ export const useStudio = create<StudioState>()((set, get) => {
     set({ canUndo: true, canRedo: false });
   };
 
-  const resync = async () => {
+  type SlideSelection = { sequence: number; previewId: string };
+
+  const resync = async (selection?: SlideSelection) => {
     try {
       const project = await api().getProject();
+      const validPreview = (id: string) => project.slides.some((slide) => slide.id === id)
+        ? id
+        : (project.slides[0]?.id ?? "");
+      if (selection) selection.previewId = validPreview(selection.previewId);
       clearHistory();
       set((s) => ({
         project,
-        currentSlideId: project.slides.some((x) => x.id === s.currentSlideId)
-          ? s.currentSlideId
-          : (project.slides[0]?.id ?? ""),
+        currentSlideId: validPreview(s.currentSlideId),
       }));
       void ensurePrivacyMonitor();
     } catch (error) {
@@ -503,12 +511,14 @@ export const useStudio = create<StudioState>()((set, get) => {
     }
   };
 
+  let selectionDirty: { epoch: number; canReconcileSelection?: () => boolean } | undefined;
+
   /**
    * 失敗時は通知してエンジンの状態に巻き戻す。
    * 積んだ時の世代を捕捉し、実行直前に世代が変わっていたら(間にプロジェクト切替が入った)エンジンへ送らない。
    * 完了後に世代が変わっていた場合も結果を捨てて undefined を返す(呼び出し側は状態反映・Undo 登録をしない)
    */
-  const write = <T>(label: string, task: () => Promise<T>): Promise<T | undefined> => {
+  const write = <T>(label: string, task: () => Promise<T>, selection?: SlideSelection): Promise<T | undefined> => {
     const epoch = projectEpoch;
     return enqueue(async () => {
       if (epoch !== projectEpoch) return undefined;
@@ -518,9 +528,11 @@ export const useStudio = create<StudioState>()((set, get) => {
       } catch (error) {
         // 旧プロジェクトの失敗で新プロジェクトを巻き戻したり通知したりしない
         if (epoch !== projectEpoch) return undefined;
+        // A failed write may have changed engine selection or rolled back Preview.
+        if (selectionDirty?.epoch !== epoch) selectionDirty = { epoch };
         notify("error", `${label}: ${String(error)}`);
         // 後続の書き込みより先に巻き戻す
-        await resync();
+        await resync(selection);
         return undefined;
       }
     });
@@ -571,10 +583,23 @@ export const useStudio = create<StudioState>()((set, get) => {
   };
 
   let takeSequence = 0;
+  let coalescingSequence = 0;
+  let runningWaitOnlyMacro = false;
+  // A take can follow an already queued selection. Only an acknowledged selection
+  // requested after that take supersedes its swap.
+  let slideSelectionSequence = 0;
+  let slideSelectionRevision = 0;
+  let pendingSlideSelection: SlideSelection | undefined;
+  const pendingSlideSelectionSequence = () => pendingSlideSelection?.sequence ?? 0;
+  const recoverStudioMode = (label: string, error: unknown) => {
+    notify("error", `${label}: ${String(error)}`);
+    return api().getStudioMode().catch(() => undefined);
+  };
+
   const coalesced = (key: string, label: string, task: () => Promise<unknown>) => {
     // 枠は世代ごとに分ける。切替前の未送信の枠に新プロジェクトの更新が合流して一緒に捨てられないようにする
     const epoch = projectEpoch;
-    const slot = `${epoch}:${takeSequence}:${key}`;
+    const slot = `${epoch}:${coalescingSequence}:${key}`;
     const scheduled = latest.has(slot);
     latest.set(slot, task);
     if (scheduled) return;
@@ -588,11 +613,67 @@ export const useStudio = create<StudioState>()((set, get) => {
     });
   };
 
-  const syncSlides = () => {
-    // Later coalesced edits must not overtake this snapshot.
-    takeSequence++;
-    const { slides, currentSlideId } = snapshot();
-    return write("スライドの同期に失敗しました", () => api().replaceSlides(slides, currentSlideId));
+  const reconcileRejectedSelection = async (
+    epoch: number, selection: SlideSelection, startRevision: number, replacingSlides = false,
+  ) => {
+    // A swap can settle while an optimistic selection is queued.
+    const { previewId } = selection;
+    const sameRevision = () => epoch === projectEpoch && revision === startRevision;
+    const stillCurrent = () => pendingSlideSelection === selection && get().currentSlideId === previewId;
+    if (!sameRevision() || (!stillCurrent() && pendingSlideSelectionSequence() <= selection.sequence)) return;
+    const mode = await api().getStudioMode().catch(() => undefined);
+    const id = mode?.selectedSlideId;
+    if (sameRevision() && id && id !== previewId) {
+      // A queued take may still hold this selection after a newer one updates the UI.
+      selection.previewId = id;
+      if (stillCurrent() && (replacingSlides || get().project.slides.some(slide => slide.id === id))) {
+        set({ currentSlideId: id, selectedLayerId: null, transition: null });
+      }
+    }
+  };
+
+  const selectSlide = async (slideId: string, replay = false) => {
+    const state = get();
+    const reselect = slideId === state.currentSlideId;
+    if (reselect) {
+      // Re-selecting Preview while a take is pending also cancels its swap.
+      if (!state.studioMode.enabled || (!state.pending.studio && !state.programTransition)) return;
+    }
+    const target = state.project.slides.find((slide) => slide.id === slideId);
+    if (!target) return;
+    const epoch = projectEpoch;
+    const startRevision = revision;
+    const selection = { sequence: ++slideSelectionSequence, previewId: slideId };
+    pendingSlideSelection = selection;
+    if (replay) {
+      set({ currentSlideId: slideId, transition: null });
+    } else if (!reselect) {
+      const from = displaySlide(state)?.slide;
+      set({
+        currentSlideId: slideId,
+        transition:
+          from && target.transition.kind !== "cut" && target.transition.duration_ms > 0
+            ? { from, startedAt: performance.now() }
+            : null,
+        selectedLayerId: target.layers.some((l) => l.id === state.selectedLayerId)
+          ? state.selectedLayerId
+          : null,
+      });
+    }
+    try {
+      return await write(replay ? "遷移の再生に失敗しました" : "スライドの切り替えに失敗しました", async () => {
+        try {
+          await api().selectSlide(slideId);
+          if (epoch === projectEpoch) slideSelectionRevision = selection.sequence;
+          return true;
+        } catch (error) {
+          await reconcileRejectedSelection(epoch, selection, startRevision);
+          throw error;
+        }
+      }, selection);
+    } finally {
+      if (pendingSlideSelection === selection) pendingSlideSelection = undefined;
+    }
   };
 
   const restore = async (from: Snapshot[], to: Snapshot[]) => {
@@ -602,7 +683,12 @@ export const useStudio = create<StudioState>()((set, get) => {
     if (!target) return;
     to.push(snapshot());
     lastGroup = undefined;
-    revision++;
+    // Later coalesced edits must not overtake this snapshot.
+    coalescingSequence++;
+    const epoch = projectEpoch;
+    const startRevision = revision;
+    const selection = { sequence: ++slideSelectionSequence, previewId: target.currentSlideId };
+    pendingSlideSelection = selection;
     set((s) => ({
       project: { ...s.project, slides: target.slides },
       currentSlideId: target.currentSlideId,
@@ -611,7 +697,19 @@ export const useStudio = create<StudioState>()((set, get) => {
       canUndo: past.length > 0,
       canRedo: future.length > 0,
     }));
-    await syncSlides();
+    try {
+      await write("スライドの同期に失敗しました", async () => {
+        try {
+          await api().replaceSlides(target.slides, target.currentSlideId);
+          if (epoch === projectEpoch) slideSelectionRevision = selection.sequence;
+        } catch (error) {
+          await reconcileRejectedSelection(epoch, selection, startRevision, true);
+          throw error;
+        }
+      }, selection);
+    } finally {
+      if (pendingSlideSelection === selection) pendingSlideSelection = undefined;
+    }
   };
 
   const patchProject = (patch: (project: Project) => Partial<Project>) =>
@@ -950,10 +1048,10 @@ export const useStudio = create<StudioState>()((set, get) => {
       set({ status: "loading", loadError: null });
       try {
         const project = await api().getProject();
-        const monitor = loadProject(project);
         // エンジン側にしかない状態(選択スライド・字幕表示・話題)を画面に合わせる
         const first = project.slides[0];
         if (first) await api().selectSlide(first.id);
+        const monitor = loadProject(project);
         await api().toggleSubtitleOverlay(true);
         await api().setActiveTopic(null);
         const [audio_sources, output, studioMode] = await Promise.all([
@@ -1094,39 +1192,181 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (get().pending.studio) return;
       setPending("studio", true);
       // Edits queued after this snapshot must not replace earlier coalesced writes.
-      takeSequence++;
-      const studioMode = await write("スタジオモードの切り替えに失敗しました", () =>
-        api().setStudioMode(!get().studioMode.enabled),
-      );
-      if (studioMode) set({ studioMode, programTransition: null });
+      coalescingSequence++;
+      const sequence = takeSequence;
+      const epoch = projectEpoch;
+      const selection = revision;
+      const slideSelection = slideSelectionSequence;
+      const label = "スタジオモードの切り替えに失敗しました";
+      let recovered = false;
+      const studioMode = await write(label, async () => {
+        try {
+          const mode = await api().setStudioMode(!get().studioMode.enabled);
+          if (epoch === projectEpoch) takeSequence++;
+          return mode;
+        } catch (error) {
+          if (epoch !== projectEpoch) return;
+          recovered = true;
+          const mode = await recoverStudioMode(label, error);
+          if (!mode || !mode.transitioning) selectionDirty = { epoch };
+          return mode;
+        }
+      });
+      if (studioMode) {
+        const { currentSlideId, project } = get();
+        const id = studioMode.selectedSlideId;
+        const change = selection === revision && pendingSlideSelectionSequence() <= slideSelection &&
+          slideSelectionRevision <= slideSelection && id && id !== currentSlideId &&
+          (!recovered || sequence === takeSequence) &&
+          project.slides.some(slide => slide.id === id);
+        if (!recovered || (!studioMode.transitioning && (change || id === currentSlideId))) {
+          selectionDirty = undefined;
+        }
+        if (change) revision++;
+        set({
+          studioMode,
+          ...((!recovered || !studioMode.transitioning) && { programTransition: null }),
+          ...(change && { currentSlideId: id, selectedLayerId: null, transition: null }),
+        });
+      }
       setPending("studio", false);
     },
 
+    setSwapAfterTransition(swapAfterTransition) {
+      set({ swapAfterTransition });
+    },
+
     async transitionToProgram(opts = {}) {
-      if (!get().studioMode.enabled || get().pending.studio || !currentSlide(get())) return;
+      const state = get();
+      if (!state.studioMode.enabled || state.pending.studio || !currentSlide(state)) return;
+      const { currentSlideId } = state;
+      const previewSelection = pendingSlideSelection?.previewId === currentSlideId ? pendingSlideSelection : undefined;
       setPending("studio", true);
-      takeSequence++;
-      await write("送出に失敗しました", async () => {
-        const startedAt = performance.now();
-        const from = programSlide(get(), startedAt)?.slide;
-        const studioMode = await api().transitionToProgram(opts.duration_ms, opts.easing);
+      coalescingSequence++;
+      const epoch = projectEpoch;
+      const slideSelection = slideSelectionSequence;
+      const label = "送出に失敗しました";
+      await write(label, async () => {
+        const previewId = previewSelection?.previewId ?? currentSlideId;
+        const { programTransition: activeTransition } = get();
+        const selection = revision;
+        let sequence = takeSequence;
+        const canReconcileSelection = () =>
+          epoch === projectEpoch && sequence === takeSequence && selection === revision &&
+          slideSelectionRevision <= slideSelection;
+        const canSwap = () => opts.swap && canReconcileSelection() && get().studioMode.enabled;
+        const dirty = () => selectionDirty?.epoch === epoch ? selectionDirty : undefined;
+        const finish = (mode: StudioModeState) => {
+          const id = mode.selectedSlideId;
+          const reconcile = dirty()?.canReconcileSelection?.() ?? (canSwap() && pendingSlideSelectionSequence() <= slideSelection);
+          const selected = reconcile && id && get().project.slides.some(slide => slide.id === id);
+          const change = selected && id !== get().currentSlideId;
+          if (selected) selectionDirty = undefined;
+          if (change) revision++;
+          set({
+            studioMode: mode,
+            programTransition: null,
+            ...(change && { currentSlideId: id, selectedLayerId: null, transition: null }),
+          });
+        };
+        const completeAfter = (programTransition: StudioState["programTransition"], delay: number) => {
+          const initialDirty = dirty();
+          const active = () => epoch === projectEpoch && get().programTransition === programTransition &&
+            (programTransition !== null || (sequence === takeSequence && dirty() === initialDirty));
+          const needsRead = () => dirty() || canSwap();
+          const canReadSwap = () => runningWaitOnlyMacro && canSwap() && !dirty() && !get().pending.studio &&
+            pendingSlideSelectionSequence() <= slideSelection;
+          let retryDelay = 100;
+          const settle = async (outsideQueue: boolean) => {
+            if (!active()) return;
+            const settled = { ...get().studioMode, transitioning: false };
+            if (!needsRead()) return finish(settled);
+            try {
+              const mode = await api().getStudioMode();
+              if (!active()) return;
+              if ((outsideQueue && !canReadSwap()) ||
+                  ((mode.transitioning || get().pending.studio || pendingSlideSelection) && needsRead())) {
+                setTimeout(complete, 16);
+                return;
+              }
+              finish(needsRead() ? mode : settled);
+            } catch (error) {
+              if (!active()) return;
+              if (outsideQueue && !canReadSwap()) {
+                setTimeout(complete, 16);
+                return;
+              }
+              if (!needsRead()) return finish(settled);
+              if (retryDelay === 100) notify("error", `送出後の状態を取得できませんでした: ${String(error)}`);
+              setTimeout(complete, retryDelay);
+              retryDelay = Math.min(retryDelay * 2, 2000);
+            }
+          };
+          const complete = () => {
+            if (!active()) return;
+            // A wait-only macro leaves Preview to the swap. Other macros can
+            // change Preview themselves, so keep their refreshes ordered with it.
+            if (canReadSwap()) void settle(true);
+            else if (runningWaitOnlyMacro) setTimeout(complete, 16);
+            else void enqueue(() => settle(false), "read");
+          };
+          setTimeout(complete, delay);
+        };
+        let startedAt: number | undefined;
+        let from: Slide | undefined;
+        let studioMode: StudioModeState;
+        try {
+          if (dirty() || activeTransition?.swap || (previewSelection?.sequence ?? 0) > slideSelectionRevision) {
+            await api().selectSlide(previewId);
+          }
+          startedAt = performance.now();
+          from = programSlide(get(), startedAt)?.slide;
+          studioMode = await api().transitionToProgram(opts.duration_ms, opts.easing, opts.kind, opts.swap);
+          if (epoch !== projectEpoch) return;
+          sequence = ++takeSequence;
+          // The take reports the selected slide explicitly when a swap has settled.
+          // Otherwise the Program target is the slide the engine selected for this take.
+          const engineSelection = studioMode.selectedSlideId ?? studioMode.programSlideId;
+          const { currentSlideId: livePreviewId, project } = get();
+          selectionDirty = engineSelection !== livePreviewId ? { epoch } : undefined;
+          const canRestorePreview = !opts.swap || (!studioMode.transitioning && engineSelection === studioMode.programSlideId);
+          if (selectionDirty && canRestorePreview && project.slides.some(slide => slide.id === livePreviewId)) {
+            // Restore Preview before another queued command reads the engine selection.
+            try {
+              await api().selectSlide(livePreviewId);
+              studioMode = { ...studioMode, selectedSlideId: livePreviewId };
+              selectionDirty = undefined;
+            } catch (error) {
+              notify("error", `プレビューの選択を復元できませんでした: ${String(error)}`);
+            }
+          }
+        } catch (error) {
+          if (epoch !== projectEpoch) return;
+          // Either command can fail before applying or lose its response after applying.
+          selectionDirty = {
+            epoch,
+            canReconcileSelection: () => canReconcileSelection() && pendingSlideSelectionSequence() <= slideSelection,
+          };
+          const mode = await recoverStudioMode(label, error);
+          if (epoch !== projectEpoch) return;
+          if (mode && !mode.transitioning) return finish(mode);
+          // An existing timer will read the dirty selection when it completes.
+          if (get().programTransition || !mode?.programSlide || !from || startedAt === undefined) {
+            if (mode) set({ studioMode: mode });
+            if (!get().programTransition) completeAfter(null, mode ? 16 : 100);
+            return;
+          }
+          studioMode = mode;
+        }
         const target = studioMode.programSlide;
-        if (!studioMode.transitioning || !from || !target) {
-          set({ studioMode, programTransition: null });
+        if (!studioMode.transitioning || !from || !target || startedAt === undefined) {
+          finish(studioMode);
           return;
         }
-        const timing = {
-          ...target.transition,
-          duration_ms: Math.min(60000, opts.duration_ms ?? target.transition.duration_ms),
-          easing: opts.easing ?? target.transition.easing,
-        };
-        const programTransition = { from, startedAt, timing };
+        const timing = effectiveTiming(target.transition, opts);
+        const programTransition = { from, startedAt, timing, swap: opts.swap };
         set({ studioMode, programTransition });
-        setTimeout(() => {
-          if (get().programTransition === programTransition) {
-            set({ studioMode: { ...studioMode, transitioning: false }, programTransition: null });
-          }
-        }, Math.max(0, timing.duration_ms - (performance.now() - startedAt)));
+        completeAfter(programTransition, Math.max(0, timing.duration_ms - (performance.now() - startedAt)));
       });
       setPending("studio", false);
     },
@@ -1157,11 +1397,15 @@ export const useStudio = create<StudioState>()((set, get) => {
       if (result) patchProject(() => ({ macros: result.macros }));
     },
     async runStudioMacro(macroId) {
+      const slideSelection = slideSelectionSequence;
       return write("マクロを実行できませんでした", async () => {
         const engine = api();
+        const macro = get().project.macros?.find((item) => item.id === macroId);
+        const switchesSlide = macro?.steps.some((step) => step.type === "switch_slide");
         // Show intermediate cues during delays without overwriting optimistic edits.
         let { slides, audio_sources } = get().project;
         let selected = get().currentSlideId;
+        let engineSelected: StudioModeState["selectedSlideId"];
         let sequence = 0;
         const refresh = async () => {
           const request = ++sequence;
@@ -1171,7 +1415,12 @@ export const useStudio = create<StudioState>()((set, get) => {
           const next = { ...state.project };
           if (next.slides === slides) next.slides = slides = project.slides;
           if (next.audio_sources === audio_sources) next.audio_sources = audio_sources = project.audio_sources;
-          if (state.currentSlideId === selected && mode.selectedSlideId && mode.selectedSlideId !== selected) {
+          const engineSelectionChanged = mode.selectedSlideId !== engineSelected;
+          engineSelected = mode.selectedSlideId;
+          if (
+            switchesSlide && pendingSlideSelectionSequence() <= slideSelection &&
+            engineSelectionChanged && state.currentSlideId === selected && mode.selectedSlideId && mode.selectedSlideId !== selected
+          ) {
             selected = mode.selectedSlideId;
             revision++;
             set({ project: next, currentSlideId: selected, selectedLayerId: null, transition: null });
@@ -1179,38 +1428,23 @@ export const useStudio = create<StudioState>()((set, get) => {
             set({ project: next });
           }
         };
-        const macro = get().project.macros?.find((item) => item.id === macroId);
-        const timer = macro?.steps.some((step) => step.type === "delay" && step.ms > 0)
-          ? setInterval(() => void refresh().catch(() => {}), 100)
-          : undefined;
+        const hasDelay = macro?.steps.some((step) => step.type === "delay" && step.ms > 0);
+        let timer: ReturnType<typeof setInterval> | undefined;
+        runningWaitOnlyMacro = !!hasDelay && !!macro?.steps.every((step) => step.type === "delay");
         try {
+          engineSelected = (await engine.getStudioMode().catch(() => null))?.selectedSlideId;
+          if (hasDelay) timer = setInterval(() => void refresh().catch(() => {}), 100);
           return await engine.runStudioMacro(macroId);
         } finally {
           clearInterval(timer);
           // A failed step can still leave earlier steps applied.
-          await refresh();
+          await refresh().finally(() => { runningWaitOnlyMacro = false; });
         }
       });
     },
 
     async selectSlide(slideId) {
-      const state = get();
-      if (slideId === state.currentSlideId) return;
-      const target = state.project.slides.find((slide) => slide.id === slideId);
-      if (!target) return;
-      const from = displaySlide(state)?.slide;
-      revision++;
-      set({
-        currentSlideId: slideId,
-        transition:
-          from && target.transition.kind !== "cut" && target.transition.duration_ms > 0
-            ? { from, startedAt: performance.now() }
-            : null,
-        selectedLayerId: target.layers.some((l) => l.id === state.selectedLayerId)
-          ? state.selectedLayerId
-          : null,
-      });
-      await write("スライドの切り替えに失敗しました", () => api().selectSlide(slideId));
+      await selectSlide(slideId);
     },
 
     undo: () => restore(past, future),
@@ -1223,7 +1457,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       checkpoint();
       patchSlide(slideId, (s) => ({ ...s, name: trimmed }));
       set({ transition: null });
-      await syncSlides();
+      await write("スライド名の変更に失敗しました", () => api().renameSlide(slideId, trimmed));
     },
 
     async duplicateSlide(slideId = get().currentSlideId) {
@@ -1250,7 +1484,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async deleteSlide(slideId) {
-      const { slides } = get().project;
+      const { project: { slides }, currentSlideId, pending, programTransition, studioMode } = get();
       if (slides.length <= 1) {
         notify("error", "最後の1枚は削除できません");
         return;
@@ -1258,11 +1492,23 @@ export const useStudio = create<StudioState>()((set, get) => {
       const index = slides.findIndex((slide) => slide.id === slideId);
       if (index < 0) return;
       checkpoint();
-      if (slideId === get().currentSlideId) {
+      if (slideId === currentSlideId) {
         void get().selectSlide(slides[index === 0 ? 1 : index - 1]!.id);
+      } else if ((programTransition?.swap && programTransition.from.id === slideId) ||
+                 (pending.studio && studioMode.programSlideId === slideId)) {
+        // The engine may already have selected this slide. Reassert the visible
+        // Preview before deletion so the engine cannot choose its own fallback.
+        void get().selectSlide(currentSlideId);
       }
       patchProject((p) => ({ slides: p.slides.filter((slide) => slide.id !== slideId) }));
-      await write("スライドの削除に失敗しました", () => api().deleteSlide(slideId));
+      await write("スライドの削除に失敗しました", async () => {
+        if (pending.studio && slideId !== currentSlideId) {
+          // A queued mode change may have kept the engine's completed swap.
+          const mode = await api().getStudioMode();
+          if (mode.selectedSlideId === slideId) await api().selectSlide(currentSlideId);
+        }
+        await api().deleteSlide(slideId);
+      });
     },
 
     updateTransition(patch, group) {
@@ -1285,9 +1531,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       const previous = slides[(index - 1 + slides.length) % slides.length];
       if (!previous || previous.id === target.id) return;
       // duration 0 で直前のスライドに戻してから、もう一度遷移する
-      revision++;
-      set({ currentSlideId: previous.id, transition: null });
-      await write("遷移の再生に失敗しました", () => api().selectSlide(previous.id));
+      if (!await selectSlide(previous.id, true)) return;
       await new Promise((resolve) => setTimeout(resolve, (previous.transition.kind === "cut" ? 0 : previous.transition.duration_ms) + 30));
       if (get().currentSlideId === previous.id) await get().selectSlide(target.id);
     },
@@ -1442,6 +1686,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       // (切替後のスライドや、同じ層への新しい移動を古い応答で上書きしない)
       const slideId = get().currentSlideId;
       const startRevision = revision;
+      const startSlideSelection = slideSelectionSequence;
       const key = `${slideId}:${layerId}`;
       const seq = ++moveSeq;
       latestMove.set(key, seq);
@@ -1458,6 +1703,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
       const stale =
         revision !== startRevision ||
+        slideSelectionSequence !== startSlideSelection ||
         get().currentSlideId !== slideId ||
         latestMove.get(key) !== seq ||
         // スナップ応答待ち中に直接の移動・変形が入った(その値を優先する)
@@ -2020,7 +2266,9 @@ export const useStudio = create<StudioState>()((set, get) => {
             },
             ...(change && { currentSlideId: selected, selectedLayerId: null, transition: null }),
             studioMode: mode,
-            programTransition: null,
+            // The completion timer is tied to this local transition's identity.
+            programTransition: mode.transitioning && mode.programSlideId === now.studioMode.programSlideId
+              ? now.programTransition : null,
           });
         }, "read");
       } catch {

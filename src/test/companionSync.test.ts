@@ -267,3 +267,24 @@ describe("F3 Companion Deck 再同期", () => {
     expect(t.getProject).toHaveBeenCalledTimes(1);
   });
 });
+
+it("preserves a local Fade swap across a Companion revision during the transition", async () => {
+  vi.useFakeTimers();
+  try {
+    const { remote, first, second } = await setup({ studioMode: true });
+    await state().selectSlide(second);
+    await state().transitionToProgram({ kind: "fade", duration_ms: 300, swap: true });
+    remote.mode = null; // Read the actual browser engine's in-progress transition.
+    remote.revision++;
+    await sync();
+    expect(state().companionRevision).toBe(remote.revision);
+    expect(state().studioMode.transitioning).toBe(true);
+    expect(state().currentSlideId).toBe(second);
+    await vi.advanceTimersByTimeAsync(300);
+    await flushWrites();
+    expect(state().currentSlideId).toBe(first);
+    expect(state().studioMode).toMatchObject({ selectedSlideId: first, programSlideId: second, transitioning: false });
+  } finally {
+    vi.useRealTimers();
+  }
+});

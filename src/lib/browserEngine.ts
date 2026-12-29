@@ -11,7 +11,7 @@ import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
-import { clamp, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
+import { clamp, effectiveTiming, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import { DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -301,22 +301,34 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let studioMode = false;
   let program: Slide | null = null;
   let lastSceneSwitch: number | null = null;
+  let pendingSwap: string | undefined;
   const selectForOutput = (target: Slide | undefined) => {
+    pendingSwap = undefined;
     if (!studioMode && selected?.id !== target?.id) lastSceneSwitch = now();
     selected = target;
   };
   let transitionEnd = 0;
-  const snapshotProgram = (duration = 0) => {
+  const snapshotProgram = (duration = 0, swap = false) => {
+    pendingSwap = swap && program?.id !== selected?.id ? program?.id : undefined;
     if (program && program.id !== selected?.id) lastSceneSwitch = now();
     transitionEnd = duration && program ? now() + duration : 0;
     program = studioMode && selected ? clone(selected) : null;
   };
-  const modeState = (): StudioModeState => ({
-    enabled: studioMode,
-    programSlideId: program?.id ?? "",
-    programSlide: clone(program),
-    transitioning: transitionEnd > now(),
-  });
+  const modeState = (): StudioModeState => {
+    const transitioning = transitionEnd > now();
+    const state = {
+      enabled: studioMode, programSlideId: program?.id ?? "", programSlide: clone(program), transitioning,
+    };
+    if (!transitioning && pendingSwap != null) {
+      const previous = project.slides.find(slide => slide.id === pendingSwap);
+      pendingSwap = undefined;
+      if (previous) {
+        selectForOutput(previous);
+        return { ...state, selectedSlideId: previous.id };
+      }
+    }
+    return state;
+  };
   let activeTopic: string | null = null;
   let subtitleEnabled = true;
   // engine.rs の scene.subtitle と同じ。起動直後は slide、読込時は最後の字幕、push で live、clear で cleared
@@ -715,13 +727,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           studioMode = enabled;
           snapshotProgram();
         }
-        return modeState();
+        return { ...modeState(), selectedSlideId: selected?.id ?? null };
       }),
-    transitionToProgram: (durationMs, _easing) =>
+    transitionToProgram: (duration_ms, easing, kind, swap) =>
       call(() => {
-        // The canvas samples Magic Move locally using the same take options.
         if (studioMode && selected) {
-          snapshotProgram(selected.transition.kind === "cut" ? 0 : clamp(durationMs ?? selected.transition.duration_ms, 0, 60000));
+          const timing = effectiveTiming(selected.transition, { duration_ms, easing, kind });
+          snapshotProgram(timing.kind === "cut" ? 0 : timing.duration_ms, swap);
         }
         return modeState();
       }),
@@ -782,6 +794,9 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         selectForOutput(target);
         return clone(target);
       }),
+    renameSlide: (slideId, name) => call(() => {
+      slideOf(slideId).name = name;
+    }),
     replaceSlides: (slides, slideId) =>
       call(() => {
         const next = parseProject(JSON.stringify({ slides })).slides;
@@ -809,6 +824,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const slide = slideOf(slideId);
         const index = project.slides.indexOf(slide);
         project.slides.splice(index, 1);
+        if (pendingSwap === slideId) pendingSwap = undefined;
         if (selected === slide) selectForOutput(project.slides[index] ?? project.slides[index - 1]);
       }),
     updateTransition: (slideId, transition) =>

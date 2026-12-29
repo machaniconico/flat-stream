@@ -488,6 +488,51 @@ it("isolates Program through edits, selection and deletion, then resets it on pr
   await api.importProjectJson(JSON.stringify(original));
   expect((await api.getStudioMode()).programSlide).toEqual(first);
   expect(await api.setStudioMode(false)).toEqual({
-    enabled: false, programSlideId: "", programSlide: null, transitioning: false,
+    enabled: false, selectedSlideId: first.id, programSlideId: "", programSlide: null, transitioning: false,
+  });
+});
+
+it("commits the saved Cut snapshot before a one-shot Fade swaps Preview at 300ms", async () => {
+  const time = clock();
+  const api = createBrowserApi(time);
+  const [a, b] = (await api.getProject()).slides;
+  await api.setStudioMode(true);
+  await api.selectSlide(b!.id);
+  const saved = { ...b!.transition, kind: "cut" as const };
+  await api.updateTransition(b!.id, saved);
+  const taken = await api.transitionToProgram(300, undefined, "fade", true);
+  expect(taken.programSlide!.transition).toEqual(saved);
+  await api.updateTransition(b!.id, { ...saved, duration_ms: 99 });
+  expect(taken.programSlide!.transition).toEqual(saved);
+  time.advance(299);
+  expect(await api.getStudioMode()).toMatchObject({
+    programSlideId: b!.id, selectedSlideId: b!.id, transitioning: true,
+  });
+  time.advance(1);
+  expect(await api.getStudioMode()).toMatchObject({
+    programSlide: taken.programSlide, selectedSlideId: a!.id, transitioning: false,
+  });
+  expect(await api.transitionToProgram(0, undefined, undefined, true)).toMatchObject({
+    programSlideId: a!.id, selectedSlideId: b!.id, transitioning: false,
+  });
+});
+
+it.each(["omit", "false", "same", "delete", "reselect", "select", "supersede"])("handles swap case %s", async scenario => {
+  const time = clock();
+  const api = createBrowserApi(time);
+  const [a, b, c] = (await api.getProject()).slides;
+  await api.setStudioMode(true);
+  await api.selectSlide(b!.id);
+  if (scenario === "omit") await api.transitionToProgram(300, "linear");
+  else await api.transitionToProgram(300, "linear", "fade", scenario !== "false");
+  if (scenario === "delete") await api.deleteSlide(a!.id);
+  if (scenario === "reselect") await api.selectSlide(b!.id);
+  if (scenario === "select" || scenario === "supersede") await api.selectSlide(c!.id);
+  if (scenario === "same" || scenario === "supersede") await api.transitionToProgram(300, "linear", "fade", true);
+  time.advance(300);
+  expect(await api.getStudioMode()).toMatchObject({
+    selectedSlideId: scenario === "select" ? c!.id : b!.id,
+    programSlideId: scenario === "supersede" ? c!.id : b!.id,
+    transitioning: false,
   });
 });

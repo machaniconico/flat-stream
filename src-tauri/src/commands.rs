@@ -20,7 +20,7 @@ use flat_capture::VideoCaptureTarget;
 use flat_core::{
     AudioSourceConfig, CommentItem, DualCanvasConfig, Easing, HighlightMarker, Layer,
     MagicMoveTransition, ObsImportResult, OutputConfig, PresetKind, Project, Rect, Slide,
-    SnapResult, StreamTarget, SubtitleEntry, TopicItem,
+    SnapResult, StreamTarget, SubtitleEntry, TopicItem, TransitionKind,
 };
 use flat_output::{ExportInfo, OutputStats};
 use flat_render::BackendPreference;
@@ -125,8 +125,10 @@ pub fn transition_to_program(
     studio: Studio<'_>,
     duration_ms: Option<u32>,
     easing: Option<Easing>,
+    kind: Option<TransitionKind>,
+    swap: Option<bool>,
 ) -> StudioModeState {
-    studio.transition_to_program(duration_ms, easing)
+    studio.transition_to_program_with_options(duration_ms, easing, kind, swap.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -152,6 +154,11 @@ pub fn import_project_json(studio: Studio<'_>, json: String) -> StudioResult<Pro
 #[tauri::command]
 pub fn select_slide(studio: Studio<'_>, slide_id: String) -> StudioResult<Slide> {
     studio.select_slide(&slide_id)
+}
+
+#[tauri::command]
+pub fn rename_slide(studio: Studio<'_>, slide_id: String, name: String) -> StudioResult<()> {
+    studio.rename_slide(&slide_id, name)
 }
 
 #[tauri::command]

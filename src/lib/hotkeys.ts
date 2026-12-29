@@ -7,6 +7,7 @@ export const DEFAULT_HOTKEYS = {
   toggle_studio_mode: "Ctrl+Alt+M",
   studio_transition: "Ctrl+Enter",
   studio_cut: "Ctrl+Shift+Enter",
+  studio_fade: "",
   toggle_mic_mute: "Ctrl+Alt+U",
   undo: "Ctrl+Z",
   redo: "Ctrl+Shift+Z",

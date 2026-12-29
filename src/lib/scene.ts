@@ -7,6 +7,9 @@ import type {
   LayerKind,
   LayerFilterKind,
   LiveSubtitleState,
+  MagicMoveTransition,
+  ProgramTakeOptions,
+  StudioModeState,
   OutputConfig,
   Project,
   Rect,
@@ -446,6 +449,45 @@ export function interpolateSlides(from: Slide, to: Slide, t: number): Slide {
     });
   }
   return { ...to, layers };
+}
+
+export const QUICK_FADE = { kind: "fade", duration_ms: 300 } as const;
+
+export function effectiveTiming(saved: MagicMoveTransition, opts: ProgramTakeOptions): MagicMoveTransition {
+  return {
+    ...saved,
+    kind: opts.kind ?? saved.kind ?? "magic_move",
+    duration_ms: clamp(opts.duration_ms ?? saved.duration_ms, 0, 60000),
+    easing: opts.easing ?? saved.easing,
+  };
+}
+
+// Compare serialized fields by name, preserving array order and ignoring absent optional values.
+function sameFields(a: unknown, b: unknown): boolean {
+  if (a === b || (a == null && b == null)) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((value, i) => sameFields(value, b[i]));
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (!sameFields(Reflect.get(a, key), Reflect.get(b, key))) return false;
+  }
+  return true;
+}
+
+export function studioStatus(preview: Slide | null | undefined, mode: StudioModeState) {
+  const program = mode.programSlide;
+  if (!mode.enabled || !preview || !program) return null;
+  if (preview.id !== program.id) return "別シーン選択中";
+  const timing = ({ transition }: Slide) => ({
+    ...transition,
+    kind: transition.kind ?? "magic_move",
+    fade_color: transition.fade_color ?? [0, 0, 0],
+  });
+  const layers = (slide: Slide) => slide.layers.map(layer => ({ ...layer, filters: layer.filters ?? [] }));
+  return preview.background === program.background && sameFields(timing(preview), timing(program)) &&
+    sameFields(layers(preview), layers(program)) ? "同期済み" : "未送出の変更あり";
 }
 
 /** `elapsedMs` 経過時点のスライド。duration 0 は即座に完了。第4引数は既存呼び出しとの互換用。 */

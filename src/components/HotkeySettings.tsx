@@ -8,6 +8,7 @@ const labels: Partial<Hotkeys> = {
   toggle_studio_mode: "スタジオモード切替",
   studio_transition: "トランジション",
   studio_cut: "カット",
+  studio_fade: "クイックフェード",
   toggle_mic_mute: "マイクのミュート切替",
   undo: "元に戻す",
   redo: "やり直す",

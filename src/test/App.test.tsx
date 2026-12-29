@@ -491,3 +491,36 @@ it("スタジオモードではプレビューだけを操作し、送出とカ�
   expect(toggle).toHaveAttribute("aria-pressed", "false");
   expect(screen.queryByText("PROGRAM")).toBeNull();
 });
+
+it("送出状態を表示し、スペースで選んだ入れ替えを次の送出に反映する", async () => {
+  const user = await setup("game_stream");
+  const toggle = screen.getByRole("button", { name: "スタジオモード" });
+  await user.click(toggle);
+  const swap = screen.getByRole("checkbox", { name: "送出後に入れ替え" });
+  expect(swap).not.toBeChecked();
+  expect(screen.getByText("同期済み")).toHaveAttribute("aria-live", "polite");
+  const state = useStudio.getState;
+  const first = state().currentSlideId;
+  const take = vi.spyOn(state().api, "transitionToProgram");
+  act(() => state().updateTransition({ kind: "cut" }));
+  expect(screen.getByText("未送出の変更あり")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "送出" }));
+  expect(take).toHaveBeenLastCalledWith(undefined, undefined, undefined, false);
+  expect(screen.getByText("同期済み")).toBeVisible();
+  swap.focus();
+  await user.keyboard(" ");
+  expect(swap).toBeChecked();
+  await act(async () => state().selectSlide(state().project.slides[1]!.id));
+  expect(screen.getByText("別シーン選択中")).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "フェード 300ms" }));
+  expect(take).toHaveBeenLastCalledWith(300, undefined, "fade", true);
+  expect(screen.getByText("同期済み")).toBeVisible();
+  expect(await screen.findByText("別シーン選択中")).toBeVisible();
+  expect(state().currentSlideId).toBe(first);
+  await user.click(screen.getByRole("button", { name: /カット/ }));
+  expect(take).toHaveBeenLastCalledWith(0, undefined, undefined, true);
+  expect(state().studioMode.programSlideId).toBe(first);
+  expect(state().currentSlideId).toBe(state().project.slides[1]!.id);
+  await user.click(toggle);
+  expect(screen.queryByText("別シーン選択中")).toBeNull();
+});

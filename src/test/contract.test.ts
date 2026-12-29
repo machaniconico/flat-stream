@@ -182,3 +182,14 @@ it("fixtures/rust-core.json のプリセットに stream_targets が存在しな
     expect(project, kind).not.toHaveProperty("stream_targets");
   }
 });
+
+it("serializes take overrides and leaves legacy IPC payloads unchanged", async () => {
+  const invoke = vi.fn().mockResolvedValue(null);
+  const api = createTauriApi(invoke);
+  await api.transitionToProgram(300, "linear", "fade", false);
+  await api.transitionToProgram(500, "spring");
+  expect(JSON.parse(JSON.stringify(invoke.mock.calls))).toEqual([
+    ["transition_to_program", { durationMs: 300, easing: "linear", kind: "fade", swap: false }],
+    ["transition_to_program", { durationMs: 500, easing: "spring" }],
+  ]);
+});

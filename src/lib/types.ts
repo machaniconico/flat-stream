@@ -120,6 +120,13 @@ export interface ObsWsStatus {
   lastError: string | null;
 }
 
+export interface ProgramTakeOptions {
+  duration_ms?: number;
+  easing?: Easing;
+  kind?: TransitionKind;
+  swap?: boolean;
+}
+
 export interface StudioModeState {
   enabled: boolean;
   selectedSlideId?: string | null;

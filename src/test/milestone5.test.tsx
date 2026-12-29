@@ -322,3 +322,35 @@ it("routes keyboard history, recording, pause, studio and cut through the existi
   await press("r");
   expect(state().output?.recording.live).toBe(false);
 });
+
+it("binds Quick Fade and applies the same swap preference and keyboard guards to studio takes", async () => {
+  await state().toggleStudioMode();
+  state().setSwapAfterTransition(true);
+  render(<App />);
+  const take = vi.spyOn(state().api, "transitionToProgram");
+  expect(DEFAULT_HOTKEYS.studio_fade).toBe("");
+  fireEvent.click(button("設定"));
+  fireEvent.click(button("ホットキー"));
+  fireEvent.click(button("クイックフェード のキー 未設定"));
+  fireEvent.keyDown(window, { key: "F8" });
+  fireEvent.click(button("設定を保存"));
+  expect(loadHotkeys().studio_fade).toBe("F8");
+  fireEvent.click(button("設定"));
+  fireEvent.keyDown(window, { key: "F8" });
+  fireEvent.click(button("設定を保存"));
+  fireEvent.click(button("スライド名を変更"));
+  fireEvent.keyDown(screen.getByLabelText("スライド名"), { key: "F8" });
+  await act(async () => { await flushWrites(); });
+  expect(take).not.toHaveBeenCalled();
+  for (const event of [{ key: "F8" }, { key: "Enter", ctrlKey: true }, { key: "Enter", ctrlKey: true, shiftKey: true }]) {
+    await act(async () => {
+      fireEvent.keyDown(window, event);
+      await flushWrites();
+    });
+  }
+  expect(take.mock.calls).toEqual([
+    [300, undefined, "fade", true],
+    [undefined, undefined, undefined, true],
+    [0, undefined, undefined, true],
+  ]);
+});

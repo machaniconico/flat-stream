@@ -96,6 +96,7 @@ pub fn run() {
             commands::import_project_json,
             commands::import_obs_collection,
             commands::select_slide,
+            commands::rename_slide,
             commands::replace_slides,
             commands::add_slide,
             commands::delete_slide,
