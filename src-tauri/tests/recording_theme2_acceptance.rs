@@ -803,7 +803,10 @@ exit /b %errorlevel%
 "#,
     );
     let script = dir.join(name);
+    #[cfg(unix)]
     fs::write(&script, contents).unwrap();
+    #[cfg(windows)]
+    fs::write(&script, contents.replace('\n', "\r\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -819,7 +822,9 @@ exit /b %errorlevel%
 #[test]
 fn active_and_finalizing_segments_block_highlight_clip_overwrite_across_rename_and_hardlink() {
     let dir = tempfile::tempdir().unwrap();
-    let studio = engine(&dir.path().join("alias.mp4"), 0, 1, |_| {});
+    let studio = engine(&dir.path().join("alias.mp4"), 0, 1, |output| {
+        output.record_format = RecordFormat::Fmp4;
+    });
     let (ffmpeg, release, finalizing) = blocking_finalizer(dir.path());
     let probe = Arc::new(Probe {
         ffmpeg,
