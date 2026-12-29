@@ -253,7 +253,7 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
   for (const key of ["sync_offset_ms", "balance", "eq_low_db", "eq_mid_db", "eq_high_db"] as const) {
     const value = finiteOr(source[key] ?? 0, 0);
     const limit = key === "balance" ? 1 : 12;
-    const next = key === "sync_offset_ms" ? clamp(Math.round(value), -500, 2000) : clamp(value, -limit, limit);
+    const next = key === "sync_offset_ms" ? clamp(Math.round(value), 0, 2000) : clamp(value, -limit, limit);
     if (next) rest[key] = next;
     else delete rest[key];
   }

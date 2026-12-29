@@ -108,6 +108,11 @@ impl MixerSource {
         }
     }
 
+    pub fn reset_processing(&mut self) {
+        self.dsp.reset();
+        self.meter.reset();
+    }
+
     fn is_active_on(&self, bus: AudioBus) -> bool {
         !self.config.muted
             && !self.bus_mutes[bus.index()]
@@ -201,7 +206,11 @@ impl AudioMixer {
     }
 
     pub fn set_muted(&mut self, id: &str, muted: bool) -> Result<(), AudioError> {
-        self.find_source_mut(id)?.config.muted = muted;
+        let source = self.find_source_mut(id)?;
+        source.config.muted = muted;
+        if muted {
+            source.reset_processing();
+        }
         Ok(())
     }
 
@@ -266,8 +275,7 @@ impl AudioMixer {
         }
         // Never queue muted microphone samples for playback after unmuting.
         if source.config.muted {
-            source.dsp.reset();
-            source.meter.reset();
+            source.reset_processing();
             return Ok((index, vec![0.0; input.len()]));
         }
         let gain = db_to_linear(source.config.gain_db);
@@ -670,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn delay_spans_blocks_and_resets_on_negative_offset() {
+    fn delay_spans_blocks_and_fades_to_zero_offset() {
         let mut mixer = AudioMixer::new(8000, 2);
         let mut mic = config("mic", DspPreset::Off);
         mic.sync_offset_ms = 1;
@@ -678,7 +686,10 @@ mod tests {
         assert_eq!(mixer.process_source("mic", &[0.5; 10]).unwrap(), [0.0; 10]);
         let next = mixer.process_source("mic", &[0.0; 10]).unwrap();
         assert_eq!(next, [0., 0., 0., 0., 0., 0., 0.5, 0.5, 0.5, 0.5]);
-        mixer.source_mut("mic").unwrap().config.sync_offset_ms = -10;
+        mixer.source_mut("mic").unwrap().config.sync_offset_ms = 0;
+        let fade = mixer.process_source("mic", &[0.25; 160]).unwrap();
+        assert_eq!(fade[..2], [0.5 * (1.0 - 1.0 / 80.0) + 0.25 / 80.0; 2]);
+        assert_eq!(fade[158..], [0.25; 2]);
         assert_eq!(mixer.process_source("mic", &[0.25; 2]).unwrap(), [0.25; 2]);
     }
 

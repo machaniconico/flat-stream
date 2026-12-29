@@ -429,6 +429,7 @@ export function parseDirector(raw: Json): DirectorConfig {
 /** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
+  rest.audio_sources = project.audio_sources.map(sanitizeAudio);
   rest.output = sparseQuality(project.output);
   if (!rest.output.auto_remux_mp4) delete rest.output.auto_remux_mp4;
   if (!rest.output.split_minutes) delete rest.output.split_minutes;
@@ -585,7 +586,7 @@ export function parseProject(json: string): Project {
         ducking_amount_db: num(s.ducking_amount_db, `${where}.ducking_amount_db`, -12),
         ducking_threshold_db: num(s.ducking_threshold_db, `${where}.ducking_threshold_db`, -32),
         noise_gate_db: num(s.noise_gate_db, `${where}.noise_gate_db`, -50),
-        sync_offset_ms: integer(s.sync_offset_ms, `${where}.sync_offset_ms`, 0, I32_MAX, -I32_MAX - 1),
+        sync_offset_ms: integer(s.sync_offset_ms, `${where}.sync_offset_ms`, 0, U32_MAX, -I32_MAX - 1),
         balance: num(s.balance, `${where}.balance`, 0),
         mono_downmix: bool(s.mono_downmix, `${where}.mono_downmix`, false),
         pre_gain_db: num(s.pre_gain_db, `${where}.pre_gain_db`, 0),

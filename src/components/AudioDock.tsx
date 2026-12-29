@@ -11,6 +11,9 @@ function MixerChannel({ source }: { source: AudioSourceConfig }) {
   const reading = useStudio((s) => s.meters?.sources[source.id]);
   const { patchAudio } = useStudio.getState();
   const label = `ミキサー: ${source.name}`;
+  const offset = source.sync_offset_ms ?? 0;
+  const eqActive = [source.eq_low_db, source.eq_mid_db, source.eq_high_db].some((db) => (db ?? 0) !== 0);
+  const badgeText = [offset > 0 && `${offset} ms`, eqActive && "EQ"].filter(Boolean).join(" · ");
   const gain = `${formatDb(source.gain_db)} dB`;
 
   return (
@@ -27,7 +30,13 @@ function MixerChannel({ source }: { source: AudioSourceConfig }) {
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="min-w-0 flex-1 truncate text-xs font-medium" title={source.name}>{source.name}</span>
-          <div className="w-3/5 min-w-0">
+          {badgeText && (
+            <span data-testid={`dock-dsp-badge-${source.id}`} aria-label={`${source.name} の補正: ${badgeText}`}
+              className="num flex-none rounded border border-line bg-raised px-1 text-[10px] text-muted">
+              {badgeText}
+            </span>
+          )}
+          <div className={badgeText ? "w-2/5 min-w-0" : "w-3/5 min-w-0"}>
             <Meter label={`${label} のレベル`} reading={reading} />
           </div>
         </div>

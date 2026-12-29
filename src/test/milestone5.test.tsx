@@ -43,7 +43,7 @@ it("adjusts DSP and resets only EQ", async () => {
   expect((await state().api.getProject()).audio_sources[0]).toMatchObject({
     sync_offset_ms: 150, balance: 0.6, mono_downmix: true, eq_low_db: 4,
   });
-  fireEvent.click(channel.getByRole("button", { name: "EQ をリセット" }));
+  fireEvent.click(channel.getByRole("button", { name: "フラット" }));
   expect(state().project.audio_sources[0]).not.toHaveProperty("eq_low_db");
   expect(state().project.audio_sources[0]?.balance).toBe(0.6);
 });

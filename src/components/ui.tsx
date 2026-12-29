@@ -136,6 +136,7 @@ export function NumberField({
   disabled,
   id: suppliedId,
   integer,
+  valueText,
   automatic,
   onClear,
   invalid,
@@ -145,6 +146,7 @@ export function NumberField({
   value: number | undefined;
   id?: string;
   integer?: boolean;
+  valueText?: string;
   automatic?: number;
   onClear?: () => void;
   invalid?: boolean;
@@ -175,6 +177,7 @@ export function NumberField({
       <input
         id={id}
         className="field num"
+        aria-valuetext={valueText}
         inputMode={integer ? "numeric" : "decimal"}
         aria-invalid={invalid}
         aria-describedby={describedBy}

@@ -5,7 +5,7 @@ use serde::Serialize;
 pub const SILENCE_DB: f32 = -120.0;
 
 pub fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() {
+    if sample.is_finite() && !sample.is_subnormal() {
         sample.clamp(-8.0, 8.0)
     } else {
         0.0
@@ -159,20 +159,86 @@ impl PresetParams {
 struct DelayLine {
     buffer: Vec<f32>,
     cursor: usize,
+    active: Option<usize>,
+    ramp: Option<DelayRamp>,
+    pending: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct DelayRamp {
+    to: usize,
+    step: usize,
 }
 
 impl DelayLine {
-    fn apply(&mut self, samples: &mut [f32], len: usize) {
-        if self.buffer.len() != len {
-            self.buffer = vec![0.0; len];
-            self.cursor = 0;
+    fn reserve(&mut self, frames: usize, channels: usize) -> bool {
+        let Some(len) = frames.checked_mul(channels) else {
+            return false;
+        };
+        if self.buffer.try_reserve_exact(len).is_err() {
+            return false;
         }
-        if len == 0 {
+        self.buffer.resize(len, 0.0);
+        true
+    }
+
+    fn apply(&mut self, samples: &mut [f32], rate: u32, channels: usize, ms: u32) {
+        if samples.is_empty() {
             return;
         }
-        for sample in samples {
-            std::mem::swap(sample, &mut self.buffer[self.cursor]);
-            self.cursor = (self.cursor + 1) % len;
+        let target = (u64::from(rate) * u64::from(ms.min(2000)) / 1000) as usize;
+        let max_frames = 2 * rate as usize;
+        if self.buffer.is_empty() && (target == 0 || !self.reserve(max_frames, channels)) {
+            self.active = Some(0);
+            for sample in samples {
+                *sample = sanitize_sample(*sample);
+            }
+            return;
+        }
+
+        let mut active = *self.active.get_or_insert(target);
+        if let Some(ramp) = &self.ramp {
+            self.pending = (target != ramp.to).then_some(target);
+        } else if active != target {
+            self.ramp = Some(DelayRamp {
+                to: target,
+                step: 0,
+            });
+        }
+
+        let ramp_frames = (u64::from(rate) * 10 / 1000).max(1) as usize;
+        for frame in samples.chunks_exact_mut(channels) {
+            let write = self.cursor * channels;
+            let fade = self
+                .ramp
+                .as_ref()
+                .map(|ramp| (ramp.to, (ramp.step + 1) as f32 / ramp_frames as f32));
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let dry = sanitize_sample(*sample);
+                // The maximum delay reads the very slot we are about to overwrite.
+                let tap = |delay| {
+                    if delay == 0 {
+                        dry
+                    } else {
+                        let pos = (self.cursor + max_frames - delay) % max_frames;
+                        self.buffer[pos * channels + channel]
+                    }
+                };
+                *sample = match fade {
+                    Some((to, w)) => sanitize_sample(tap(active) * (1.0 - w) + tap(to) * w),
+                    None => tap(active),
+                };
+                self.buffer[write + channel] = dry;
+            }
+            self.cursor = (self.cursor + 1) % max_frames;
+            if let Some(ramp) = &mut self.ramp {
+                ramp.step += 1;
+                if ramp.step == ramp_frames {
+                    active = ramp.to;
+                    self.active = Some(active);
+                    self.ramp = self.pending.take().map(|to| DelayRamp { to, step: 0 });
+                }
+            }
         }
     }
 }
@@ -200,9 +266,9 @@ impl Biquad {
             Band::HighPass(hz) | Band::LowPass(hz) => f64::from(hz),
             Band::LowShelf => 120.0,
             Band::Peaking => 1000.0,
-            Band::HighShelf => 6000.0,
+            Band::HighShelf => 8000.0,
         };
-        let rate = f64::from(rate);
+        let rate = f64::from(rate.max(1));
         let (sin, cos) = (std::f64::consts::TAU * (hz / rate).min(0.45)).sin_cos();
         let gain = 10f64.powf(f64::from(db) / 40.0);
         let p = gain + 1.0;
@@ -254,11 +320,18 @@ impl Biquad {
     }
 
     fn tick(&mut self, x: f64, channel: usize) -> f64 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let z = &mut self.state[channel];
         let y = self.b[0] * x + z[0];
         z[0] = self.b[1] * x - self.a[0] * y + z[1];
         z[1] = self.b[2] * x - self.a[1] * y;
-        y
+        if !y.is_finite() || !z[0].is_finite() || !z[1].is_finite() {
+            *z = [0.0; 2];
+            return 0.0;
+        }
+        let flush = |v: f64| if v.abs() < 1e-20 { 0.0 } else { v };
+        *z = z.map(flush);
+        flush(y)
     }
 }
 
@@ -374,11 +447,21 @@ impl DspChain {
         channels: u16,
     ) {
         let channels = usize::from(channels.clamp(1, 8));
-        let ms = config.sync_offset_ms.clamp(0, 2000) as usize;
-        let frames = (ms * self.sample_rate.min(192_000) as usize + 500) / 1000;
-        self.delay.apply(samples, frames * channels);
+        let (samples, tail) = samples.split_at_mut(samples.len() / channels * channels);
+        for sample in tail {
+            *sample = sanitize_sample(*sample);
+        }
+        if channels != self.channels {
+            self.delay = DelayLine::default();
+        }
+        self.delay.apply(
+            samples,
+            self.sample_rate.clamp(1, 192_000),
+            channels,
+            config.sync_offset_ms,
+        );
         let gains = [config.eq_low_db, config.eq_mid_db, config.eq_high_db].map(|db| {
-            if db.is_finite() && db.abs() > 0.05 {
+            if db.is_finite() && db != 0.0 {
                 db.clamp(-12.0, 12.0)
             } else {
                 0.0
@@ -447,6 +530,10 @@ impl DspChain {
         limiter_enabled: bool,
     ) -> Vec<f32> {
         self.last_gain_reduction_db = 0.0;
+        let (samples, tail) = samples.split_at(samples.len() / self.channels * self.channels);
+        if samples.is_empty() {
+            return tail.iter().copied().map(sanitize_sample).collect();
+        }
         let filtered;
         let samples = if self.suppressor.is_active() {
             filtered = self.suppressor.process(samples, self.channels as u16);
@@ -464,7 +551,7 @@ impl DspChain {
         let gate_release = release_coeff(0.004, self.sample_rate);
         let comp_release = release_coeff(0.08, self.sample_rate);
 
-        let mut out = Vec::with_capacity(samples.len());
+        let mut out = Vec::with_capacity(samples.len() + tail.len());
         let release = release_coeff(0.05, self.sample_rate);
         for frame in samples.chunks(self.channels) {
             let gain = self.dynamics.gain(frame, release);
@@ -511,6 +598,7 @@ impl DspChain {
                 out.push(sanitize_sample(y).clamp(-8.0, 8.0));
             }
         }
+        out.extend(tail.iter().copied().map(sanitize_sample));
         out
     }
 }
@@ -646,6 +734,39 @@ impl StreamLoudness {
 mod tests {
     use super::*;
     use flat_core::AudioSourceConfig;
+
+    #[test]
+    fn delay_capacity_is_lazy_bounded_and_reused_across_edits() {
+        let mut chain = DspChain::new(u32::MAX);
+        let mut config = AudioSourceConfig::default();
+        chain.prepare(&mut [0.0; 8], &config, 8);
+        assert_eq!(chain.delay.buffer.capacity(), 0);
+        config.sync_offset_ms = 1;
+        chain.prepare(&mut [0.0; 8], &config, 8);
+        let ptr = chain.delay.buffer.as_ptr();
+        for ms in 0..=2000 {
+            config.sync_offset_ms = ms;
+            chain.prepare(&mut [0.0; 8], &config, 8);
+            assert_eq!(chain.delay.buffer.len(), 384_000 * 8);
+            assert_eq!(chain.delay.buffer.capacity(), 384_000 * 8);
+            assert_eq!(chain.delay.buffer.as_ptr(), ptr);
+        }
+        chain.prepare(&mut [1.0; 2], &config, 2);
+        assert_eq!(chain.delay.buffer.len(), 384_000 * 2);
+        assert_eq!(chain.delay.cursor, 1);
+        assert!(chain.delay.ramp.is_none());
+    }
+
+    #[test]
+    fn delay_reservation_failure_keeps_ring_empty_and_retryable() {
+        let mut delay = DelayLine::default();
+        assert!(!delay.reserve(usize::MAX, 2));
+        assert!(!delay.reserve(usize::MAX, 1));
+        assert_eq!(delay.buffer.capacity(), 0);
+        assert!(delay.reserve(16_000, 2));
+        assert_eq!(delay.buffer.len(), 32_000);
+        assert!(delay.buffer.iter().all(|&x| x == 0.0));
+    }
 
     #[test]
     fn stream_gain_is_bounded_and_does_not_boost_silence() {

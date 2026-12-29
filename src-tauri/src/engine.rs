@@ -918,6 +918,9 @@ impl StudioEngine {
         let value = muted.unwrap_or(!source.muted);
         source.muted = value;
         channel.config.muted = value;
+        if value {
+            channel.reset_processing();
+        }
         Ok(value)
     }
 
@@ -934,13 +937,17 @@ impl StudioEngine {
             .ok_or_else(|| missing("audio source", &source.id))?;
         source.sanitize();
         let id = &source.id;
+        let previous = &scene.project.audio_sources[index];
+        let rebind = previous.kind != source.kind || previous.device_spec != source.device_spec;
         let mixer_source = scene
             .mixer
             .source_mut(id)
             .ok_or_else(|| missing("audio source", id))?;
         mixer_source.config = source.clone();
-        let previous = &scene.project.audio_sources[index];
-        if previous.kind != source.kind || previous.device_spec != source.device_spec {
+        if source.muted || rebind {
+            mixer_source.reset_processing();
+        }
+        if rebind {
             let input = scene.audio_input(&source);
             scene.audio_sources.insert(id.clone(), input);
         }

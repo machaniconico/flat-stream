@@ -574,9 +574,13 @@ mod tests {
             assert!(json.get(key).is_none());
         }
         cfg.mono_downmix = true;
-        cfg.sync_offset_ms = -999;
+        let mut legacy = serde_json::to_value(&cfg).unwrap();
+        legacy["sync_offset_ms"] = (-999).into();
+        cfg = serde_json::from_value(legacy).unwrap();
         cfg.sanitize();
-        assert_eq!(cfg.sync_offset_ms, -500);
+        assert_eq!(cfg.sync_offset_ms, 0);
+        assert!(serde_json::to_value(&cfg).unwrap().get("sync_offset_ms").is_none());
+        cfg.sync_offset_ms = 150;
         let saved = serde_json::to_value(&cfg).unwrap();
         assert_eq!(serde_json::from_value::<AudioSourceConfig>(saved).unwrap(), cfg);
     }

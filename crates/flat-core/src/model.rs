@@ -1318,8 +1318,12 @@ pub struct AudioSourceConfig {
     pub noise_gate_db: f32,
     #[serde(default = "default_limiter_enabled")]
     pub limiter_enabled: bool,
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub sync_offset_ms: i32,
+    #[serde(
+        default,
+        skip_serializing_if = "is_zero_u32",
+        deserialize_with = "deserialize_sync_offset_ms"
+    )]
+    pub sync_offset_ms: u32,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub balance: f32,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1362,8 +1366,33 @@ pub fn sanitize_cutoff(hz: f32, min: f32, max: f32) -> f32 {
     if hz.is_finite() && hz > 0.0 { hz.clamp(min, max) } else { 0.0 }
 }
 
-fn is_zero_i32(value: &i32) -> bool {
-    *value == 0
+fn deserialize_sync_offset_ms<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
+    use serde::de::{Error, Unexpected, Visitor};
+
+    struct Offset;
+    impl Visitor<'_> for Offset {
+        type Value = u32;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an integer from -2147483648 to 4294967295")
+        }
+
+        fn visit_i64<E: Error>(self, value: i64) -> Result<u32, E> {
+            // Older projects allowed signed offsets.
+            if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&value) {
+                return Err(E::invalid_value(Unexpected::Signed(value), &self));
+            }
+            Ok(value.clamp(0, 2000) as u32)
+        }
+
+        fn visit_u64<E: Error>(self, value: u64) -> Result<u32, E> {
+            u32::try_from(value)
+                .map(|ms| ms.min(2000))
+                .map_err(|_| E::invalid_value(Unexpected::Unsigned(value), &self))
+        }
+    }
+
+    de.deserialize_any(Offset)
 }
 
 fn is_zero_f32(value: &f32) -> bool {
@@ -1455,10 +1484,11 @@ impl AudioSourceConfig {
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
         self.gain_db = finite_or(self.gain_db, 0.0).clamp(-96.0, 24.0);
-        self.sync_offset_ms = self.sync_offset_ms.clamp(-500, 2000);
+        self.sync_offset_ms = self.sync_offset_ms.min(2000);
         self.balance = finite_or(self.balance, 0.0).clamp(-1.0, 1.0);
         for band in [&mut self.eq_low_db, &mut self.eq_mid_db, &mut self.eq_high_db] {
-            *band = finite_or(*band, 0.0).clamp(-12.0, 12.0);
+            let db = finite_or(*band, 0.0).clamp(-12.0, 12.0);
+            *band = if db == 0.0 { 0.0 } else { db };
         }
         self.pre_gain_db = finite_or(self.pre_gain_db, 0.0).clamp(-30.0, 30.0);
         self.high_pass_hz = sanitize_cutoff(self.high_pass_hz, 20.0, 500.0);

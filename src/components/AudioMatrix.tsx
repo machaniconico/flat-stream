@@ -187,8 +187,18 @@ export function Meter({ label, reading }: { label: string; reading: MeterReading
   );
 }
 
+const EQ_BANDS = [["eq_low_db", "Low 120 Hz"], ["eq_mid_db", "Mid 1 kHz"], ["eq_high_db", "High 8 kHz"]] as const;
+const EQ_PRESETS = [
+  ["フラット", { eq_low_db: 0, eq_mid_db: 0, eq_high_db: 0 }],
+  ["声くっきり", { eq_low_db: -2, eq_mid_db: 3, eq_high_db: 2 }],
+  ["ラジオ風", { eq_low_db: 4, eq_mid_db: -1, eq_high_db: 1 }],
+  ["低音カット", { eq_low_db: -6, eq_mid_db: 1, eq_high_db: 1 }],
+] as const;
+
 function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
   const patch = (changes: Partial<AudioSourceConfig>) => useStudio.getState().patchAudio(source.id, changes);
+  const activePreset = EQ_PRESETS.find(([, gains]) =>
+    EQ_BANDS.every(([key]) => Math.abs((source[key] ?? 0) - gains[key]) < 1e-4));
   const pan = source.balance ?? 0;
   const offset = source.sync_offset_ms ?? 0;
   const threshold = source.expander_threshold_db ?? -80;
@@ -198,9 +208,8 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
     <Disclosure title="詳細 DSP / 同期" status={<span className="num text-muted">{offset} ms</span>}>
       <div className="space-y-2">
         <RecordingTracks mask={source.record_tracks} onChange={(record_tracks) => patch({ record_tracks })} />
-        <NumberField label="同期オフセット (ms)" value={offset} min={-500} max={2000}
-          onCommit={(ms) => patch({ sync_offset_ms: Math.round(ms) })} />
-        {offset < 0 && <p className="text-warn">負の値は保存されますが、音声を早めることはできません。</p>}
+        <NumberField integer label="同期オフセット (ms)" value={offset} min={0} max={2000}
+          valueText={`${offset} ms`} onCommit={(ms) => patch({ sync_offset_ms: ms })} />
         <Slider label="L/R バランス" min={-1} max={1} step={0.01} value={pan}
           display={pan ? `${pan < 0 ? "L" : "R"} ${Math.round(Math.abs(pan) * 100)}%` : "中央"}
           onChange={(balance) => patch({ balance })} />
@@ -250,13 +259,20 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
           onChange={(expander_ratio) => patch({ expander_ratio })} />
         <div className="flex items-center justify-between border-t border-line pt-2">
           <h4 className="heading">3 バンド EQ</h4>
-          <button type="button" className="btn btn-quiet" onClick={() =>
-            patch({ eq_low_db: 0, eq_mid_db: 0, eq_high_db: 0 })}>EQ をリセット</button>
+          {!activePreset && <span className="text-[11px] text-muted">カスタム</span>}
         </div>
-        {([["eq_low_db", "Low 120 Hz"], ["eq_mid_db", "Mid 1 kHz"], ["eq_high_db", "High 6 kHz"]] as const)
+        <div role="group" aria-label="EQ プリセット" className="grid grid-cols-2 gap-1">
+          {EQ_PRESETS.map(([name, gains]) => (
+            <button key={name} type="button" className="btn btn-quiet min-w-0 aria-pressed:bg-raised"
+              aria-pressed={activePreset?.[0] === name} onClick={() => patch(gains)}>
+              {name}
+            </button>
+          ))}
+        </div>
+        {EQ_BANDS
           .map(([key, label]) => (
             <Slider key={key} label={label} min={-12} max={12} step={0.5} value={source[key] ?? 0}
-              display={`${(source[key] ?? 0).toFixed(1)} dB`} onChange={(db) => patch({ [key]: db })} />
+              display={`${formatDb(source[key] ?? 0)} dB`} onChange={(db) => patch({ [key]: db })} />
           ))}
       </div>
     </Disclosure>

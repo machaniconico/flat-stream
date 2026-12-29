@@ -164,6 +164,7 @@ export interface AudioSourceConfig {
   ducking_amount_db?: number;
   ducking_threshold_db?: number;
   noise_gate_db: number;
+  /** Whole milliseconds of delay (0–2000). Omitted at zero. */
   sync_offset_ms?: number;
   balance?: number;
   mono_downmix?: boolean;
