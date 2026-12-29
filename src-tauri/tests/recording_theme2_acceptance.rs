@@ -780,20 +780,21 @@ exec ffmpeg "$@"
     let (name, contents) = (
         "ffmpeg-with-slow-exit.cmd",
         r#"@echo off
+set "dir=%~dp0"
 set "args=%*"
 :next
 if "%~1"=="" goto normal
 if "%~1"=="rawvideo" goto recording
-shift
+shift /1
 goto next
 :recording
-mkdir "%~dp0first-recording" 2>nul
+mkdir "%dir%first-recording" 2>nul
 if errorlevel 1 goto normal
 ffmpeg %args%
 if errorlevel 1 exit /b 1
-type nul > "%~dp0finalizing"
+type nul > "%dir%finalizing"
 for /l %%i in (1,1,20) do (
-    if exist "%~dp0release" exit /b 0
+    if exist "%dir%release" exit /b 0
     ping -n 2 127.0.0.1 >nul
 )
 exit /b 1
