@@ -835,8 +835,13 @@ fn active_and_finalizing_segments_block_highlight_clip_overwrite_across_rename_a
     let original = dir.path().join("alias_part001.mp4");
     let renamed = dir.path().join("renamed-first.mp4");
     let hard_link = dir.path().join("hard-link-first.mp4");
-    fs::rename(&original, &renamed).unwrap();
-    fs::hard_link(&renamed, &hard_link).unwrap();
+    #[cfg(unix)]
+    {
+        fs::rename(&original, &renamed).unwrap();
+        fs::hard_link(&renamed, &hard_link).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::hard_link(&original, &hard_link).unwrap();
     let unrelated = dir.path().join("unrelated-highlight.mp4");
     studio
         .export_highlight_clip(unrelated.clone(), false, None)
@@ -856,7 +861,10 @@ fn active_and_finalizing_segments_block_highlight_clip_overwrite_across_rename_a
             "changed {alias:?}"
         );
     };
+    #[cfg(unix)]
     assert_rejected(&renamed);
+    #[cfg(not(unix))]
+    assert_rejected(&original);
     assert_rejected(&hard_link);
 
     probe.samples(0, 1_000_000);
@@ -869,6 +877,8 @@ fn active_and_finalizing_segments_block_highlight_clip_overwrite_across_rename_a
     wait_until("encoder shutdown to enter the finalizer", || {
         finalizing.exists()
     });
+    #[cfg(not(unix))]
+    fs::rename(&original, &renamed).unwrap();
     let active_alias = dir.path().join("hard-link-second.mp4");
     fs::hard_link(dir.path().join("alias_part002.mp4"), &active_alias).unwrap();
     assert_rejected(&active_alias);
