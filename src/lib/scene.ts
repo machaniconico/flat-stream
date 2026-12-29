@@ -14,6 +14,7 @@ import type {
   Project,
   Rect,
   Slide,
+  SubtitleStyle,
   SnapResult,
   Transform,
   Widget,
@@ -570,7 +571,7 @@ export function initialSubtitle(project: Project): SubtitleDisplay {
 
 export type Overlay =
   | { type: "comment"; key: string; comment: Pick<CommentItem, "author" | "message" | "platform">; layer: Layer }
-  | { type: "subtitle"; key: string; text: string; translation: string | null; layer: Layer };
+  | { type: "subtitle"; style: SubtitleStyle; key: string; text: string; translation: string | null; layer: Layer };
 
 export type StackItem = Overlay | { type: "layer"; key: string; layer: Layer };
 
@@ -637,6 +638,7 @@ export function resolveOverlays(
       if (live && !text.trim()) continue;
       place({
         type: "subtitle",
+        style: project.subtitle_style ?? "classic",
         key: layer.id,
         text: live ? live.text : layer.kind.text,
         translation: live?.translation?.trim() || null,
@@ -664,6 +666,7 @@ export function resolveOverlays(
   if (live && subtitleEnabled && !hasSubtitleLayer && liveShown.trim()) {
     generate({
       type: "subtitle",
+      style: project.subtitle_style ?? "classic",
       key: `live-${live.id}`,
       text: live.text,
       translation: live.translation?.trim() || null,

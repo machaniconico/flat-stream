@@ -935,3 +935,32 @@ pub async fn connect_chat_with_oauth(
         .await
         .map_err(|_| OAUTH_TASK)?
 }
+
+use crate::{subtitle_export::SubtitleExportResult, whisper_models::WhisperModelInfo};
+use flat_core::SubtitleStyle;
+use flat_output::SubtitleFormat;
+
+#[tauri::command]
+pub async fn list_whisper_models(studio: Studio<'_>) -> StudioResult<Vec<WhisperModelInfo>> {
+    blocking(studio, StudioEngine::list_whisper_models).await
+}
+
+#[tauri::command]
+pub async fn download_whisper_model(studio: Studio<'_>, model_id: String) -> StudioResult<WhisperModelInfo> {
+    blocking(studio, move |engine| engine.download_whisper_model(&model_id)).await
+}
+
+#[tauri::command]
+pub async fn delete_whisper_model(studio: Studio<'_>, model_id: String) -> StudioResult<WhisperModelInfo> {
+    blocking(studio, move |engine| engine.delete_whisper_model(&model_id)).await
+}
+
+#[tauri::command]
+pub fn set_subtitle_style(studio: Studio<'_>, style: SubtitleStyle) -> StudioResult<SubtitleStyle> {
+    studio.set_subtitle_style(style)
+}
+
+#[tauri::command]
+pub async fn export_subtitles(studio: Studio<'_>, format: SubtitleFormat, path: Option<String>) -> StudioResult<SubtitleExportResult> {
+    blocking(studio, move |engine| engine.export_subtitles(format, path)).await
+}

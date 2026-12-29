@@ -612,7 +612,7 @@ impl Renderer for SoftwareRenderer {
         } else {
             project.canvas_height
         };
-        let mut frame = self.render_internal(slide, width, height, Self::identity_mapping(), None, WidgetSnapshot::new(project.comments.last()))?;
+        let mut frame = self.render_internal(slide, width, height, Self::identity_mapping(), None, WidgetSnapshot::new(project.comments.last()).with_subtitle_style(project.subtitle_style))?;
         apply_smart_zoom(&mut frame, &project.smart_zoom);
         Ok(frame)
     }
@@ -652,7 +652,7 @@ impl Renderer for SoftwareRenderer {
             portrait_spec.height,
             auto_reframe,
         );
-        let widgets = WidgetSnapshot::new(project.comments.last());
+        let widgets = WidgetSnapshot::new(project.comments.last()).with_subtitle_style(project.subtitle_style);
         let mut landscape = self.render_internal(
             slide,
             landscape_spec.width,
@@ -951,8 +951,7 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
             }
         }
         LayerKind::SubtitleOverlay { text, .. } => {
-            region.fill_rect(frame, 0, 0, w, h, [12, 12, 16, 190], 1.0);
-            draw_subtitle(frame, region, text);
+            draw_subtitle(frame, region, text, widgets.subtitle_style);
         }
     }
 }
@@ -977,7 +976,8 @@ fn subtitle_glyph(ch: char) -> &'static [u8] {
     &DATA[fallback..fallback + SIZE]
 }
 
-fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str) {
+fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str, style: flat_core::SubtitleStyle) {
+    use flat_core::SubtitleStyle;
     let lines = text.lines().take(2);
     let count = lines.clone().count().max(1) as i64;
     let width = i64::from(region.full_w);
@@ -986,6 +986,19 @@ fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str) {
     let line_width = |line: &str| line.chars().map(advance).sum::<i64>();
     let max_width = (width - 8).max(0);
     let longest = lines.clone().map(line_width).max().unwrap_or(0).max(1);
+    let band_top = match style {
+        SubtitleStyle::Cinema => {
+            let top = height / 4;
+            region.fill_rect(frame, 0, top, width, height - top, [8, 10, 14, 196], 1.0);
+            top
+        }
+        SubtitleStyle::Classic => {
+            region.fill_rect(frame, 0, 0, width, height, [12, 12, 16, 190], 1.0);
+            0
+        }
+        _ => 0,
+    };
+    let height = height - band_top;
     let scale = (max_width / longest).min(height / (count * 19)).clamp(1, 3);
     let ellipsis = "...";
     let ellipsis_width = line_width(ellipsis) * scale;
@@ -1015,8 +1028,21 @@ fn draw_subtitle(frame: &mut Frame, region: LayerRegion, text: &str) {
             (line, "")
         };
         let x = ((width - rendered_width) / 2).max(4);
-        let y = top + index as i64 * step;
-        draw_glyphs(frame, region, prefix.chars().chain(suffix.chars()), (x, y), scale, color);
+        let y = if style == SubtitleStyle::Cinema { band_top + top.max(0) } else { top } + index as i64 * step;
+        let chars = prefix.chars().chain(suffix.chars());
+        if style == SubtitleStyle::Youtube && rendered_width > 0 {
+            region.fill_rect(frame, x - 4, y - scale, rendered_width + 8, 18 * scale, [8, 8, 12, 216], 1.0);
+        }
+        if style == SubtitleStyle::Outline {
+            for dx in [-scale, 0, scale] {
+                for dy in [-scale, 0, scale] {
+                    if dx != 0 || dy != 0 {
+                        draw_glyphs(frame, region, chars.clone(), (x + dx, y + dy), scale, [8, 10, 14, 245]);
+                    }
+                }
+            }
+        }
+        draw_glyphs(frame, region, chars, (x, y), scale, color);
     }
 }
 
@@ -1121,11 +1147,11 @@ fn overflowing_subtitle_keeps_its_start_and_draws_an_ellipsis() {
     let mut frame = Frame::new(160, 64);
     let region = LayerRegion { full_w: 160, full_h: 64, x0: 0, y0: 0 };
     let text = "日".repeat(20) + "\nHello";
-    draw_subtitle(&mut frame, region, &text);
+    draw_subtitle(&mut frame, region, &text, flat_core::SubtitleStyle::Classic);
     assert!((0..32).any(|y| (4..20).any(|x| frame.pixel(x, y) == Some([255; 4]))));
 
     let mut expected = Frame::new(160, 64);
-    draw_subtitle(&mut expected, region, &("日".repeat(8) + "...\nHello"));
+    draw_subtitle(&mut expected, region, &("日".repeat(8) + "...\nHello"), flat_core::SubtitleStyle::Classic);
     assert_eq!(frame.data, expected.data);
 }
 

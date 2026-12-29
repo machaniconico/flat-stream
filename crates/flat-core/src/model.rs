@@ -2388,9 +2388,27 @@ pub struct StudioMacro {
     pub steps: Vec<MacroStep>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleStyle {
+    #[default]
+    Classic,
+    Outline,
+    Youtube,
+    Cinema,
+}
+
+impl SubtitleStyle {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Classic
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "SubtitleStyle::is_default")]
+    pub subtitle_style: SubtitleStyle,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soundboard: Vec<SoundPad>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2421,6 +2439,7 @@ pub struct Project {
 impl Default for Project {
     fn default() -> Self {
         Self {
+            subtitle_style: SubtitleStyle::Classic,
             name: "Untitled".to_string(),
             canvas_width: DEFAULT_CANVAS_WIDTH,
             canvas_height: DEFAULT_CANVAS_HEIGHT,

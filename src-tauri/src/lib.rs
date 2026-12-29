@@ -16,6 +16,8 @@ mod output;
 pub use output::RecordingProbe;
 pub mod updater;
 pub mod whisper;
+pub mod whisper_models;
+pub mod subtitle_export;
 
 pub use output::{
     DigestExportFailure, DigestExportResult, OutputStatus, PreflightCheckItem, PreflightReport,
@@ -41,6 +43,12 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
             let engine = app.state::<Arc<engine::StudioEngine>>().inner().clone();
+            if let Ok(dir) = app.path().app_local_data_dir().or_else(|_| app.path().app_data_dir()) {
+                engine.set_whisper_models_dir(dir.join("models"));
+            }
+            if let Ok(dir) = app.path().download_dir().or_else(|_| app.path().app_local_data_dir()) {
+                engine.set_subtitle_export_dir(dir);
+            }
             let preview = Arc::new(preview_surface::PreviewSurfaceManager::new(engine.clone()));
             app.manage((engine, preview.clone()));
             app.manage(preview.clone());
@@ -130,6 +138,11 @@ pub fn run() {
             commands::add_audio_source,
             commands::remove_audio_source,
             commands::poll_audio_meters,
+            commands::list_whisper_models,
+            commands::download_whisper_model,
+            commands::delete_whisper_model,
+            commands::set_subtitle_style,
+            commands::export_subtitles,
             commands::start_whisper_subtitles,
             commands::stop_whisper_subtitles,
             commands::get_whisper_status,

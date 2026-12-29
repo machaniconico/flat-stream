@@ -493,6 +493,7 @@ export function drawOverlays(
 ) {
   const { spec, scale, offsetX, offsetY } = viewTransform(project, vertical);
   for (const overlay of overlays) {
+    if (exactCover && overlay.type === "subtitle" && (project.subtitle_style ?? "classic") !== "classic") continue;
     const t = overlay.layer.transform;
     // 内容は flat-render と同じく画面外クランプ前の矩形に配置する
     const r = { x: offsetX + t.x * scale, y: offsetY + t.y * scale, width: t.width * scale, height: t.height * scale };
@@ -525,7 +526,50 @@ export function drawOverlays(
   }
 }
 
+function drawStyledSubtitle(ctx: CanvasRenderingContext2D, overlay: Extract<Overlay, { type: "subtitle" }>, r: Rect) {
+  const { style, text, translation } = overlay;
+  const lines = translation ? [text, translation] : text.split(/\r?\n/, 2);
+  const top = style === "cinema" ? r.height / 4 : 0;
+  const height = r.height - top;
+  const cx = r.x + r.width / 2;
+  ctx.beginPath();
+  ctx.rect(r.x, r.y + top, r.width, height);
+  ctx.clip();
+  if (style === "cinema") {
+    ctx.fillStyle = "rgba(8,10,14,0.77)";
+    ctx.fillRect(r.x, r.y + top, r.width, height);
+  }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  const step = height / lines.length;
+  const pad = Math.min(r.width * 0.08, step * 0.16);
+  const limit = r.width - pad * 2;
+  lines.forEach((line, i) => {
+    if (!line) return;
+    const cy = r.y + top + step * (i + 0.5);
+    const size = height * (lines.length === 1 ? 0.42 : i ? 0.27 : 0.34);
+    ctx.font = `${i ? 500 : 700} ${size}px ${FONT_STACK}`;
+    if (style === "youtube") {
+      const width = Math.min(r.width, ctx.measureText(line).width + 2 * pad);
+      const boxHeight = Math.min(step, size * 1.36);
+      ctx.fillStyle = "rgba(8,8,12,0.85)";
+      ctx.fillRect(cx - width / 2, cy - boxHeight / 2, width, boxHeight);
+    } else if (style === "outline") {
+      ctx.strokeStyle = "rgba(8,10,14,0.96)";
+      ctx.lineWidth = Math.max(1, size / 8);
+      ctx.lineJoin = "round";
+      ctx.strokeText(line, cx, cy, limit);
+    }
+    ctx.fillStyle = i ? "#8fdcec" : "#ffffff";
+    ctx.fillText(line, cx, cy, limit);
+  });
+}
+
 function drawOverlayContent(ctx: CanvasRenderingContext2D, overlay: Overlay, r: Rect, canvasWidth: number, radius: number) {
+  if (overlay.type === "subtitle" && overlay.style !== "classic") {
+    drawStyledSubtitle(ctx, overlay, r);
+    return;
+  }
   roundedPath(ctx, r, radius);
   ctx.fillStyle = "#10141b";
   ctx.fill();

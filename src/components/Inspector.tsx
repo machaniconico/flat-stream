@@ -1,3 +1,4 @@
+import { SubtitleStyleSelect } from "./SubtitleStyleSelect";
 import type { StudioApi } from "../lib/studioApi";
 import { GuestEditor } from "./Guest";
 import { useEffect, useId, useRef, useState } from "react";
@@ -348,15 +349,18 @@ function KindEditor({ layer }: { layer: Layer }) {
       );
     case "subtitle_overlay":
       return (
-        <label className="block">
-          <span className="label">待機中の字幕（ライブ字幕が優先されます）</span>
-          <textarea
-            className="field"
-            rows={2}
-            value={kind.text}
-            onChange={(event) => setKind({ ...kind, text: event.target.value })}
-          />
-        </label>
+        <>
+          <SubtitleStyleSelect />
+          <label className="block">
+            <span className="label">待機中の字幕（ライブ字幕が優先されます）</span>
+            <textarea
+              className="field"
+              rows={2}
+              value={kind.text}
+              onChange={(event) => setKind({ ...kind, text: event.target.value })}
+            />
+          </label>
+        </>
       );
   }
 }

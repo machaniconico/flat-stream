@@ -33,3 +33,7 @@ wry = { version = "0.58.2", default-features = false }
 [[test]]
 name = "recording_theme2_acceptance"
 path = "tests/support/recording_theme2.rs"
+
+[[test]]
+name = "captions_theme4_acceptance"
+path = "tests/support/captions_theme4.rs"

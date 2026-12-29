@@ -111,6 +111,8 @@ impl PreviewProfile {
 }
 
 pub struct StudioEngine {
+    pub(crate) models_dir: OnceLock<std::path::PathBuf>,
+    pub(crate) subtitle_export_dir: OnceLock<std::path::PathBuf>,
     preview_profile: Option<Mutex<PreviewProfile>>,
     // Keep discovery off the scene lock. Capabilities reuse the latest picker scan.
     video_specs: Mutex<Option<Vec<String>>>,
@@ -253,6 +255,7 @@ impl SubtitleDisplay {
 
 #[cfg(windows)]
 pub(crate) struct SurfaceSample {
+    pub subtitle_style: flat_core::SubtitleStyle,
     pub slide: Slide,
     pub frames: HashMap<String, Frame>,
     pub comment: Option<CommentItem>,
@@ -467,6 +470,8 @@ impl StudioEngine {
             os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),
             preview_profile: PreviewProfile::from_env(),
             video_specs: Mutex::default(),
+            models_dir: OnceLock::new(),
+            subtitle_export_dir: OnceLock::new(),
             whisper: Mutex::default(),
             chat: Mutex::default(),
             scene,
@@ -1141,6 +1146,11 @@ impl StudioEngine {
         lock(&self.scene).push_subtitle(subtitle, epoch_ms())
     }
 
+    pub fn set_subtitle_style(&self, style: flat_core::SubtitleStyle) -> StudioResult<flat_core::SubtitleStyle> {
+        lock(&self.scene).project.subtitle_style = style;
+        Ok(style)
+    }
+
     pub fn clear_subtitle(&self) {
         let mut scene = lock(&self.scene);
         scene.end_subtitle_cue(epoch_ms());
@@ -1232,11 +1242,11 @@ impl StudioState {
     }
 
     fn end_subtitle_cue(&mut self, at_ms: u64) {
+        if !matches!(self.subtitle, SubtitleDisplay::Live(_)) {
+            return;
+        }
         if let Some(last) = self.subtitle_history.back_mut() {
-            last.end_ms = last.end_ms.min(at_ms);
-            if last.end_ms <= last.start_ms {
-                self.subtitle_history.pop_back();
-            }
+            last.end_ms = last.end_ms.min(at_ms.max(last.start_ms.saturating_add(1)));
         }
     }
 
@@ -1578,7 +1588,7 @@ impl StudioState {
                 size,
                 project.dual_canvas.auto_reframe,
                 &frames,
-                flat_render::WidgetSnapshot::new(comment.as_ref()),
+                flat_render::WidgetSnapshot::new(comment.as_ref()).with_subtitle_style(project.subtitle_style),
             )
             .map_err(err)?;
         let zoom = self.os_smart_zoom_override.as_ref()
@@ -1733,10 +1743,19 @@ impl StudioState {
         if transitioning && !slot.as_ref().and_then(|t| t.timing).unwrap_or(slide.transition).kind.is_default() {
             return Err("CPU transition".into());
         }
-        // WebView draws comment and subtitle text using the system fonts.
-        slide.layers.retain(|l| !matches!(l.kind, LayerKind::CommentPin { .. } | LayerKind::SubtitleOverlay { .. }));
+        // WebView redraws comments and Classic captions using system fonts.
+        let subtitle_style = self.project.subtitle_style;
+        if !subtitle_style.is_default() {
+            self.add_overlays(&mut slide);
+        }
+        slide.layers.retain(|l| match l.kind {
+            LayerKind::CommentPin { .. } => false,
+            LayerKind::SubtitleOverlay { .. } => !subtitle_style.is_default(),
+            _ => true,
+        });
         let (frames, comment) = self.capture_sample(&mut slide, !program, false, None)?;
         Ok(SurfaceSample {
+            subtitle_style,
             slide, frames, comment,
             source: (self.project.canvas_width, self.project.canvas_height),
             target: preview_render_size(self.canvas(vertical)),

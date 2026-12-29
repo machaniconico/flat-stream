@@ -394,7 +394,28 @@ export interface StudioMacro {
   steps: MacroStep[];
 }
 
+export const SUBTITLE_STYLES = ["classic", "outline", "youtube", "cinema"] as const;
+export type SubtitleStyle = typeof SUBTITLE_STYLES[number];
+export type SubtitleFormat = "srt" | "vtt";
+export interface SubtitleExportResult {
+  path: string;
+  cueCount: number;
+}
+export interface WhisperModelInfo {
+  id: string;
+  label: string;
+  fileName: string;
+  sizeBytes: number;
+  installed: boolean;
+  modelPath: string | null;
+  installedBytes: number | null;
+  downloading: boolean;
+  downloadedBytes: number;
+  totalBytes: number | null;
+}
+
 export interface Project {
+  subtitle_style?: SubtitleStyle;
   soundboard?: SoundPad[];
   macros?: StudioMacro[];
   stream_targets?: StreamTarget[];

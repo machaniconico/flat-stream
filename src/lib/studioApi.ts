@@ -4,6 +4,7 @@ import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 import { createBrowserApi, type BrowserEngineOptions } from "./browserEngine";
 import type {
   GuestAudioStatus, GuestMixSettings, IceServerConfig, SignalRoom, SignalingStatus,
+  SubtitleStyle, SubtitleFormat, SubtitleExportResult, WhisperModelInfo,
   SoundPad,
   StudioMacro,
   AudioCaptureTarget,
@@ -151,6 +152,11 @@ export interface StudioApi {
   addHighlightMarker(marker: HighlightMarker): Promise<HighlightMarker>;
   exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<DigestExportResult>;
   exportHighlightClip(path: string, vertical: boolean, markerId: string | null, includeSubtitles?: boolean, durationSecs?: number): Promise<ExportInfo>;
+  listWhisperModels(): Promise<WhisperModelInfo[]>;
+  downloadWhisperModel(modelId: string): Promise<WhisperModelInfo>;
+  deleteWhisperModel(modelId: string): Promise<WhisperModelInfo>;
+  setSubtitleStyle(style: SubtitleStyle): Promise<SubtitleStyle>;
+  exportSubtitles(format: SubtitleFormat, path?: string | null): Promise<SubtitleExportResult>;
   pushSubtitle(subtitle: SubtitleEntry): Promise<SubtitleEntry>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(enabled: boolean | null): Promise<boolean>;
@@ -281,6 +287,11 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
       invoke("export_highlight_digest", { outputDir, vertical, markerIds, includeSubtitles }),
     exportHighlightClip: (path, vertical, markerId, includeSubtitles, durationSecs) =>
       invoke("export_highlight_clip", { path, vertical, markerId, includeSubtitles, durationSecs }),
+    listWhisperModels: () => invoke("list_whisper_models"),
+    downloadWhisperModel: (modelId) => invoke("download_whisper_model", { modelId }),
+    deleteWhisperModel: (modelId) => invoke("delete_whisper_model", { modelId }),
+    setSubtitleStyle: (style) => invoke("set_subtitle_style", { style }),
+    exportSubtitles: (format, path) => invoke("export_subtitles", { format, path: path ?? null }),
     pushSubtitle: (subtitle) => invoke("push_subtitle", { subtitle }),
     clearSubtitle: () => invoke("clear_subtitle"),
     toggleSubtitleOverlay: (enabled) => invoke("toggle_subtitle_overlay", { enabled }),

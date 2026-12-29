@@ -3,7 +3,7 @@ import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
 import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
-import { MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
+import { SUBTITLE_STYLES, MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
 type Json = Record<string, unknown>;
@@ -429,6 +429,7 @@ export function parseDirector(raw: Json): DirectorConfig {
 /** Match serde skip_serializing_if while keeping explicit defaults in the editor. */
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
+  if (rest.subtitle_style === "classic") delete rest.subtitle_style;
   rest.audio_sources = project.audio_sources.map(sanitizeAudio);
   rest.output = sparseQuality(project.output);
   if (!rest.output.auto_remux_mp4) delete rest.output.auto_remux_mp4;
@@ -628,6 +629,7 @@ export function parseProject(json: string): Project {
       label: str(h.label, "highlight.label", ""),
       duration_ms: integer(h.duration_ms, "highlight.duration_ms", 0),
     })),
+    subtitle_style: oneOf(raw.subtitle_style, SUBTITLE_STYLES, "subtitle_style", "classic"),
     subtitles: list(raw.subtitles, "subtitles").map((s) => {
       const start_ms = integer(s.start_ms, "subtitle.start_ms");
       return {

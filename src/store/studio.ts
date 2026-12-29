@@ -54,6 +54,7 @@ import type {
   TextureShareCapability,
   VirtualCameraCapability,
   UpdateCheckResult, UpdateInstallPlan,
+  SubtitleStyle,
   WhisperConfig,
   WhisperStatus,
 } from "../lib/types";
@@ -207,6 +208,7 @@ export interface StudioState {
   exportHighlightDigest(outputDir: string | null, vertical: boolean, markerIds: string[], includeSubtitles?: boolean): Promise<void>;
   exportClip(vertical: boolean, markerId: string | null, path: string, includeSubtitles?: boolean, durationSecs?: number): Promise<void>;
   pushSubtitle(input: { speaker: string; text: string; translation: string }): Promise<boolean>;
+  setSubtitleStyle(style: SubtitleStyle): Promise<void>;
   clearSubtitle(): Promise<void>;
   toggleSubtitleOverlay(): Promise<void>;
 
@@ -1963,6 +1965,12 @@ export const useStudio = create<StudioState>()((set, get) => {
       // 応答待ちの間に消去・別の表示操作が入ったら、古い表示で上書きしない
       if (seq === subtitleSeq && epoch === projectEpoch) set({ subtitle: { state: "live", entry } });
       return true;
+    },
+
+    async setSubtitleStyle(style) {
+      const epoch = projectEpoch;
+      const applied = await write("字幕スタイルの変更に失敗しました", () => api().setSubtitleStyle(style));
+      if (applied && epoch === projectEpoch) patchProject(() => ({ subtitle_style: applied }));
     },
 
     async clearSubtitle() {

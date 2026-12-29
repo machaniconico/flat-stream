@@ -1,3 +1,4 @@
+import { SubtitleStyleSelect } from "./SubtitleStyleSelect";
 import { oauthError } from "../lib/oauth";
 import { clipPath } from "../lib/clipBuffer";
 import { Check, Clapperboard, Flag, MessageSquarePlus, Pin, PinOff, Play, Plus, Smartphone, Trash2 } from "lucide-react";
@@ -5,7 +6,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent 
 import { formatClock } from "../lib/format";
 import { PrivateInput } from "./PrivateInput";
 import { translationEndpoints, validTranslationEndpoint } from "../lib/translation";
-import { DIGEST_LIMIT, type ChatPlatform, type TranslationProvider, type WhisperMode } from "../lib/types";
+import { DIGEST_LIMIT, type ChatPlatform, type TranslationProvider, type WhisperMode, type WhisperModelInfo, type SubtitleFormat } from "../lib/types";
 import { defaultDirector } from "../lib/presets";
 import { isOnAir, makeId, useStudio } from "../store/studio";
 import { GuestList } from "./Guest";
@@ -178,6 +179,124 @@ function LiveChat() {
   );
 }
 
+function WhisperModels({ disabled, onSelect, onDelete }: {
+  disabled: boolean;
+  onSelect: (path: string) => void;
+  onDelete: (path: string) => void;
+}) {
+  const api = useStudio((s) => s.api);
+  const [models, setModels] = useState<WhisperModelInfo[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failure, setFailure] = useState("");
+  const [listError, setListError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const polling = Boolean(busy) || models.some((m) => m.downloading);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      try {
+        const list = await api.listWhisperModels();
+        if (!cancelled) {
+          setModels(list);
+          setListError("");
+        }
+      } catch (error) {
+        if (!cancelled) setListError(String(error));
+      }
+      if (polling && !cancelled) timer = setTimeout(refresh, 400);
+    };
+    void refresh();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [api, polling, retry]);
+
+  const change = async (model: WhisperModelInfo) => {
+    setFailure("");
+    setBusy(model.id);
+    try {
+      const result = model.installed
+        ? await api.deleteWhisperModel(model.id)
+        : await api.downloadWhisperModel(model.id);
+      setModels((list) => list.map((m) => m.id === result.id ? result : m));
+      if (model.installed && model.modelPath) onDelete(model.modelPath);
+      else if (result.modelPath) onSelect(result.modelPath);
+    } catch (error) {
+      setFailure(String(error));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="space-y-1.5">
+      {api.backend === "browser" && <p className="text-xs text-muted">ブラウザ版ではモデルの導入をシミュレートします。</p>}
+      {(failure || listError) && <p role="alert" className="break-words text-warn">{failure || listError}</p>}
+      {listError && <button type="button" className="btn"
+        onClick={() => { setListError(""); setRetry(retry + 1); }}>再読み込み</button>}
+      {!models.length && !listError && <p role="status" className="text-xs text-muted">モデルを確認中…</p>}
+      <ul className="divide-y divide-line">
+        {models.map((m) => (
+          <li key={m.id} aria-label={`Whisper モデル ${m.id}`} className="space-y-1 py-1.5 text-xs">
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <strong>{m.id}</strong>
+              <span>{m.label}</span>
+              <span className="num text-muted">{Math.ceil(m.sizeBytes / 1048576)} MiB</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-auto text-muted">{m.installed ? "導入済み" : "未導入"}</span>
+              {m.installed && <button type="button" className="btn" disabled={disabled || !!busy || !m.modelPath}
+                onClick={() => m.modelPath && onSelect(m.modelPath)}>適用</button>}
+              <button type="button" className="btn" disabled={disabled || !!busy || m.downloading}
+                onClick={() => void change(m)}>{m.installed ? "削除" : "ワンクリック DL"}</button>
+            </div>
+            {(m.downloading || (busy === m.id && !m.installed)) && (
+              <div className="flex items-center gap-2">
+                <progress className="min-w-0 flex-1" aria-label={`${m.id} のダウンロード`}
+                  value={m.totalBytes ? m.downloadedBytes : undefined} max={m.totalBytes ?? m.sizeBytes} />
+                <span className="num">{(m.downloadedBytes / 1048576).toFixed(1)} MiB</span>
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function SubtitleExport() {
+  const api = useStudio((s) => s.api);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [saved, setSaved] = useState("");
+  const save = async (format: SubtitleFormat) => {
+    setBusy(true);
+    setFailure("");
+    setSaved("");
+    try {
+      const result = await api.exportSubtitles(format);
+      setSaved(`${result.cueCount} 件の字幕を書き出しました（${result.path}）`);
+    } catch (error) {
+      setFailure(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="mt-2 space-y-1.5 border-t border-line pt-2">
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn" disabled={busy} onClick={() => void save("srt")}>SRT 書き出し</button>
+        <button type="button" className="btn" disabled={busy} onClick={() => void save("vtt")}>VTT 書き出し</button>
+      </div>
+      {failure && <p role="alert" className="break-words text-warn">{failure}</p>}
+      {saved && <p role="status" className="break-all text-xs text-muted">{saved}</p>}
+    </div>
+  );
+}
+
 function AutoSubtitle({ speaker }: { speaker: string }) {
   const status = useStudio((s) => s.whisperStatus);
   const pending = useStudio((s) => s.pending.whisper);
@@ -309,6 +428,9 @@ function AutoSubtitle({ speaker }: { speaker: string }) {
             }}
           />
         </label>
+        {cli && <WhisperModels disabled={running || pending}
+          onSelect={(path) => { setModelPath(path); setFailure(null); }}
+          onDelete={(path) => setModelPath((current) => current === path ? "" : current)} />}
         {running && !translating && status?.translationTargetLanguage ? (
           <p className="text-xs text-muted">リアルタイム翻訳中（{status.translationTargetLanguage}）</p>
         ) : (
@@ -497,8 +619,9 @@ function SubtitleForm() {
   return (
     <section className="section" aria-label="AI字幕">
       <h3 className="heading mb-2">AI字幕</h3>
-      <div className="mb-2">
+      <div className="mb-2 space-y-2">
         <AutoSubtitle speaker={form.speaker} />
+        <SubtitleStyleSelect />
       </div>
       <form className="space-y-1.5" onSubmit={(event) => void submit(event)}>
         <div className="flex gap-1.5">
@@ -522,6 +645,7 @@ function SubtitleForm() {
             ? `表示中: ${live.text}${live.translation?.trim() ? ` / ${live.translation}` : ""}`
             : "ライブ字幕は送出していません。"}
       </p>
+      <SubtitleExport />
     </section>
   );
 }

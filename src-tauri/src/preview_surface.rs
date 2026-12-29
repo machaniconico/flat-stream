@@ -304,7 +304,7 @@ fn run(
                     cover: s.cover,
                     frames: &s.frames,
                     zoom: Some(&s.zoom),
-                    widgets: WidgetSnapshot::new(s.comment.as_ref()),
+                    widgets: WidgetSnapshot::new(s.comment.as_ref()).with_subtitle_style(s.subtitle_style),
                 },
             })
             .collect();

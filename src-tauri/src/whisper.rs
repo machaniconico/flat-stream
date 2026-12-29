@@ -6,7 +6,7 @@ use flat_core::SubtitleEntry;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -603,11 +603,25 @@ impl AudioTap {
 
 #[derive(Default)]
 pub(crate) struct WhisperManager {
+    pub(crate) downloads: std::collections::HashMap<PathBuf, (u64, Option<u64>)>,
+    active_model: Option<(PathBuf, Option<PathBuf>)>,
     status: Arc<Mutex<WhisperStatus>>,
     worker: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
+fn model_identity(path: &Path) -> (PathBuf, Option<PathBuf>) {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    (absolute, path.canonicalize().ok())
+}
+
 impl WhisperManager {
+    pub(crate) fn using_model(&self, path: &Path) -> bool {
+        self.active_model.as_ref().is_some_and(|(active, canonical)| {
+            let (target, resolved) = model_identity(path);
+            active == &target || (resolved.is_some() && resolved == *canonical)
+        })
+    }
+
     pub(crate) fn start(
         &mut self,
         config: WhisperConfig,
@@ -629,6 +643,16 @@ impl WhisperManager {
     ) -> StudioResult<WhisperStatus> {
         self.stop();
         config.validate()?;
+        let active_model = if config.mode == WhisperMode::Cli {
+            let path = Path::new(config.model_path.as_deref().unwrap_or_default());
+            let identity = model_identity(path);
+            if self.downloads.keys().any(|p| model_identity(p).0 == identity.0) {
+                return Err("Model download in progress".into());
+            }
+            Some(identity)
+        } else {
+            None
+        };
         let detected = detect_whisper_cli();
         let cli_available = detected.is_some();
         if config.mode == WhisperMode::Cli && config.binary_path.is_none() {
@@ -660,6 +684,7 @@ impl WhisperManager {
                 lock(&session.status).running = false;
             })
             .map_err(err)?;
+        self.active_model = active_model;
         self.worker = Some((stop, handle));
         self.status = status;
         Ok(self.status())
@@ -683,6 +708,7 @@ impl WhisperManager {
                 status.last_error = Some("Whisper worker failed".into());
             }
         }
+        self.active_model = None;
         lock(&self.status).clone()
     }
 }

@@ -12,7 +12,7 @@ pub use ffmpeg::{
     validate_codec_container_compatibility, FfmpegOutput, OutputTarget,
 };
 pub use highlight::{
-    format_srt, slice_cues_for_window, ClipOrientation, ExportInfo, HighlightRingBuffer, SubtitleCue,
+    format_session_subtitles, format_vtt, SubtitleFormat, format_srt, slice_cues_for_window, ClipOrientation, ExportInfo, HighlightRingBuffer, SubtitleCue,
 };
 pub use rtmp::{validate_rtmp_url, validate_stream_url, RtmpUrl, StreamUrl};
 pub use stats::{OutputStats, RecordingFileResult};

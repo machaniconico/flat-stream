@@ -40,12 +40,44 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleFormat {
+    Srt,
+    Vtt,
+}
+
+impl SubtitleFormat {
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+        }
+    }
+}
+
+pub fn format_vtt(cues: &[SubtitleCue]) -> String {
+    render_subtitles(cues, SubtitleFormat::Vtt, false).0
+}
+
+pub fn format_session_subtitles(cues: &[SubtitleCue], format: SubtitleFormat) -> (String, usize) {
+    render_subtitles(cues, format, true)
+}
+
 pub fn format_srt(cues: &[SubtitleCue]) -> String {
     render_srt(cues).0
 }
 
 fn render_srt(cues: &[SubtitleCue]) -> (String, usize) {
-    let mut srt = String::new();
+    render_subtitles(cues, SubtitleFormat::Srt, false)
+}
+
+fn render_subtitles(cues: &[SubtitleCue], format: SubtitleFormat, session: bool) -> (String, usize) {
+    let mut origin = None;
+    let (mut output, separator) = match format {
+        SubtitleFormat::Srt => (String::new(), ','),
+        SubtitleFormat::Vtt => (String::from("WEBVTT\n\n"), '.'),
+    };
     let mut count = 0;
     for cue in cues {
         let text: String = cue
@@ -70,20 +102,30 @@ fn render_srt(cues: &[SubtitleCue]) -> (String, usize) {
             cue.end_ms
         };
         count += 1;
-        let _ = writeln!(
-            srt,
-            "{count}\n{} --> {}\n{text}\n",
-            srt_timestamp(cue.start_ms),
-            srt_timestamp(end_ms)
-        );
+        let (start, end) = if session {
+            let zero = *origin.get_or_insert(cue.start_ms);
+            let start = cue.start_ms.saturating_sub(zero);
+            (start, end_ms.saturating_sub(zero).max(start.saturating_add(100)))
+        } else {
+            (cue.start_ms, end_ms)
+        };
+        let text = match format {
+            SubtitleFormat::Srt => {
+                let _ = writeln!(output, "{count}");
+                text
+            }
+            SubtitleFormat::Vtt => text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+        };
+        let _ = writeln!(output, "{} --> {}\n{text}\n",
+            timestamp(start, separator), timestamp(end, separator));
     }
-    (srt, count)
+    (output, count)
 }
 
-fn srt_timestamp(ms: u64) -> String {
+fn timestamp(ms: u64, separator: char) -> String {
     let seconds = ms / 1000;
     format!(
-        "{:02}:{:02}:{:02},{:03}",
+        "{:02}:{:02}:{:02}{separator}{:03}",
         seconds / 3600,
         seconds / 60 % 60,
         seconds % 60,

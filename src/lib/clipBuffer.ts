@@ -1,3 +1,4 @@
+import { cleanSubtitle, formatSubtitles } from "./subtitleExport";
 // ブラウザ版の Instant Replay。設定した秒数を 10fps・最大480x270 で保持し、WebM に再エンコードする(映像のみ)。
 import type { ClipSink } from "./browserEngine";
 import { FONT_STACK } from "./compositor";
@@ -51,18 +52,10 @@ export function sliceClipSubtitles(history: readonly SubtitleCue[], start: numbe
     const start_ms = Math.max(start, cue.start_ms) - start;
     const end_ms = Math.min(end, cue.end_ms) - start;
     if (end_ms <= start_ms) continue;
-    const text = cue.text.replace(/\r\n?/g, "\n").split("\n")
-      .map((line) => line.replace(/\p{Cc}/gu, "").trim()).filter(Boolean).join("\n");
+    const text = cleanSubtitle(cue.text);
     if (text) cues.push({ start_ms, end_ms, text });
   }
   return cues;
-}
-
-function srtTimestamp(ms: number) {
-  const seconds = Math.floor(ms / 1000);
-  const clock = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
-    .map((unit) => String(unit).padStart(2, "0")).join(":");
-  return `${clock},${String(ms % 1000).padStart(3, "0")}`;
 }
 
 function subtitlesForFrames(history: readonly SubtitleCue[], frames: ClipFrame[], frameMs: number) {
@@ -150,9 +143,8 @@ export const browserClipSink: ClipSink = {
     downloadBlob(new Blob(chunks, { type: "video/webm" }), path);
     const subtitlePath = cues.length ? path.replace(/\.webm$/i, ".srt") : null;
     if (subtitlePath) {
-      const srt = cues.map(({ start_ms, end_ms, text }, i) =>
-        `${i + 1}\n${srtTimestamp(start_ms)} --> ${srtTimestamp(end_ms)}\n${text}\n\n`).join("");
-      downloadBlob(new Blob([srt], { type: "application/x-subrip;charset=utf-8" }), subtitlePath);
+      const { payload, type } = formatSubtitles(cues, "srt");
+      downloadBlob(new Blob([payload], { type }), subtitlePath);
     }
     return {
       width,

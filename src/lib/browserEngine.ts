@@ -6,13 +6,14 @@ import { platformGuides } from "./platformGuides";
 import { localSettings, validTextureName } from "./localSettings";
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { validTranslationEndpoint } from "./translation";
-import { CLIP_FPS, sliceClipSubtitles } from "./clipBuffer";
+import { formatSubtitles } from "./subtitleExport";
+import { CLIP_FPS, downloadBlob, sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
 import { clamp, effectiveTiming, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
-import { recordFormatExtension, DIGEST_LIMIT, type DigestExportResult } from "./types";
+import { SUBTITLE_STYLES, type WhisperModelInfo, recordFormatExtension, DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
   OptimizeGoal, OutputConfig, OutputOptimization,
@@ -336,9 +337,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const subtitleHistory: SubtitleCue[] = [];
   const endSubtitleCue = (at: number) => {
     const last = subtitleHistory.at(-1);
-    if (last) {
-      last.end_ms = Math.min(last.end_ms, at);
-      if (last.end_ms <= last.start_ms) subtitleHistory.pop();
+    if (liveSubtitle.state === "live" && last) {
+      last.end_ms = Math.min(last.end_ms, Math.max(at, last.start_ms + 1));
     }
   };
   let nextComment = 0;
@@ -353,6 +353,21 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     target: null,
     receivedCount: 0,
     lastError: null,
+  };
+  const models: WhisperModelInfo[] = ([
+    ["tiny", "軽量・高速", 77_691_713],
+    ["base", "速度と精度のバランス", 147_951_465],
+    ["small", "精度重視", 487_601_967],
+    ["medium", "高精度・高負荷", 1_533_774_781],
+  ] as const).map(([id, label, sizeBytes]) => ({
+    id, label, sizeBytes, fileName: `ggml-${id}.bin`, installed: false, installedBytes: null,
+    modelPath: null, downloading: false, downloadedBytes: 0, totalBytes: null,
+  }));
+  let activeModel: string | null = null;
+  const modelById = (id: string) => {
+    const model = models.find((m) => m.id === id);
+    if (!model || model.downloading) throw new Error("モデルを操作できません");
+    return model;
   };
   let whisper: WhisperStatus = {
     running: false,
@@ -1026,6 +1041,40 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         }),
       } satisfies ExportInfo;
     },
+    listWhisperModels: () => call(() => clone(models)),
+    downloadWhisperModel: async (id) => {
+      const model = modelById(id);
+      if (model.installed) throw new Error("導入済みです");
+      model.downloading = true;
+      model.totalBytes = model.sizeBytes;
+      await Promise.resolve();
+      model.installed = true;
+      model.installedBytes = model.sizeBytes;
+      model.modelPath = `/models/${model.fileName}`;
+      model.downloading = false;
+      model.totalBytes = null;
+      return clone(model);
+    },
+    deleteWhisperModel: (id) => call(() => {
+      const model = modelById(id);
+      if (!model.installed || activeModel === model.modelPath) throw new Error("モデルを削除できません");
+      model.installed = false;
+      model.installedBytes = null;
+      model.modelPath = null;
+      return clone(model);
+    }),
+    setSubtitleStyle: (style) => call(() => {
+      if (!SUBTITLE_STYLES.includes(style)) throw new Error("無効な字幕スタイルです");
+      project.subtitle_style = style;
+      return style;
+    }),
+    exportSubtitles: (format) => call(() => {
+      const { payload, type, cueCount } = formatSubtitles(subtitleHistory, format, true);
+      if (!cueCount) throw new Error("書き出せる字幕がありません");
+      const path = `subtitles-${now()}.${format}`;
+      downloadBlob(new Blob([payload], { type }), path);
+      return { path, cueCount };
+    }),
     pushSubtitle: (input) =>
       call(() => {
         const entry = { ...clone(input), end_ms: Math.max(input.start_ms, input.end_ms) };
@@ -1314,6 +1363,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     startWhisperSubtitles: (config) =>
       call(() => {
         validateWhisper(config);
+        activeModel = config.mode === "cli" ? config.modelPath ?? null : null;
         whisper = {
           ...whisper,
           running: true,
@@ -1331,6 +1381,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     stopWhisperSubtitles: () =>
       call(() => {
+        activeModel = null;
         whisper = { ...whisper, running: false };
         return whisperStatus();
       }),

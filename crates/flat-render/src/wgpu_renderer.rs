@@ -914,7 +914,7 @@ impl Renderer for WgpuRenderer {
             size,
             false,
             &frames,
-            (Some(&p.smart_zoom), WidgetSnapshot::new(p.comments.last())),
+            (Some(&p.smart_zoom), WidgetSnapshot::new(p.comments.last()).with_subtitle_style(p.subtitle_style)),
         )
     }
     fn render_dual(&self, p: &Project, index: usize) -> Result<DualFrames, RenderError> {
@@ -923,7 +923,7 @@ impl Renderer for WgpuRenderer {
             return self.software.render_dual(p, index);
         }
         let [landscape, portrait] = dual_sizes(p);
-        let widgets = WidgetSnapshot::new(p.comments.last());
+        let widgets = WidgetSnapshot::new(p.comments.last()).with_subtitle_style(p.subtitle_style);
         let draw = |target| {
             self.render(
                 slide,

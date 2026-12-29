@@ -44,6 +44,7 @@ pub enum FramePath {
 /// Sample dynamic layers once, including across both canvases and GPU fallback.
 #[derive(Clone, Copy)]
 pub struct WidgetSnapshot<'a> {
+    pub subtitle_style: flat_core::SubtitleStyle,
     pub now_ms: u64,
     pub comment: Option<&'a flat_core::CommentItem>,
 }
@@ -52,7 +53,12 @@ impl<'a> WidgetSnapshot<'a> {
     pub fn new(comment: Option<&'a flat_core::CommentItem>) -> Self {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        Self { now_ms, comment }
+        Self { now_ms, comment, subtitle_style: Default::default() }
+    }
+
+    pub fn with_subtitle_style(mut self, style: flat_core::SubtitleStyle) -> Self {
+        self.subtitle_style = style;
+        self
     }
 }
 
