@@ -5,6 +5,7 @@ const labels: Partial<Hotkeys> = {
   toggle_recording: "録画を開始・停止",
   toggle_pause_recording: "録画を一時停止・再開",
   save_replay: "リプレイを保存",
+  toggle_multiview: "マルチビュー切替",
   toggle_studio_mode: "スタジオモード切替",
   studio_transition: "トランジション",
   studio_cut: "カット",

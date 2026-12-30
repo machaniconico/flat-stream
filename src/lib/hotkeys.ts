@@ -4,6 +4,7 @@ export const DEFAULT_HOTKEYS = {
   toggle_recording: "Ctrl+Alt+R",
   toggle_pause_recording: "Ctrl+Alt+P",
   save_replay: "Ctrl+Alt+S",
+  toggle_multiview: "",
   toggle_studio_mode: "Ctrl+Alt+M",
   studio_transition: "Ctrl+Enter",
   studio_cut: "Ctrl+Shift+Enter",

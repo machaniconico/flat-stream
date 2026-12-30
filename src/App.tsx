@@ -2,10 +2,11 @@ import { GuestJoin } from "./components/Guest";
 import { parseGuestJoinParams, parseSignalParams } from "./lib/webrtcGuest";
 import { disconnectGuests } from "./store/guests";
 import { X } from "lucide-react";
-import { useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AudioDock } from "./components/AudioDock";
 import { CanvasStage } from "./components/CanvasStage";
 import { LayerPanel } from "./components/LayerPanel";
+import { MultiviewStage, type MultiviewDensity } from "./components/MultiviewStage";
 import { Sidebar } from "./components/Sidebar";
 import { SlideBar } from "./components/SlideBar";
 import { StatusBar } from "./components/StatusBar";
@@ -105,13 +106,20 @@ function Toasts() {
   );
 }
 
-function handleHotkey(event: KeyboardEvent) {
+function handleHotkey(event: KeyboardEvent, multiviewOpen: boolean, toggleMultiview: () => void) {
   const s = useStudio.getState();
-  if (event.defaultPrevented || event.repeat || event.isComposing || s.pending.project ||
-      isEditableTarget(event.target) || document.querySelector('[aria-modal="true"]')) return;
+  if (event.defaultPrevented || event.repeat || event.isComposing || event.keyCode === 229 ||
+      event.composedPath().some(isEditableTarget) || document.querySelector('[aria-modal="true"]')) return;
   const combo = formatEventCombo(event);
+  if (multiviewOpen && combo === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    toggleMultiview();
+    return;
+  }
+  if (s.pending.project) return;
   if (!combo) return;
-  if (s.project.keystroke_overlay?.enabled && !event.composedPath().some(isEditableTarget)) {
+  if (s.project.keystroke_overlay?.enabled) {
     void s.pushKeystroke(combo);
   }
   const bindings = loadHotkeys();
@@ -133,6 +141,7 @@ function handleHotkey(event: KeyboardEvent) {
     case "save_replay":
       if (s.output?.highlightSeconds && !s.pending.exporting) void s.exportClip(false, null, clipPath(false));
       break;
+    case "toggle_multiview": toggleMultiview(); break;
     case "toggle_studio_mode": void s.toggleStudioMode(); break;
     case "studio_transition": void s.transitionToProgram({ swap: s.swapAfterTransition }); break;
     case "studio_fade": void s.transitionToProgram({ ...QUICK_FADE, swap: s.swapAfterTransition }); break;
@@ -166,6 +175,18 @@ export default function App() {
 }
 
 function Studio() {
+  const [multiviewOpen, setMultiviewOpen] = useState(false);
+  const [density, setDensity] = useState<MultiviewDensity>("auto");
+  const toggleMultiview = useCallback(() => setMultiviewOpen(open => !open), []);
+  const stageRef = useRef<HTMLElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const wasMultiviewOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (multiviewOpen) stageRef.current?.focus({ preventScroll: true });
+    else if (wasMultiviewOpen.current) toggleRef.current?.focus({ preventScroll: true });
+    wasMultiviewOpen.current = multiviewOpen;
+  }, [multiviewOpen]);
+
   useEffect(() => {
     window.addEventListener("pagehide", disconnectGuests);
     return () => {
@@ -193,9 +214,10 @@ function Studio() {
   }, []);
   useEffect(() => {
     if (!ready) return;
-    window.addEventListener("keydown", handleHotkey, true);
-    return () => window.removeEventListener("keydown", handleHotkey, true);
-  }, [ready]);
+    const onKeyDown = (event: KeyboardEvent) => handleHotkey(event, multiviewOpen, toggleMultiview);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [ready, multiviewOpen, toggleMultiview]);
   const monitoring = useStudio((s) => !!s.osMonitorStatus?.running);
   const pollMonitor = useStudio((s) => s.getOsMonitorStatus);
   const previewZoom = useStudio((s) => s.api.backend === "browser" && s.osMonitorStatus?.smartZoomActive);
@@ -235,22 +257,26 @@ function Studio() {
 
   return (
     <div className="flex h-full flex-col">
-      <TopBar />
-      <div className="flex min-h-0 flex-1 max-[1023px]:flex-col max-[1023px]:overflow-y-auto">
-        <div className="order-2 flex min-w-0 flex-1 flex-col max-[1023px]:order-1 max-[1023px]:flex-none">
-          <CanvasStage />
-          <div className="flex flex-none flex-col border-t border-line min-[1280px]:flex-row">
-            <SlideBar />
-            <AudioDock />
+      <TopBar multiview={{ open: multiviewOpen, onToggle: toggleMultiview, buttonRef: toggleRef }} />
+      {multiviewOpen ? (
+        <MultiviewStage ref={stageRef} density={density} onDensityChange={setDensity} />
+      ) : (
+        <div className="flex min-h-0 flex-1 max-[1023px]:flex-col max-[1023px]:overflow-y-auto">
+          <div className="order-2 flex min-w-0 flex-1 flex-col max-[1023px]:order-1 max-[1023px]:flex-none">
+            <CanvasStage />
+            <div className="flex flex-none flex-col border-t border-line min-[1280px]:flex-row">
+              <SlideBar />
+              <AudioDock />
+            </div>
+          </div>
+          <div className="order-1 flex min-h-0 max-[1023px]:order-2 max-[1023px]:flex-none">
+            <LayerPanel />
+          </div>
+          <div className="order-3 flex min-h-0 max-[1023px]:flex-none">
+            <Sidebar />
           </div>
         </div>
-        <div className="order-1 flex min-h-0 max-[1023px]:order-2 max-[1023px]:flex-none">
-          <LayerPanel />
-        </div>
-        <div className="order-3 flex min-h-0 max-[1023px]:flex-none">
-          <Sidebar />
-        </div>
-      </div>
+      )}
       <StatusBar />
       <Toasts />
     </div>

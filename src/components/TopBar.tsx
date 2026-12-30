@@ -1,5 +1,5 @@
 import { Sparkles, RefreshCw, Video, Undo2, Redo2, Library, Captions, CaptionsOff, Circle, Columns2, Download, History, Pause, Play, Settings, FolderOpen, Radio, Save, ShieldCheck, Smartphone, Square } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type Ref } from "react";
 import { loadHotkeys } from "../lib/hotkeys";
 import { CollectionsModal } from "./CollectionsModal";
 import { clipPath } from "../lib/clipBuffer";
@@ -19,7 +19,9 @@ const VIEWS: { value: ViewMode; label: string }[] = [
   { value: "dual", label: "デュアル" },
 ];
 
-export function TopBar() {
+export function TopBar({ multiview }: {
+  multiview?: { open: boolean; onToggle: () => void; buttonRef: Ref<HTMLButtonElement> };
+}) {
   const name = useStudio((s) => s.project.name);
   const preset = PRESETS.find((p) => p.name === name);
   const studioMode = useStudio((s) => s.studioMode);
@@ -107,6 +109,18 @@ export function TopBar() {
           <Columns2 size={15} aria-hidden="true" className="hidden 2xl:block" />
           スタジオモード
         </button>
+        {multiview && (
+          <button
+            ref={multiview.buttonRef}
+            type="button"
+            className="btn px-1.5 aria-pressed:border-select"
+            aria-pressed={multiview.open}
+            aria-controls="multiview-stage"
+            onClick={multiview.onToggle}
+          >
+            マルチビュー
+          </button>
+        )}
         <button
           type="button"
           className="btn px-1.5"

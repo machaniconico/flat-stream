@@ -46,7 +46,7 @@ export function nextPreviewFrameAt(now: number, scheduledAt: number): number {
 }
 
 /** Tauri: PREVIEW と PROGRAM はそれぞれフレーム取得を直列に行い、最大 60fps を目指す */
-function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean, program = false) {
+function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean, program = false, landscapeOnly = false) {
   const [state, setState] = useState<{ fps: number; error: string | null }>({ fps: 0, error: null });
   // An invoke can outlive its effect when the API or studio mode changes.
   const inFlight = useRef(false);
@@ -55,7 +55,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean,
   const studioEnabled = useStudio((s) => s.studioMode.enabled);
   useEffect(() => {
     setState((s) => s.fps === 0 && s.error === null ? s : { fps: 0, error: null });
-    if (pause || api.backend !== "tauri" || !ready || (program && !studioEnabled)) return;
+    if (pause || api.backend !== "tauri" || !ready || (program && !studioEnabled && !landscapeOnly)) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let frame: number | undefined;
@@ -84,7 +84,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean,
       nextFrameAt = nextPreviewFrameAt(started, nextFrameAt);
       try {
         const { viewMode, studioMode } = useStudio.getState();
-        const mode = studioMode.enabled && viewMode === "dual" ? "landscape" : viewMode;
+        const mode = landscapeOnly || (studioMode.enabled && viewMode === "dual") ? "landscape" : viewMode;
         for (const vertical of [false, true]) {
           if (mode === (vertical ? "landscape" : "portrait")) continue;
           const orientation = vertical ? "portrait" : "landscape";
@@ -167,7 +167,7 @@ function useTauriPreview(images: React.RefObject<PreviewImages>, pause: boolean,
       if (frame !== undefined) cancelAnimationFrame(frame);
       clearTimeout(timer);
     };
-  }, [api, ready, images, program, studioEnabled, pause]);
+  }, [api, ready, images, program, studioEnabled, pause, landscapeOnly]);
   return state;
 }
 
@@ -209,6 +209,115 @@ const cropEdges = [
   ["bottom", "border-b"],
   ["left", "border-l"],
 ] as const;
+
+function useCanvasFeed(canvasRef: React.RefObject<HTMLCanvasElement | null>, {
+  native = false, vertical = false, program, width, height, images, onFps, readOnly = false,
+}: {
+  native?: boolean;
+  vertical?: boolean;
+  program: boolean;
+  width: number;
+  height: number;
+  images: React.RefObject<PreviewImages>;
+  onFps?: (fps: number) => void;
+  readOnly?: boolean;
+}) {
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    let frame = 0;
+    let last = 0;
+    let count = 0;
+    let windowStart = performance.now();
+    const paint = (now: number) => {
+      frame = requestAnimationFrame(paint);
+      const state = useStudio.getState();
+      if (state.api.backend !== "tauri" && !(program && state.programTransition) && now - last < 1000 / 31) return;
+      last = now;
+      const shown = program ? programSlide(state, now) : displaySlide(state, performance.now());
+      if (!shown) {
+        ctx.resetTransform();
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        return;
+      }
+      const view = state.project.dual_canvas[vertical ? "portrait" : "landscape"];
+      const ratio = readOnly ? 1 : window.devicePixelRatio || 1;
+      const pw = Math.max(1, Math.round(width * ratio));
+      const ph = Math.max(1, Math.round(height * ratio));
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      ctx.setTransform(pw / view.width, 0, 0, ph / view.height, 0, 0);
+      if (native) {
+        ctx.clearRect(0, 0, view.width, view.height);
+        const { stack } = resolveOverlays(state.project, shown.slide, state.subtitle, state.subtitleEnabled);
+        const monitor = state.osMonitorStatus;
+        const focus = monitor?.smartZoomFocus;
+        const zoom = state.project.smart_zoom;
+        const project = focus && zoom?.enabled ? { ...state.project, smart_zoom: {
+          ...zoom, focus_x: focus[0], focus_y: focus[1], scale: monitor.smartZoomScale ?? zoom.scale,
+        } } : state.project;
+        drawOverlaysOnRendered(ctx, stack, project, vertical);
+      } else if (state.api.backend === "tauri") {
+        const image = images.current[vertical ? "portrait" : "landscape"];
+        ctx.fillStyle = image?.bitmap instanceof HTMLCanvasElement ? "#000" : shown.slide.background;
+        ctx.fillRect(0, 0, view.width, view.height);
+        if (image) {
+          ctx.drawImage(image.bitmap, 0, 0, view.width, view.height);
+          const { stack } = resolveOverlays(
+            state.project,
+            shown.slide,
+            state.subtitle,
+            state.subtitleEnabled,
+          );
+          if (!image.masked && !("blend" in shown)) {
+            const project = image.zoom ? { ...state.project, smart_zoom: image.zoom } : state.project;
+            drawOverlaysOnRendered(ctx, stack, project, vertical);
+          }
+        }
+      } else {
+        composeProgram(ctx, {
+          preview: !program,
+          project: state.project,
+          monitor: state.osMonitorStatus,
+          slide: shown.slide,
+          blend: !reduced && "blend" in shown ? shown.blend : undefined,
+          keystroke: state.keystroke,
+          subtitle: state.subtitle,
+          subtitleEnabled: state.subtitleEnabled,
+          vertical,
+          time: reduced ? 0 : now,
+        });
+        count += 1;
+        if (onFps && now - windowStart >= 1000) {
+          onFps(Math.round((count * 1000) / (now - windowStart)));
+          count = 0;
+          windowStart = now;
+        }
+      }
+    };
+    frame = requestAnimationFrame(paint);
+    return () => cancelAnimationFrame(frame);
+  }, [vertical, width, height, images, onFps, program, native, canvasRef, readOnly]);
+}
+
+export function MonitorFeed({ program, label }: { program: boolean; label: string }) {
+  const images = useRef<PreviewImages>({ landscape: null, portrait: null });
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const { width, height } = useStudio((s) => s.project.dual_canvas.landscape);
+  const scale = Math.min(1, 640 / width, 360 / height);
+  const feed = useTauriPreview(images, false, program, true);
+  useCanvasFeed(canvasRef, { program, width: width * scale, height: height * scale, images, readOnly: true });
+  return (
+    <>
+      <canvas ref={canvasRef} role="img" aria-label={label} />
+      {feed.error && <span role="status" className="multiview-feed-error" title={feed.error}>映像を再取得中</span>}
+    </>
+  );
+}
 
 function CanvasView({
   native,
@@ -267,86 +376,7 @@ function CanvasView({
     return () => clearTimeout(timer);
   }, [transition, slide?.transition.duration_ms, slide?.transition.kind]);
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) return;
-    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    let frame = 0;
-    let last = 0;
-    let count = 0;
-    let windowStart = performance.now();
-    const paint = (now: number) => {
-      frame = requestAnimationFrame(paint);
-      const state = useStudio.getState();
-      if (state.api.backend !== "tauri" && !(program && state.programTransition) && now - last < 1000 / 31) return;
-      last = now;
-      const shown = program ? programSlide(state, now) : displaySlide(state, performance.now());
-      if (!shown) {
-        ctx.resetTransform();
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        return;
-      }
-      const view = state.project.dual_canvas[vertical ? "portrait" : "landscape"];
-      const ratio = window.devicePixelRatio || 1;
-      const pw = Math.max(1, Math.round(width * ratio));
-      const ph = Math.max(1, Math.round(height * ratio));
-      if (canvas.width !== pw || canvas.height !== ph) {
-        canvas.width = pw;
-        canvas.height = ph;
-      }
-      ctx.setTransform(pw / view.width, 0, 0, ph / view.height, 0, 0);
-      if (native) {
-        ctx.clearRect(0, 0, view.width, view.height);
-        const { stack } = resolveOverlays(state.project, shown.slide, state.subtitle, state.subtitleEnabled);
-        const monitor = state.osMonitorStatus;
-        const focus = monitor?.smartZoomFocus;
-        const zoom = state.project.smart_zoom;
-        const project = focus && zoom?.enabled ? { ...state.project, smart_zoom: {
-          ...zoom, focus_x: focus[0], focus_y: focus[1], scale: monitor.smartZoomScale ?? zoom.scale,
-        } } : state.project;
-        drawOverlaysOnRendered(ctx, stack, project, vertical);
-      } else if (state.api.backend === "tauri") {
-        const image = images.current[vertical ? "portrait" : "landscape"];
-        ctx.fillStyle = image?.bitmap instanceof HTMLCanvasElement ? "#000" : shown.slide.background;
-        ctx.fillRect(0, 0, view.width, view.height);
-        if (image) {
-          ctx.drawImage(image.bitmap, 0, 0, view.width, view.height);
-          const { stack } = resolveOverlays(
-            state.project,
-            shown.slide,
-            state.subtitle,
-            state.subtitleEnabled,
-          );
-          if (!image.masked && !("blend" in shown)) {
-            const project = image.zoom ? { ...state.project, smart_zoom: image.zoom } : state.project;
-            drawOverlaysOnRendered(ctx, stack, project, vertical);
-          }
-        }
-      } else {
-        composeProgram(ctx, {
-          preview: !program,
-          project: state.project,
-          monitor: state.osMonitorStatus,
-          slide: shown.slide,
-          blend: !reduced && "blend" in shown ? shown.blend : undefined,
-          keystroke: state.keystroke,
-          subtitle: state.subtitle,
-          subtitleEnabled: state.subtitleEnabled,
-          vertical,
-          time: reduced ? 0 : now,
-        });
-        count += 1;
-        if (onFps && now - windowStart >= 1000) {
-          onFps(Math.round((count * 1000) / (now - windowStart)));
-          count = 0;
-          windowStart = now;
-        }
-      }
-    };
-    frame = requestAnimationFrame(paint);
-    return () => cancelAnimationFrame(frame);
-  }, [vertical, width, height, images, onFps, program, native]);
+  useCanvasFeed(canvasRef, { native, vertical, program, width, height, images, onFps });
 
   const overlays = useMemo(
     () => (slide ? resolveOverlays(project, slide, subtitle, subtitleEnabled).overlays : []),

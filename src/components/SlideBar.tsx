@@ -1,8 +1,8 @@
 import { Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { composeProgram } from "../lib/compositor";
-import { type TransitionKind, type Slide } from "../lib/types";
+import { useRef, useState } from "react";
+import { type TransitionKind } from "../lib/types";
 import { currentSlide, useStudio } from "../store/studio";
+import { SlideThumbnail } from "./SlideThumbnail";
 import { Segmented } from "./ui";
 
 const transitionNames: Record<TransitionKind, string> = {
@@ -35,27 +35,6 @@ const transitionGroups = [
   { label: "シェイプ・ワイプ", kinds: ["iris_open", "iris_close", "diamond_wipe", "clock_wipe", "barn_door_open", "barn_door_close", "diagonal_wipe", "blinds_horizontal", "blinds_vertical"] },
   { label: "エフェクト", kinds: ["pixelate", "flash", "glitch"] },
 ] as const;
-
-function Thumbnail({ slide }: { slide: Slide }) {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const project = useStudio((s) => s.project);
-  useEffect(() => {
-    const ctx = ref.current?.getContext("2d");
-    if (!ctx) return;
-    const { width, height } = project.dual_canvas.landscape;
-    ctx.setTransform(224 / width, 0, 0, 126 / height, 0, 0);
-    composeProgram(ctx, {
-      preview: true,
-      project,
-      slide,
-      subtitle: { state: "slide" },
-      subtitleEnabled: true,
-      vertical: false,
-      time: 0,
-    });
-  }, [project, slide]);
-  return <canvas ref={ref} width={224} height={126} aria-hidden className="block h-[63px] w-28" />;
-}
 
 export function SlideBar() {
   const slides = useStudio((s) => s.project.slides);
@@ -175,7 +154,7 @@ export function SlideBar() {
                 onKeyDown={(e) => { if (active && e.key === "F2") setEditing(slide.id); }}
                 className="selectable block overflow-hidden rounded-md border"
               >
-                <Thumbnail slide={slide} />
+                <SlideThumbnail slide={slide} className="block h-[63px] w-28 bg-obsidian object-contain" />
                 <span className="flex w-28 gap-1.5 px-1.5 text-[11px]">
                   <span className={active ? "num text-select" : "num text-faint"}>{index + 1}</span>
                   <span className="truncate">{slide.name}</span>
