@@ -546,3 +546,8 @@ body.native-preview,
     }
   }
 }
+
+.seg[aria-label="配信先"] {
+  max-width: 100%;
+  flex-wrap: wrap;
+}

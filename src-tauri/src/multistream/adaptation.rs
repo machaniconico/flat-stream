@@ -227,7 +227,7 @@ impl Target {
         } else {
             self.sink
                 .fail("動的ビットレートの調整と直前の設定での再接続に失敗しました。".into());
-            retry.schedule(&mut self.info.reconnect_attempts);
+            retry.schedule(&mut self.info.reconnect_attempts, None);
         }
     }
 }

@@ -6,6 +6,7 @@ pub mod highlight;
 pub mod rtmp;
 pub mod stats;
 pub mod virtual_cam;
+pub mod whip;
 
 pub use ffmpeg::{
     detect_available_encoders, parse_available_encoders, resolve_encoder, FfmpegConfig,
@@ -37,6 +38,8 @@ impl std::fmt::Debug for OutputError {
 
 #[derive(Error)]
 pub enum OutputError {
+    #[error("{0}")]
+    Whip(#[from] whip::WhipError),
     #[error("invalid RTMP URL: {0}")]
     InvalidRtmpUrl(String),
     #[error("ffmpeg binary not found: {0}")]

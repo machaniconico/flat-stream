@@ -8,6 +8,7 @@ pub mod preset;
 mod privacy;
 pub mod probe;
 pub mod snap;
+mod whip;
 
 pub use highlight::{HighlightDetector, HighlightTrigger};
 pub use magic_move::{
@@ -19,7 +20,7 @@ pub use obs_import::{import_obs_scene_collection, ObsImportReport, ObsImportResu
 pub use preset::{preset_project, starter_project, PresetKind};
 pub use privacy::{
     decode_percent, redact_sensitive_text, redact_stream_secrets, should_mask_window_title,
-    srt_credential_ranges, srt_url_end, trim_field_quote,
+    srt_credential_ranges, srt_url_end, trim_field_quote, whip_secrets,
 };
 pub use snap::{snap_rect, snap_rect_to_canvas, Rect, SnapGuides, SnapResult};
 

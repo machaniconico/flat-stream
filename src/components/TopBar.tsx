@@ -68,7 +68,7 @@ export function TopBar({ multiview }: {
   }, [confirmStop]);
 
   const recordBlocked = !recording && capabilities?.recordingAvailable === false;
-  const streamBlocked = !streaming && capabilities?.streamingAvailable === false;
+  const streamBlocked = !streaming && capabilities?.streamingAvailable === false && !capabilities.whipAvailable;
   const blockedReason = "この環境では利用できません（FFmpeg と映像エンコーダー が必要です）";
 
   return (

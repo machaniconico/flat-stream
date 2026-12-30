@@ -172,6 +172,7 @@ export interface StudioApi {
   startMultiStream(targets: StreamTargetRequest[]): Promise<StreamTargetStatus[]>;
   stopStreamTarget(id: string): Promise<StreamTargetStatus>;
   setStreamTargets(targets: StreamTarget[]): Promise<StreamTarget[]>;
+  startWhipStreaming(url: string | null, bearerToken?: string): Promise<OutputStats>;
   startStreaming(url: string | null): Promise<OutputStats>;
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
@@ -316,6 +317,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     startMultiStream: (targets) => invoke("start_multi_stream", { targets }),
     stopStreamTarget: (id) => invoke("stop_stream_target", { id }),
     setStreamTargets: (targets) => invoke("set_stream_targets", { targets }),
+    startWhipStreaming: (url, bearerToken) => invoke("start_whip_streaming", { url, bearerToken: bearerToken ?? null }),
     startStreaming: (url) => invoke("start_streaming", { url }),
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),

@@ -227,6 +227,7 @@ export interface StudioState {
   stopReplayBuffer(): Promise<void>;
   saveSettings(output: OutputConfig, dual?: DualCanvasConfig): Promise<string | null>;
   toggleRecording(): Promise<void>;
+  startWhipStreaming(url: string, config: Partial<OutputConfig>, bearerToken?: string): Promise<string | null>;
   startStreaming(url: string, config: Partial<OutputConfig>): Promise<string | null>;
   stopStreaming(): Promise<void>;
   companionStatus: CompanionStatus | null;
@@ -450,6 +451,27 @@ export const needsLivePolling = (
 
 export const useStudio = create<StudioState>()((set, get) => {
   const api = () => get().api;
+  async function startSingle(url: string, config: Partial<OutputConfig>, whip: boolean, bearerToken?: string) {
+    if (get().pending.streaming) return "配信処理中です";
+    beginStreamAction();
+    try {
+      if (!isOnAir(get().output)) {
+        // ストリームキーは保存対象の設定に入れない(JSON 書き出しで漏れるため)
+        const next = await enqueue(() =>
+          api().updateOutputConfig({ ...get().project.output, ...config }),
+        );
+        patchProject(() => ({ output: next }));
+      }
+      await enqueue(() => whip ? api().startWhipStreaming(url, bearerToken) : api().startStreaming(url));
+      return null;
+    } catch (error) {
+      return streamError(error, [{ url, stream_key: bearerToken }]);
+    } finally {
+      await get().pollOutput();
+      setPending("streaming", false);
+    }
+  }
+
   const beginStreamAction = () => {
     streamActionEpoch++;
     outputSeq++;
@@ -2299,25 +2321,8 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
-    async startStreaming(url, config) {
-      beginStreamAction();
-      try {
-        if (!isOnAir(get().output)) {
-          // ストリームキーは保存対象の設定に入れない(JSON 書き出しで漏れるため)
-          const next = await enqueue(() =>
-            api().updateOutputConfig({ ...get().project.output, ...config }),
-          );
-          patchProject(() => ({ output: next }));
-        }
-        await enqueue(() => api().startStreaming(url));
-        return null;
-      } catch (error) {
-        return streamError(error, [{ url }]);
-      } finally {
-        await get().pollOutput();
-        setPending("streaming", false);
-      }
-    },
+    startStreaming: (url, config) => startSingle(url, config, false),
+    startWhipStreaming: (url, config, token) => startSingle(url, config, true, token),
 
     async stopStreaming() {
       beginStreamAction();

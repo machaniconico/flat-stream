@@ -500,6 +500,13 @@ impl FfmpegConfig {
     }
 
     pub fn validate_stream(&self, url: &StreamUrl) -> Result<(), OutputError> {
+        if url.is_whip() {
+            return if matches!(self.video_codec, VideoCodec::H264 | VideoCodec::Av1) {
+                Ok(())
+            } else {
+                Err(crate::whip::WhipError::UnsupportedCodec.into())
+            };
+        }
         if url.is_srt() {
             if !matches!(self.video_codec, VideoCodec::H264 | VideoCodec::H265)
                 || !matches!(self.audio_codec, AudioCodec::Aac | AudioCodec::Opus)
@@ -1345,6 +1352,9 @@ pub struct FfmpegOutput {
 
 impl FfmpegOutput {
     pub fn new(config: FfmpegConfig, target: OutputTarget) -> Result<Self, OutputError> {
+        if matches!(&target, OutputTarget::Stream(url) if url.is_whip()) {
+            return Err(crate::whip::WhipError::ManagedTransportRequired.into());
+        }
         Self::new_filtered(config, target, None, None)
     }
 
@@ -1605,10 +1615,14 @@ impl FfmpegOutput {
     }
 
     pub fn stream_url(mut config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+        let parsed = StreamUrl::parse(url)?;
+        if parsed.is_whip() {
+            return Err(crate::whip::WhipError::ManagedTransportRequired.into());
+        }
         config
             .extra_output_args
             .extend(["-stats_period", "0.5", "-progress", "pipe:1"].map(String::from));
-        Self::new(config, OutputTarget::Stream(StreamUrl::parse(url)?))
+        Self::new(config, OutputTarget::Stream(parsed))
     }
 
     pub fn record_file(config: FfmpegConfig, path: impl AsRef<Path>) -> Result<Self, OutputError> {

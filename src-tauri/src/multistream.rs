@@ -146,6 +146,11 @@ pub struct StreamTargetRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StreamTargetStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_loss_pct: Option<f64>,
+
     #[serde(default)]
     pub render_dropped_frames: Option<u64>,
     #[serde(default)]
@@ -189,6 +194,9 @@ pub trait StreamEncoder: Send {
     fn encoder_kind(&self) -> Option<VideoEncoderKind> {
         None
     }
+    fn secret_candidates(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn stats(&self) -> OutputStats;
     fn finish(self: Box<Self>) -> Result<OutputStats, OutputError>;
 }
@@ -223,7 +231,7 @@ impl std::fmt::Debug for StreamTargetRequest {
         if [self.url.as_deref(), self.url_base.as_deref()]
             .into_iter()
             .flatten()
-            .any(flat_core::has_srt_scheme)
+            .any(|url| flat_core::has_srt_scheme(url) || flat_core::has_whip_scheme(url))
         {
             return f.write_str("StreamTargetRequest(***)");
         }
@@ -349,7 +357,11 @@ impl Resolved {
     ) -> StudioResult<Self> {
         let rate = config.video_bitrate_kbps;
         Ok(Self {
-            adapter: adapter(settings, rate)?,
+            adapter: if url.is_whip() {
+                None
+            } else {
+                adapter(settings, rate)?
+            },
             config,
             url,
             key: String::new(),
@@ -368,34 +380,49 @@ impl StreamTargetRequest {
     ) -> StudioResult<Resolved> {
         let id = self.id;
         orientation(&id, self.platform, self.orientation)?;
-        let base = self.url_base.as_deref().unwrap_or_default().trim();
+        let untrimmed = self.url_base.as_deref().unwrap_or_default();
+        let base = if flat_core::has_whip_scheme(untrimmed) {
+            untrimmed
+        } else {
+            untrimmed.trim()
+        };
         let key = self.stream_key.unwrap_or_default();
         let mut raw = self.url.unwrap_or_default();
-        let srt = base.to_ascii_lowercase().starts_with("srt://");
-        if (!raw.is_empty() && (!base.is_empty() || !key.is_empty())) || (srt && !key.is_empty()) {
-            return Err(format!(
-                "Stream target '{id}' must use either url or url_base with stream_key"
-            ));
-        }
-        if raw.is_empty() {
-            if base.is_empty() {
-                return Err(format!("Stream target '{id}' requires a stream URL"));
+        let url = if flat_core::has_whip_scheme(base) || flat_core::has_whip_scheme(&raw) {
+            if !raw.is_empty() && !base.is_empty() {
+                return Err(flat_output::whip::WhipError::InvalidEndpoint.to_string());
             }
-            if !srt && self.platform.requires_stream_key() && key.is_empty() {
-                return Err(format!("Stream target '{id}' requires a stream key"));
+            StreamUrl::parse(if raw.is_empty() { base } else { &raw })
+                .map_err(|e| e.to_string())?
+                .with_whip_bearer(Some(&key))
+                .map_err(|e| e.to_string())?
+        } else {
+            let srt = flat_core::has_srt_scheme(base);
+            if (!raw.is_empty() && (!base.is_empty() || !key.is_empty())) || (srt && !key.is_empty()) {
+                return Err(format!(
+                    "Stream target '{id}' must use either url or url_base with stream_key"
+                ));
             }
-            raw = if key.is_empty() {
-                base.to_owned()
-            } else {
-                format!(
-                    "{}/{}",
-                    base.trim_end_matches('/'),
-                    key.trim_start_matches('/')
-                )
-            };
-        }
-        let url = StreamUrl::parse(&raw)
-            .map_err(|_| format!("Stream target '{id}' has an invalid stream URL"))?;
+            if raw.is_empty() {
+                if base.is_empty() {
+                    return Err(format!("Stream target '{id}' requires a stream URL"));
+                }
+                if !srt && self.platform.requires_stream_key() && key.is_empty() {
+                    return Err(format!("Stream target '{id}' requires a stream key"));
+                }
+                raw = if key.is_empty() {
+                    base.to_owned()
+                } else {
+                    format!(
+                        "{}/{}",
+                        base.trim_end_matches('/'),
+                        key.trim_start_matches('/')
+                    )
+                };
+            }
+            StreamUrl::parse(&raw)
+                .map_err(|_| format!("Stream target '{id}' has an invalid stream URL"))?
+        };
         let rate = self
             .video_bitrate_kbps
             .unwrap_or(settings.video_bitrate_kbps);
@@ -415,6 +442,9 @@ impl StreamTargetRequest {
         let mut config = OutputPipeline::config(settings)
             .map_err(|error| format!("Stream target '{id}': {error}"))?;
         config.validate_stream(&url).map_err(|e| e.to_string())?;
+        if url.is_whip() {
+            config.audio_codec = flat_core::AudioCodec::Opus;
+        }
         config.width = width;
         config.height = height;
         // Slot names are labels. Orient the fixed edges to the actual source.
@@ -444,14 +474,26 @@ impl StreamTargetRequest {
             .validated_output_size()
             .map_err(|error| format!("Stream target '{id}': {error}"))?;
         // A separate key can be the very first path segment on a bare host.
-        let endpoint = stream_url_base_for_storage(if key.is_empty() { &raw } else { base });
+        let endpoint = if url.is_whip() {
+            if url.as_str().starts_with("whips://") {
+                "whips://[REDACTED]".to_owned()
+            } else {
+                "whip://[REDACTED]".to_owned()
+            }
+        } else {
+            stream_url_base_for_storage(if key.is_empty() { &raw } else { base })
+        };
         let mut def = StreamTarget {
             name: self.name,
             ..Default::default()
         };
         def.sanitize();
         Ok(Resolved {
-            adapter: adapter(settings, rate)?,
+            adapter: if url.is_whip() {
+                None
+            } else {
+                adapter(settings, rate)?
+            },
             config,
             url,
             key,
@@ -496,6 +538,8 @@ fn reap(enc: Box<dyn StreamEncoder>) -> Reaped {
 
 #[derive(Default)]
 pub(crate) struct StreamSink {
+    stereo_from: Option<usize>,
+    whip_error: Option<flat_output::whip::WhipError>,
     pub encoder: Option<Box<dyn StreamEncoder>>,
     pub stats: OutputStats,
     pub error: Option<String>,
@@ -534,18 +578,24 @@ impl StreamSink {
                     .filter_map(|part| part.split_once('=').map(|(_, value)| value.to_owned())),
             );
         }
+        secrets.extend(url.whip_bearer().map(String::from));
         secrets.retain(|s| !s.is_empty());
         let mut sink = Self {
+            stereo_from: url
+                .is_whip()
+                .then_some(config.channels as usize)
+                .filter(|n| *n != 2),
             secrets,
             ..Default::default()
         };
         match respawn(spawn, config, url) {
             Ok(enc) => sink.install(enc),
-            Err(error) => sink.fail(error.to_string()),
+            Err(error) => sink.fail_output(error),
         }
         sink
     }
     fn install(&mut self, enc: Box<dyn StreamEncoder>) {
+        self.whip_error = None;
         self.stats = enc.stats();
         self.stats.live = true;
         self.started = Some(Instant::now());
@@ -553,6 +603,25 @@ impl StreamSink {
         self.dropped = 0;
         self.error = None;
         self.code = None;
+    }
+    pub fn candidates(&self) -> Vec<String> {
+        let mut values = self.secrets.clone();
+        if let Some(enc) = &self.encoder {
+            values.extend(enc.secret_candidates())
+        }
+        values
+    }
+    fn fail_output(&mut self, e: OutputError) {
+        if let OutputError::Whip(w) = e {
+            if matches!(w, flat_output::whip::WhipError::StopUnconfirmed) {
+                self.unconfirmed = true;
+            }
+            self.fail(w.to_string());
+            self.error = crate::diagnostics::safe_display(&w.to_string(), &self.secrets);
+            self.whip_error = Some(w);
+        } else {
+            self.fail(e.to_string())
+        }
     }
     pub fn contains_secret(&self, text: &str) -> bool {
         self.secrets.iter().any(|secret| text.contains(secret))
@@ -581,9 +650,19 @@ impl StreamSink {
     }
     pub fn write(&mut self, frame: &Frame, audio: &[f32]) {
         if let Some(enc) = &mut self.encoder {
+            let stereo;
+            let audio = if let Some(channels) = self.stereo_from {
+                stereo = audio
+                    .chunks_exact(channels)
+                    .flat_map(|s| [s[0], s.get(1).copied().unwrap_or(s[0])])
+                    .collect::<Vec<_>>();
+                stereo.as_slice()
+            } else {
+                audio
+            };
             match guarded(|| enc.write(frame, &[audio])) {
                 Ok(()) => self.stats = enc.stats(),
-                Err(e) => self.fail(e.to_string()),
+                Err(e) => self.fail_output(e),
             }
         }
     }
@@ -591,6 +670,7 @@ impl StreamSink {
         self.fail_as(msg, Code::ConnectionFailed);
     }
     fn fail_as(&mut self, msg: String, code: Code) {
+        self.secrets = self.candidates();
         self.code = Some(code);
         self.error = crate::diagnostics::safe_error(&msg, code, &self.secrets);
         self.freeze();
@@ -605,6 +685,8 @@ impl StreamSink {
             self.encoder_drops = self.encoder.as_ref().unwrap().stats().dropped_frames;
         }
         self.stats = self.snapshot();
+        self.stats.rtt_ms = None;
+        self.stats.packet_loss_pct = None;
         self.stats.live = false;
         self.stats.actual_fps = None;
         self.stats.actual_bitrate_kbps = None;
@@ -713,6 +795,7 @@ struct Retry {
     resilience: StreamResilience,
     state: RetryState,
     manual: bool,
+    server_deadline: u64,
 }
 
 impl Retry {
@@ -726,7 +809,19 @@ impl Retry {
         }
     }
 
-    fn schedule(&mut self, attempts: &mut u32) {
+    fn schedule(&mut self, attempts: &mut u32, failure: Option<&flat_output::whip::WhipError>) {
+        self.server_deadline = 0;
+        if let Some(w) = failure {
+            if !w.is_retryable() {
+                self.state = RetryState::Idle;
+                return;
+            }
+            self.server_deadline = self.resilience.clock.now_ms().saturating_add(
+                w.retry_after_seconds()
+                    .unwrap_or_default()
+                    .saturating_mul(1000),
+            );
+        }
         self.state = RetryState::Idle;
         if self.manual {
             return;
@@ -738,7 +833,13 @@ impl Retry {
             return;
         };
         *attempts = next;
-        self.state = RetryState::Waiting(self.resilience.clock.now_ms().saturating_add(delay));
+        self.state = RetryState::Waiting(
+            self.resilience
+                .clock
+                .now_ms()
+                .saturating_add(delay)
+                .max(self.server_deadline),
+        );
     }
 
     fn check_stable(&mut self, attempts: &mut u32) {
@@ -771,14 +872,29 @@ impl Target {
     ) -> Self {
         let source_size = (r.config.width, r.config.height);
         let sink = StreamSink::start(&r.config, &r.url, r.key, spawn);
-        let retry = retry.map(|(spawn, resilience)| Retry {
+        let mut retry = retry.map(|(spawn, resilience)| Retry {
             config: r.config,
             url: r.url,
             spawn,
             resilience,
             state: RetryState::Idle,
             manual: false,
+            server_deadline: 0,
         });
+        let mut info = r.status;
+        if flat_core::has_whip_scheme(&info.endpoint) {
+            let candidates = sink.candidates();
+            if crate::diagnostics::safe_display(&info.endpoint, &candidates).as_ref()
+                != Some(&info.endpoint)
+            {
+                info.endpoint.clear()
+            }
+            info.name =
+                crate::diagnostics::safe_display(&info.name, &candidates).unwrap_or_default();
+        }
+        if let (Some(retry), Some(w)) = (&mut retry, &sink.whip_error) {
+            retry.schedule(&mut info.reconnect_attempts, Some(w))
+        }
         let adaptation = r.adapter.zip(retry.as_ref()).map(|(mut adapter, retry)| {
             adapter.begin(retry.resilience.clock.now_ms(), sink.stats.dropped_frames);
             Adaptation {
@@ -791,7 +907,7 @@ impl Target {
         Self {
             sink,
             adaptation,
-            info: r.status,
+            info,
             source_size,
             retry,
             previous: None,
@@ -825,7 +941,10 @@ impl Target {
         self.sink.write(frame, audio);
         if let Some(retry) = &mut self.retry {
             if !self.sink.live() {
-                retry.schedule(&mut self.info.reconnect_attempts);
+                retry.schedule(
+                    &mut self.info.reconnect_attempts,
+                    self.sink.whip_error.as_ref(),
+                );
             } else if let RetryState::Probation { wrote, .. } = &mut retry.state {
                 *wrote = true;
                 retry.check_stable(&mut self.info.reconnect_attempts);
@@ -868,12 +987,17 @@ impl Target {
         self.sink.unconfirmed
     }
     pub fn eligible(&self) -> bool {
-        !self.sink.unconfirmed
+        self.sink
+            .whip_error
+            .as_ref()
+            .is_none_or(|w| w.is_retryable())
+            && !self.sink.unconfirmed
             && !self.sink.live()
             && !self.adjusting()
             && self.sink.code == Some(Code::ConnectionFailed)
             && self.retry.as_ref().is_some_and(|r| {
-                matches!(r.state, RetryState::Idle) || r.remaining().is_some_and(|n| n > 0)
+                r.resilience.clock.now_ms() >= r.server_deadline
+                    && (matches!(r.state, RetryState::Idle) || r.remaining().is_some_and(|n| n > 0))
             })
     }
     pub fn request_retry(&mut self) {
@@ -950,7 +1074,7 @@ impl Target {
                             }
                             .to_string(),
                         );
-                        retry.schedule(attempts);
+                        retry.schedule(attempts, self.sink.whip_error.as_ref());
                     }
                 }
                 return;
@@ -988,8 +1112,8 @@ impl Target {
                 };
             }
             Err(error) => {
-                self.sink.fail(error.to_string());
-                retry.schedule(attempts);
+                self.sink.fail_output(error);
+                retry.schedule(attempts, self.sink.whip_error.as_ref());
             }
         }
     }
@@ -1020,6 +1144,7 @@ impl Target {
         if let Some(RetryState::Spawning(handle)) = self.retry.take().map(|r| r.state) {
             self.sink.unconfirmed |= match handle.join() {
                 Ok(Ok(orphan)) => reap(orphan).is_none(),
+                Ok(Err(OutputError::Whip(flat_output::whip::WhipError::StopUnconfirmed))) => true,
                 Ok(Err(_)) => false,
                 Err(_) => true,
             };
@@ -1047,6 +1172,8 @@ impl Target {
     pub fn status_for(&self, stats: &OutputStats) -> StreamTargetStatus {
         let next_retry_in_ms = self.retry.as_ref().and_then(Retry::remaining);
         StreamTargetStatus {
+            rtt_ms: stats.rtt_ms,
+            packet_loss_pct: stats.packet_loss_pct,
             live: self.sink.live(),
             adjusting: self.adjusting(),
             effective_video_bitrate_kbps: self.effective_rate(),
@@ -1116,6 +1243,8 @@ pub(crate) fn aggregate_snapshots(snapshots: &[OutputStats]) -> OutputStats {
         return OutputStats::default();
     };
     let mut sum = first.clone();
+    sum.rtt_ms = None;
+    sum.packet_loss_pct = None;
     for s in &snapshots[1..] {
         sum.live |= s.live;
         sum.started_at_ms = sum.started_at_ms.min(s.started_at_ms);

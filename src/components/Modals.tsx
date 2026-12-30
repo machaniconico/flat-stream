@@ -1,3 +1,5 @@
+import { hasWhipScheme, normalizeWhipEndpoint, validateWhipBearer, bearerLabel, whipUnavailable, type WhipInputFailure } from "../lib/whipUrl";
+import { getProjectEpoch } from "../store/studio";
 import { buildSrtUrl, type BuildSrtUrlResult } from "../lib/srtUrl";
 import { Copy, Download, Eye, EyeOff } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
@@ -131,13 +133,14 @@ export function ImportModal({ onClose }: { onClose: () => void }) {
 }
 
 const SERVERS = {
+  whip: "",
   youtube: "rtmp://a.rtmp.youtube.com/live2",
   twitch: "rtmp://live.twitch.tv/app",
   custom: "",
   srt: "srt://",
 } as const;
 
-type SrtFailure = Extract<BuildSrtUrlResult, { ok: false }>;
+type SrtFailure = WhipInputFailure | Extract<BuildSrtUrlResult, { ok: false }>;
 
 function SrtCredential({ field, value, onChange, error }: {
   field: "streamid" | "passphrase";
@@ -173,13 +176,18 @@ function SrtCredential({ field, value, onChange, error }: {
 }
 
 export function StreamModal({ onClose }: { onClose: () => void }) {
+  const epoch = useStudio(getProjectEpoch);
+  return <StreamDraft key={epoch} onClose={onClose} />;
+}
+
+function StreamDraft({ onClose }: { onClose: () => void }) {
   const output = useStudio((s) => s.project.output);
   const busy = useStudio((s) => s.pending.streaming);
   const onAir = useStudio((s) => isOnAir(s.output));
   const session = useStudio((s) => Boolean(s.output?.streamTargets?.length));
   const [mode, setMode] = useState<"single" | "multi">(() =>
     session || useStudio.getState().project.stream_targets?.length ? "multi" : "single");
-  const [service, setService] = useState<keyof typeof SERVERS>(/^srt:\/\//i.test(output.rtmp_url?.trim() ?? "") ? "srt" : output.rtmp_url ? "custom" : "youtube");
+  const [service, setService] = useState<keyof typeof SERVERS>(hasWhipScheme(output.rtmp_url ?? "") ? "whip" : /^srt:\/\//i.test(output.rtmp_url?.trim() ?? "") ? "srt" : output.rtmp_url ? "custom" : "youtube");
   const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
   const [key, setKey] = useState("");
   const [reveal, setReveal] = useState(false);
@@ -190,6 +198,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   }
   const fpsOptions = frameRates(service);
   const fps = fpsOptions.has(selectedFps) ? selectedFps : output.fps;
+  const whip = service === "whip";
   const srtConnecting = service === "srt" && busy;
   const kbps = Math.round(Number(bitrate));
   const video_bitrate_kbps = Number.isFinite(kbps) && kbps > 0 ? Math.min(200000, Math.max(100, kbps)) : 6000;
@@ -197,6 +206,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
 
   const capabilities = useStudio((s) => s.capabilities);
+  const unavailable = whip && capabilities?.whipAvailable === false;
   const [latency, setLatency] = useState<string | null>(null);
   const [streamId, setStreamId] = useState("");
   const [passphrase, setPassphrase] = useState("");
@@ -222,8 +232,19 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || unavailable) return;
     clearError();
+    if (whip) {
+      setReveal(false);
+      const endpoint = normalizeWhipEndpoint(server);
+      if (!endpoint.ok) return setInvalid(endpoint);
+      const token = validateWhipBearer(key, endpoint.url);
+      if (!token.ok) return setInvalid(token);
+      const failure = await useStudio.getState().startWhipStreaming(endpoint.url, { fps, video_bitrate_kbps }, token.bearerToken);
+      if (failure !== null) setError(failure || "[REDACTED]");
+      else { resetDraft(); onClose(); }
+      return;
+    }
     const base = server.trim();
     let url = base;
     if (service === "srt") {
@@ -235,7 +256,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
       if (!result.ok) return setInvalid(result);
       url = result.url;
     } else {
-      if (!validStreamUrl(base) || /^srt:/i.test(base)) {
+      if (!validStreamUrl(base) || hasWhipScheme(base) || /^srt:/i.test(base)) {
         return setError("サーバー URL は rtmp:// または rtmps:// で始めてください");
       }
       if (service !== "custom" && !key.trim()) return setError("ストリームキーを入力してください");
@@ -253,7 +274,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
     <Modal title={session ? "同時配信の状態" : "配信を開始"} onClose={onClose}>
       <div className="mb-3">
         <Segmented label="配信モード" value={mode} disabled={busy || session} onChange={next => {
-          if (service === "srt") resetDraft();
+          if (service === "srt" || whip) resetDraft();
           else clearError();
           setMode(next);
         }}
@@ -262,12 +283,13 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
       {mode === "multi" ? <MultiStreamForm onClose={onClose} /> :
       <form onSubmit={(event) => void submit(event)} className="space-y-3">
         <Segmented
-          label="配信先"
+          label="配信先" disabled={whip && busy}
           value={service}
           options={[
             { value: "youtube", label: "YouTube" },
             { value: "twitch", label: "Twitch" },
             { value: "srt", label: "SRT" },
+            { value: "whip", label: "WHIP" },
             { value: "custom", label: "その他の RTMP" },
           ]}
           onChange={(next) => {
@@ -279,20 +301,21 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
         />
         <div>
           <label className="label" htmlFor="stream-server">
-            サーバー URL
+            {whip ? "WHIP エンドポイント URL" : "サーバー URL"}
           </label>
           <PrivateInput
             id="stream-server" type={serverInputType(server)}
             className="field num"
             aria-invalid={invalid?.field === "server"}
-            aria-describedby={invalid?.field === "server" ? "stream-error" : undefined}
+            aria-describedby={[whip && "whip-endpoint-hint", invalid?.field === "server" && "stream-error"].filter(Boolean).join(" ") || undefined}
             value={server}
-            placeholder={service === "srt" ? "srt://example.com:9000" : "rtmp://example.com/live"}
+            placeholder={whip ? "https://example.com/whip" : service === "srt" ? "srt://example.com:9000" : "rtmp://example.com/live"}
             onChange={(event) => {
               setServer(event.target.value);
               clearError();
             }}
           />
+          {whip && <p id="whip-endpoint-hint" className="mt-1 text-xs text-muted">HTTPS を使用してください。HTTP はループバックのみ使用できます。</p>}
           {invalid?.field === "server" && <p id="stream-error" role="alert" className="text-rec">{invalid.message}</p>}
         </div>
         {service === "srt" && <>
@@ -318,33 +341,39 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
           )}
         </>}
         {service !== "srt" && <div>
-          <label className="label" htmlFor="stream-key">
-            ストリームキー（プロジェクトには保存しません）
+          <label className="label" htmlFor={whip ? "stream-bearer" : "stream-key"}>
+            {whip ? bearerLabel : "ストリームキー（プロジェクトには保存しません）"}
           </label>
           <div className="flex gap-2">
             <PrivateInput
-              id="stream-key"
-              className="field num"
+              id={whip ? "stream-bearer" : "stream-key"}
+              aria-invalid={invalid?.field === "bearer"}
+              aria-describedby={invalid?.field === "bearer" ? "stream-error" : undefined}
+              className="field num min-w-0"
               type={reveal ? "text" : "password"}
               autoComplete="off"
               data-autofocus
               value={key}
               onChange={(event) => {
                 setKey(event.target.value);
-                setError(null);
+                clearError();
               }}
             />
             <button
               type="button"
-              className="btn btn-icon"
-              aria-label={reveal ? "キーを隠す" : "キーを表示"}
+              className="btn btn-icon !min-h-11 !min-w-11 focus-visible:ring-2 focus-visible:ring-select"
+              aria-controls={whip ? "stream-bearer" : "stream-key"}
+              disabled={busy}
+              aria-label={whip ? (reveal ? "Bearer トークンを隠す" : "Bearer トークンを表示") : reveal ? "キーを隠す" : "キーを表示"}
               onClick={() => setReveal(!reveal)}
             >
-              {reveal ? <EyeOff size={14} /> : <Eye size={14} />}
+              {reveal ? <EyeOff aria-hidden size={14} /> : <Eye aria-hidden size={14} />}
             </button>
           </div>
+          {invalid?.field === "bearer" && <p id="stream-error" role="alert" className="text-rec">{invalid.message}</p>}
+          {unavailable && <p role="alert" className="text-rec">{whipUnavailable}</p>}
         </div>}
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-2 gap-3 max-[360px]:grid-cols-1">
           <div>
             <label className="label" htmlFor="stream-bitrate">
               映像ビットレート kbps
@@ -384,15 +413,15 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             {error}
           </p>
         )}
-        <div className="flex justify-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           <button type="button" className="btn" onClick={onClose}>
             やめる
           </button>
-          <span role="status" id="stream-status" className="sr-only">{srtConnecting ? "接続中..." : ""}</span>
+          <span role="status" id="stream-status" className={whip ? "text-xs" : "sr-only"}>{(whip && busy) || srtConnecting ? "接続中..." : ""}</span>
           <button type="submit" aria-busy={busy} aria-describedby={srtConnecting ? "stream-status" : undefined}
-            className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
+            className="btn !border-live !bg-live !text-obsidian" disabled={busy || unavailable}>
             {srtConnecting && <span className="sr-only">配信を開始する</span>}
-            <span aria-hidden={srtConnecting}>{busy ? "接続中..." : "配信を開始する"}</span>
+            <span aria-hidden={srtConnecting}>{busy && !whip ? "接続中..." : "配信を開始する"}</span>
           </button>
         </div>
       </form>}

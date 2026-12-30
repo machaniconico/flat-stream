@@ -499,12 +499,12 @@ fn mask(text: &str, urls: Vec<std::ops::Range<usize>>) -> String {
 
 /// Mask common API keys, bearer credentials and RTMP stream keys in diagnostic text.
 pub fn redact_sensitive_text(text: &str) -> String {
-    mask(text, Vec::new())
+    mask(&mask_whip(text), Vec::new())
 }
 
 /// Remove credentials before applying the general diagnostic filters.
 pub fn redact_stream_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut masked = text.to_owned();
+    let mut masked = mask_whip(text);
     let mut secrets = secrets.to_vec();
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for secret in secrets {
@@ -534,10 +534,858 @@ pub fn redact_stream_secrets(text: &str, secrets: &[&str]) -> String {
     redact_sensitive_text(&mask(&masked, urls))
 }
 
+/// The character and length of a JSON `\/` or `\uXXXX` escape at the start of `s`, at any
+/// nesting depth. Such an escape spells one character of a token, unlike `\n` or `\"`.
+fn json_token_escape(s: &str) -> Option<(char, usize)> {
+    let tail = s.trim_start_matches('\\');
+    let slashes = s.len() - tail.len();
+    if slashes == 0 {
+        return None;
+    }
+    if tail.starts_with('/') {
+        return Some(('/', slashes + 1));
+    }
+    let hex = tail.strip_prefix('u')?.get(..4)?;
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?);
+    // One half of a surrogate pair is never a delimiter.
+    Some((c.unwrap_or(char::REPLACEMENT_CHARACTER), slashes + 5))
+}
+
+/// Punctuation in an unquoted URL that may be data or its end.
+const URL_PUNCTUATION: [char; 6] = [',', ';', ')', ']', '}', '\''];
+
+const WHIP_FIELDS: [&str; 3] = ["location", "credential", "username"];
+
+/// The character and length of a JSON `\n`, `\r`, `\t` or whitespace `\uXXXX` escape at the start
+/// of `s`, at any nesting depth.
+fn json_space_escape(s: &str) -> Option<(char, usize)> {
+    let tail = s.trim_start_matches('\\');
+    let slashes = s.len() - tail.len();
+    if slashes > 0 {
+        for (letter, c) in [('n', '\n'), ('r', '\r'), ('t', '\t')] {
+            if tail.starts_with(letter) {
+                return Some((c, slashes + 1));
+            }
+        }
+    }
+    json_token_escape(s).filter(|(c, _)| c.is_whitespace())
+}
+
+/// Skip literal and JSON-escaped whitespace, including Unicode spaces such as U+00A0. Also
+/// returns whether it contained a line break.
+fn skip_space(mut s: &str) -> (&str, bool) {
+    let mut line_break = false;
+    while let Some(c) = s.chars().next() {
+        let (c, len) = if c.is_whitespace() {
+            (c, c.len_utf8())
+        } else if let Some(escape) = json_space_escape(s) {
+            escape
+        } else {
+            break;
+        };
+        line_break |= matches!(c, '\r' | '\n');
+        s = &s[len..];
+    }
+    (s, line_break)
+}
+
+/// Skip the end of a quoted or unquoted key, up to its `:` or `=`.
+fn skip_key_end(mut s: &str) -> &str {
+    loop {
+        let rest = skip_space(s)
+            .0
+            .trim_start_matches('\\')
+            .trim_start_matches(is_quote);
+        if rest.len() == s.len() {
+            return s;
+        }
+        s = rest;
+    }
+}
+
+/// Whether `value` holds only JSON punctuation, such as the `[` of `"location":[]`.
+fn is_structure(value: &str) -> bool {
+    value
+        .chars()
+        .all(|c| c.is_whitespace() || is_quote(c) || r"\[]{}(),:;".contains(c))
+}
+
+/// Whether an unquoted field value is a JSON container or literal instead of a secret.
+fn is_json_value(value: &str) -> bool {
+    matches!(value, "null" | "true" | "false")
+        || (value.starts_with(['[', '{']) && is_structure(value))
+}
+
+/// The offset of every `mark` in `text` and the number of backslashes directly before it.
+fn marks<'a>(text: &'a str, mark: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+    text.match_indices(mark).map(|(i, _)| {
+        let head = &text[..i];
+        (i, head.len() - head.trim_end_matches('\\').len())
+    })
+}
+
+/// The string layer that a quote after `slashes` backslashes delimits: 1 for `"`, 2 for `\"` and
+/// 4 for `\\\"`. The other backslashes are escaped data, so `\\"` delimits layer 1.
+fn quote_layer(slashes: usize) -> usize {
+    1 << (slashes + 1).trailing_zeros()
+}
+
+/// The innermost string layer that is open at the end of `before`, or 0 outside a string.
+fn innermost_layer(before: &str) -> usize {
+    open_layers(before, "\"")
+        .checked_ilog2()
+        .map_or(0, |n| 1 << n)
+}
+
+/// The offset of every `"` in `text` that delimits string layer `layer` or one around it.
+fn string_delimiters(text: &str, layer: usize) -> impl Iterator<Item = usize> + '_ {
+    marks(text, "\"")
+        .filter(move |(_, slashes)| quote_layer(*slashes) <= layer)
+        .map(|(i, _)| i)
+}
+
+/// Whether `s` starts inside a word, so that a `'` before it is an apostrophe or an escaped quote.
+fn starts_word(s: &str) -> bool {
+    s.starts_with(char::is_alphanumeric)
+}
+
+/// The backslashes before a `'` that closes a value come in multiples of this number, if `slashes`
+/// backslashes escape the opening `'`: 2 for `'` and `\'`, 4 for `\\'` and 8 for `\\\\'`.
+fn single_quote_stride(slashes: usize) -> usize {
+    slashes.checked_ilog2().map_or(2, |n| 2 << n)
+}
+
+/// Whether a `'` after `slashes` backslashes closes a `'...'` string that is open at the end of
+/// `before`, as in `{"log":"msg='credential=\\\\'"}`. `rest` follows the quote.
+fn closes_single_quote(before: &str, slashes: usize, rest: &str) -> bool {
+    let line = before.rsplit(['\r', '\n']).next().unwrap_or("");
+    // Only the innermost JSON string counts, and it doubles the backslashes inside it.
+    let layer = innermost_layer(line);
+    let start = string_delimiters(line, layer).last().map_or(0, |i| i + 1);
+    let text = &line[start..];
+    let open = marks(text, "'").fold(false, |open, (i, n)| {
+        if open {
+            // An even number closes the string, as in `dir='C:\\'`, except inside a word.
+            n % 2 != 0 || starts_word(&text[i + 1..])
+        } else {
+            // The apostrophe of a word such as `can't` does not open a string.
+            n == 0 && !text[..i].ends_with(char::is_alphanumeric)
+        }
+    });
+    if !open || starts_word(rest) {
+        return false;
+    }
+    let stride = if layer == 0 { 2 } else { 4 * layer };
+    if slashes.checked_rem(stride) == Some(0) {
+        return true;
+    }
+    // An escaped quote opens a value only if the same quote closes it inside the JSON string.
+    let end = string_delimiters(rest, layer).next().unwrap_or(rest.len());
+    let quote = format!("{}'", "\\".repeat(slashes));
+    let closed = marks(&rest[..end], &quote).any(|(i, n)| {
+        n % single_quote_stride(slashes) == 0 && !starts_word(&rest[i + quote.len()..])
+    });
+    !closed
+}
+
+/// How many of the backslashes that start `value` are data before the quote that closes the string
+/// around it, as in `{"log":"credential=\\","x":1}`. An opening quote has no such backslashes, and
+/// without an open string the quote cannot close one.
+fn data_backslashes(before: &str, value: &str) -> usize {
+    let slashes = value.len() - value.trim_start_matches('\\').len();
+    if let Some(rest) = value[slashes..].strip_prefix('\'') {
+        let data = slashes > 0 && closes_single_quote(before, slashes, rest);
+        return if data { slashes } else { 0 };
+    }
+    let layer = quote_layer(slashes);
+    if value[slashes..].starts_with('"') && open_layers(before, "\"") & layer != 0 {
+        slashes + 1 - layer
+    } else {
+        0
+    }
+}
+
+/// The sum of the string layers that are open at the end of `before`, looking only at its last line.
+fn open_layers(before: &str, mark: &str) -> usize {
+    let line = before.rsplit(['\r', '\n']).next().unwrap_or("");
+    marks(line, mark).fold(0, |open, (_, slashes)| {
+        let layer = quote_layer(slashes);
+        // A quote also ends every deeper layer.
+        (open & (layer - 1)) | (!open & layer)
+    })
+}
+
+/// Offset of the quote that closes `value`, which follows the opening `quote` after `before`. A
+/// single-quoted value also ends with the JSON string around it.
+fn closing_quote(before: &str, quote: &str, value: &str) -> Option<usize> {
+    // An escaped JSON layer doubles every backslash before the delimiter.
+    if quote.ends_with('"') {
+        return marks(value, quote)
+            .find(|(_, n)| n % (2 * quote.len()) == 0)
+            .map(|(i, _)| i);
+    }
+    let slashes = quote.len() - 1;
+    let stride = single_quote_stride(slashes);
+    let closer = |text: &str| {
+        marks(text, quote)
+            .find(|(i, n)| {
+                // `\\\'` in a `\'` value is either a backslash and the closing quote or an
+                // escaped quote, which a word follows.
+                n % stride == 0
+                    && (slashes == 0
+                        || n % (2 * stride) == 0
+                        || !starts_word(&value[i + quote.len()..]))
+            })
+            .map(|(i, _)| i)
+    };
+    let layer = innermost_layer(before);
+    let end = string_delimiters(value, layer)
+        .next()
+        .unwrap_or(value.len());
+    let inner = if slashes == 0 && layer > 0 {
+        // The JSON string around a `'` also doubles the backslashes, so its `\\'` is an escaped
+        // quote, unless no other quote closes the value inside that string.
+        let closers =
+            |stride: usize| marks(&value[..end], quote).filter(move |(_, n)| n % stride == 0);
+        closers(4 * layer)
+            .next()
+            .or_else(|| closers(2).last())
+            .map(|(i, _)| i)
+    } else {
+        closer(&value[..end])
+    };
+    inner.or_else(|| {
+        // The `"` of a log such as `5" disk` opens no JSON string, so a later `"` that JSON
+        // punctuation does not follow can be part of the value.
+        let end = string_delimiters(value, layer).find(|i| ends_json_string(&value[i + 1..]));
+        closer(&value[..end.unwrap_or(value.len())]).or(end)
+    })
+}
+
+/// Whether `rest` can follow the `"` that ends a JSON string.
+fn ends_json_string(rest: &str) -> bool {
+    let rest = skip_space(rest).0.trim_start_matches('\\');
+    rest.is_empty() || rest.starts_with([',', ':', ']', '}', '"'])
+}
+
+/// Whether `quote` after `before` ends the string around an empty field, as in
+/// `{"log":"Location: ","x":1}`, so that `value` is the JSON structure after that string.
+fn closes_string(before: &str, quote: &str, value: &str) -> bool {
+    is_structure(value)
+        && value.trim_start().starts_with([',', ']', '}'])
+        && open_layers(before, &quote[quote.len() - 1..]) & quote_layer(quote.len() - 1) != 0
+}
+
+/// Whether `s` starts with a header such as `Name: value` or with another secret field. After a
+/// line break, such text shows that the previous field was empty.
+fn starts_field(s: &str) -> bool {
+    let len = s
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(s.len());
+    let (name, tail) = s.split_at(len);
+    if WHIP_FIELDS.iter().any(|f| name.eq_ignore_ascii_case(f)) {
+        return skip_key_end(tail).starts_with([':', '=']);
+    }
+    // A value such as `user:123` has no space after its colon.
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && tail
+            .strip_prefix(':')
+            .is_some_and(|v| v.is_empty() || skip_space(v).0.len() < v.len())
+}
+
+/// Token starts hidden by the letter of a preceding JSON escape, as in `\nLocation:`.
+fn escaped_token_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices('\\')
+        .filter(|(i, _)| !text[..*i].ends_with('\\'))
+        .filter_map(|(i, _)| json_space_escape(&text[i..]).map(|(_, len)| i + len))
+}
+
+/// Length of the unquoted token at the start of `text`.
+fn token_len(text: &str, stop: impl Fn(char) -> bool) -> usize {
+    let mut len = 0;
+    while let Some(c) = text[len..].chars().next() {
+        let (c, width) = json_token_escape(&text[len..]).unwrap_or((c, c.len_utf8()));
+        if stop(c) {
+            break;
+        }
+        len += width;
+    }
+    len
+}
+
+/// Length of the unquoted URL at the start of `url`. Punctuation such as `,` or `)` is valid
+/// inside a path, so only its trailing run is left to the surrounding text.
+fn whip_url_len(url: &str) -> usize {
+    let host = url
+        .split_once(':')
+        .and_then(|(_, rest)| rest.strip_prefix("//"))
+        .or_else(|| url.strip_prefix("//"));
+    // A closing bracket of an IPv6 authority belongs to the URL.
+    let authority = host
+        .and_then(|v| v.strip_prefix('['))
+        .and_then(|v| v.split_once(']'))
+        .filter(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok())
+        .map_or(0, |(_, tail)| url.len() - tail.len());
+    let tail = &url[authority..];
+    let len = token_len(tail, |c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '"' | '<' | '>' | '\\')
+    });
+    // `{` alone opens an object, as in `"location":{"x":1}`.
+    authority
+        + tail[..len]
+            .trim_end_matches(|c| c == '{' || URL_PUNCTUATION.contains(&c))
+            .len()
+}
+
+fn whip_secret_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+    whip_secrets(text).into_iter().map(|(r, _)| r).collect()
+}
+
+/// The range of every WHIP secret, and whether it is a URL or `Location` instead of an opaque value
+/// such as a TURN credential, where a `/` separates nothing.
+pub fn whip_secrets(text: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let lower = text.to_ascii_lowercase();
+    let mut ranges = Vec::new();
+    for i in token_starts(text).chain(escaped_token_starts(text)) {
+        let rest = &lower[i..];
+        if rest.starts_with("whips://") || rest.starts_with("whip://") {
+            ranges.push((i..i + whip_url_len(rest), true));
+            continue;
+        }
+        let Some(field) = WHIP_FIELDS
+            .into_iter()
+            .chain(["bearer"])
+            .find(|s| rest.starts_with(s))
+        else {
+            continue;
+        };
+        let mut v = &text[i + field.len()..];
+        if field == "bearer" {
+            if v.starts_with([' ', '\t']) {
+                v = v.trim_start_matches([' ', '\t']);
+                let n = v
+                    .find(|c: char| !c.is_ascii_alphanumeric() && !"-._~+/=".contains(c))
+                    .unwrap_or(v.len());
+                if n > 0 && !v[n..].starts_with("://") {
+                    let start = text.len() - v.len();
+                    ranges.push((start..start + n, false))
+                }
+            }
+            continue;
+        }
+        v = skip_key_end(v);
+        if !v.starts_with([':', '=']) {
+            continue;
+        }
+        let line_break;
+        (v, line_break) = skip_space(&v[1..]);
+        if line_break && starts_field(v) {
+            continue;
+        }
+        let mut start = text.len() - v.len();
+        let line = v.split(['\r', '\n']).next().unwrap_or("");
+        let mut end = start + line.len();
+        let slashes = line.len() - line.trim_start_matches('\\').len();
+        let data = data_backslashes(&text[..start], line);
+        let quoted = data == 0 && line[slashes..].starts_with(is_quote);
+        if data > 0 {
+            end = start + data;
+        } else if quoted {
+            // The closing quote has the same escaping as the opening one.
+            let q = &line[..slashes + 1];
+            let before = &text[..start];
+            start += q.len();
+            if let Some(len) = closing_quote(before, q, &line[q.len()..]) {
+                end = start + len;
+            }
+            if closes_string(before, q, &text[start..end]) {
+                continue;
+            }
+        } else if field == "location" {
+            end = start + whip_url_len(line);
+        } else {
+            end = start
+                + token_len(line, |c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(
+                            c,
+                            ';' | ',' | '"' | '\'' | '\\' | ')' | ']' | '}' | '<' | '>'
+                        )
+                })
+        }
+        let raw = &text[start..end];
+        if raw.trim().is_empty() || (!quoted && is_json_value(raw)) {
+            continue;
+        }
+        ranges.push((start..end, field == "location"))
+    }
+    for (i, _) in lower.match_indices("/whip/resource/") {
+        let start = text[..i]
+            .rfind(|c: char| c.is_whitespace() || "\"'<>{}]),;=\\".contains(c))
+            .map_or(0, |n| n + text[n..].chars().next().unwrap().len_utf8());
+        ranges.push((start..i + whip_url_len(&text[i..]), true));
+    }
+    // An already masked value is not a secret. Its `]` may count as trailing punctuation.
+    ranges.retain(|(r, _)| {
+        let raw = &text[r.clone()];
+        let value = match raw.split_once("://") {
+            Some((_, rest)) if crate::has_whip_scheme(raw) => rest,
+            _ => raw,
+        };
+        !["[REDACTED", "[REDACTED]"]
+            .iter()
+            .any(|marker| value.eq_ignore_ascii_case(marker))
+    });
+    ranges.sort_by_key(|(r, _)| r.start);
+    ranges
+}
+
+/// The part of `url` after its `://`, whose slashes may be JSON-escaped as in `https:\/\/`.
+fn after_scheme(url: &str) -> Option<&str> {
+    let mut rest = url.split_once(':')?.1;
+    for _ in 0..2 {
+        let len = match json_token_escape(rest) {
+            Some(('/', len)) => len,
+            _ => usize::from(rest.starts_with('/')),
+        };
+        rest = rest.get(len..).filter(|_| len > 0)?;
+    }
+    Some(rest)
+}
+
+fn mask_whip(text: &str) -> String {
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut ranges = whip_secret_ranges(text);
+    // A log can repeat the URL of a `Location` without its header.
+    let mut urls = std::collections::HashSet::new();
+    for r in &ranges {
+        let raw = &text[r.clone()];
+        let Some(rest) = after_scheme(raw) else {
+            continue;
+        };
+        if crate::has_whip_scheme(raw) {
+            continue;
+        }
+        urls.insert(raw);
+        if text[..r.start].ends_with('"') {
+            continue;
+        }
+        // Punctuation in an unquoted URL may be its end, so the repetition can be shorter. The
+        // authority is skipped because a `]` closes an IPv6 address there.
+        let authority = token_len(rest, |c| matches!(c, '/' | '?' | '#'));
+        let path = raw.len() - rest.len() + authority;
+        urls.extend(
+            raw[path..]
+                .match_indices(URL_PUNCTUATION)
+                .map(|(i, _)| &raw[..path + i])
+                .filter(|url| url.len() > path && !url.ends_with('/')),
+        );
+    }
+    for url in urls {
+        ranges.extend(text.match_indices(url).map(|(i, _)| i..i + url.len()));
+    }
+    ranges.sort_by_key(|r| r.start);
+    for r in ranges {
+        if r.start >= cursor {
+            out.push_str(&text[cursor..r.start]);
+            let raw = &text[r.clone()];
+            if crate::has_whip_scheme(raw) {
+                out.push_str(&raw[..raw.find("://").unwrap() + 3].to_ascii_lowercase())
+            }
+            out.push_str("[REDACTED]");
+        }
+        cursor = cursor.max(r.end);
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Project;
+
+    #[test]
+    fn whip_keys_may_be_separated_from_their_colon() {
+        for field in WHIP_FIELDS {
+            for space in [
+                "\n", "\r\n", "\t", "\u{b}", "\u{a0}", "\u{3000}", r"\n", r"\r\n\t", r"\\n",
+                r"\u00a0",
+            ] {
+                for (open, close) in [
+                    (format!("{{\"{field}\"{space}:\""), "\"}"),
+                    (format!("{{\"{field}\"{space}:{space}\""), "\"}"),
+                    (format!("{field}{space}="), " next"),
+                ] {
+                    assert_eq!(
+                        redact_sensitive_text(&format!("{open}secret_nl_1{close}")),
+                        format!("{open}[REDACTED]{close}")
+                    );
+                }
+            }
+        }
+        // The next field also starts after such a separator.
+        assert_eq!(
+            redact_sensitive_text("username=\ncredential\n: secret_nl_1"),
+            "username=\ncredential\n: [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn whip_single_quoted_values_in_json_keep_escaped_quotes() {
+        for (input, expected) in [
+            (
+                r#"{"log":"credential='p\\'w_SECRET'"}"#,
+                r#"{"log":"credential='[REDACTED]'"}"#,
+            ),
+            (
+                r#"{"a":"{\"log\":\"credential='p\\\\'w_SECRET'\"}"}"#,
+                r#"{"a":"{\"log\":\"credential='[REDACTED]'\"}"}"#,
+            ),
+            // An even number of decoded backslashes leaves the quote unescaped.
+            (
+                r#"{"log":"credential='p\\\\' x='y'"}"#,
+                r#"{"log":"credential='[REDACTED]' x='y'"}"#,
+            ),
+            // No other quote closes the value inside its string.
+            (
+                r#"{"log":"credential='p\\'","x":"it's"}"#,
+                r#"{"log":"credential='[REDACTED]'","x":"it's"}"#,
+            ),
+            // Outside JSON the backslash is itself escaped.
+            (r"credential='p\\' x='y'", r"credential='[REDACTED]' x='y'"),
+            (r"credential='p\'w_SECRET'", "credential='[REDACTED]'"),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected);
+        }
+        // A truncated log has no end of the JSON string.
+        let out = redact_sensitive_text(r#"{"log":"credential='p\\'w_SECRET'"#);
+        assert!(!out.contains("w_SECRET"), "{out}");
+    }
+
+    #[test]
+    fn whip_quoted_punctuation_after_an_escaped_backslash_is_a_secret() {
+        for (input, expected) in [
+            (
+                r#"{"dir":"C:\\","username":",,,,","x":1}"#,
+                r#"{"dir":"C:\\","username":"[REDACTED]","x":1}"#,
+            ),
+            (
+                r#"{"log":"{\"dir\":\"C:\\\\\",\"username\":\",,,,\",\"x\":1}"}"#,
+                r#"{"log":"{\"dir\":\"C:\\\\\",\"username\":\"[REDACTED]\",\"x\":1}"}"#,
+            ),
+            // The end of a string also ends the escaped quotes inside it.
+            (
+                r#"{"size":"5\" disk","log":"{\"username\":\",,,,\",\"x\":1}"}"#,
+                r#"{"size":"5\" disk","log":"{\"username\":\"[REDACTED]\",\"x\":1}"}"#,
+            ),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected);
+        }
+        let empty = r#"{"dir":"C:\\","log":"Location: ","x":1}"#;
+        assert_eq!(redact_sensitive_text(empty), empty);
+    }
+
+    #[test]
+    fn whip_repeated_locations_with_escaped_slashes_are_masked() {
+        assert_eq!(
+            redact_sensitive_text(
+                r#"{"err":"201 Location: https:\/\/host\/s\/sec_tok_123\r\nDELETE https:\/\/host\/s\/sec_tok_123"}"#
+            ),
+            r#"{"err":"201 Location: [REDACTED]\r\nDELETE [REDACTED]"}"#
+        );
+        for slash in ["/", r"\/", r"\\/", r"\u002f"] {
+            let url = format!("https:{slash}{slash}host{slash}s{slash}sec_tok_123");
+            for suffix in ["", ");next=1"] {
+                let out =
+                    redact_sensitive_text(&format!("(Location: {url}{suffix} DELETE {url} x"));
+                assert!(out.ends_with(" DELETE [REDACTED] x"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn whip_escaped_fields_keep_inner_quotes_in_the_secret() {
+        for input in [
+            r#"{"log":"{\"credential\":\"ab\\\"TURN_SECRET_TAIL\"}"}"#,
+            r#"{"log":"{\"location\":\"ab\\\"TURN_SECRET_TAIL\"}"}"#,
+        ] {
+            assert!(!redact_sensitive_text(input).contains("TURN_SECRET_TAIL"));
+        }
+    }
+
+    #[test]
+    fn whip_fields_are_found_across_json_escaped_whitespace() {
+        for (input, secret) in [
+            (
+                r#"{"err":"HTTP/1.1 201 Created\r\nLocation: https://whip.example.com/sessions/sec_tok_123\r\nDELETE https://whip.example.com/sessions/sec_tok_123"}"#,
+                "sec_tok_123",
+            ),
+            (
+                r#"{"log":"{\n\"credential\":\n\"TURN_SECRET_TAIL\"\n}"}"#,
+                "TURN_SECRET_TAIL",
+            ),
+            (r"a\tusername=user_9", "user_9"),
+            (r"a\\ncredential=\\r\\n\\tturn_sec_1", "turn_sec_1"),
+            (r"a\u000acredential:\u0020turn_sec_1", "turn_sec_1"),
+            (r"a\nwhips://host/publish/sec_9", "sec_9"),
+            ("credential:\r\n \"turn_sec_1\"", "turn_sec_1"),
+        ] {
+            let out = redact_sensitive_text(input);
+            assert!(!out.contains(secret), "{out}");
+            assert!(out.contains("[REDACTED]"), "{out}");
+        }
+        for input in [
+            "Location: \r\nContent-Length: 0",
+            r"Location: \r\nContent-Length: 0",
+            "credential=\nretry: x",
+        ] {
+            assert_eq!(redact_sensitive_text(input), input);
+        }
+        for input in ["username:\nuser:sec_9", "credential=\nsec_9=="] {
+            assert!(!redact_sensitive_text(input).contains("sec_9"), "{input}");
+        }
+        assert_eq!(
+            redact_sensitive_text(r"username=\ncredential=turn_sec_1"),
+            r"username=\ncredential=[REDACTED]"
+        );
+        // Without a backslash the letter belongs to the word.
+        assert!(whip_secret_ranges("nlocation: value").is_empty());
+    }
+
+    #[test]
+    fn whip_fields_ignore_json_structure() {
+        for input in [
+            r#"{"location":[]}"#,
+            r#"{"location":{}}"#,
+            r#"{"location": [], "x":1}"#,
+            r#"{"credential":[]}"#,
+            r#"{"username":{}}"#,
+            r#"{"log":"Location:\r\n"}"#,
+            r#"{"log":"Location:\r\n","x":1}"#,
+        ] {
+            assert!(whip_secret_ranges(input).is_empty(), "{input}");
+            assert_eq!(redact_sensitive_text(input), input);
+        }
+    }
+
+    #[test]
+    fn whip_quoted_punctuation_is_a_secret() {
+        for (input, expected) in [
+            (r#"credential="::::""#, r#"credential="[REDACTED]""#),
+            (r#"{"credential":"::::"}"#, r#"{"credential":"[REDACTED]"}"#),
+            (
+                r#"{"username":",,,,","x":1}"#,
+                r#"{"username":"[REDACTED]","x":1}"#,
+            ),
+            (
+                r#"{"log":"{\"credential\":\"::::\"}"}"#,
+                r#"{"log":"{\"credential\":\"[REDACTED]\"}"}"#,
+            ),
+            ("credential='[]'", "credential='[REDACTED]'"),
+            ("credential=::::", "credential=[REDACTED]"),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected);
+        }
+        // Here the quote ends the string around an empty field.
+        for input in [
+            r#"{"log":"Location: ","x":1}"#,
+            r#"{"a":"{\"log\":\"credential=\",\"x\":1}"}"#,
+            r#"credential="  ""#,
+        ] {
+            assert!(whip_secret_ranges(input).is_empty(), "{input}");
+        }
+    }
+
+    #[test]
+    fn whip_fields_skip_unicode_and_escaped_spaces() {
+        for space in [
+            "\u{a0}",
+            "\u{3000}",
+            " \u{a0}\t",
+            r"\u00a0",
+            r"\u00A0",
+            r"\\u00a0",
+            r"\u3000",
+        ] {
+            for field in ["credential=", "location:", "username:"] {
+                assert_eq!(
+                    redact_sensitive_text(&format!("{field}{space}sec_nbsp_1")),
+                    format!("{field}{space}[REDACTED]")
+                );
+            }
+            // The `a` of `\u00a0` is not a line break, so this value is not another header.
+            let out = redact_sensitive_text(&format!("location:{space}sec_nbsp_1: x"));
+            assert!(!out.contains("sec_nbsp_1"), "{out}");
+        }
+    }
+
+    #[test]
+    fn whip_fields_ignore_unquoted_json_literals() {
+        for field in WHIP_FIELDS {
+            for literal in ["null", "true", "false"] {
+                for input in [
+                    format!(r#"{{"{field}":{literal}}}"#),
+                    format!(r#"{{"{field}": {literal}, "x":1}}"#),
+                    format!(r#"{{"log":"{{\"{field}\":{literal}}}"}}"#),
+                ] {
+                    assert!(whip_secret_ranges(&input).is_empty(), "{input}");
+                }
+                for input in [
+                    format!(r#"{{"{field}":"{literal}"}}"#),
+                    format!("{field}={literal}_9"),
+                ] {
+                    assert_eq!(whip_secret_ranges(&input).len(), 1, "{input}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn whip_repeated_locations_are_masked_without_their_suffix() {
+        for suffix in [");next=1", ",x", ";a,b", "}]x", "';x"] {
+            let out = redact_sensitive_text(&format!(
+                "201 (Location: https://whip.example.com/sessions/sec_tok_123{suffix}\nDELETE https://whip.example.com/sessions/sec_tok_123 -> 500"
+            ));
+            assert!(!out.contains("sec_tok_123"), "{out}");
+            assert!(out.ends_with("\nDELETE [REDACTED] -> 500"), "{out}");
+        }
+        // Neither the authority nor a bare directory is a repeated session.
+        let out = redact_sensitive_text(
+            "Location: https://[::1]/s/,sec_9\nGET https://[::1]/s/ https://[::1]:80/x",
+        );
+        assert!(
+            out.ends_with("\nGET https://[::1]/s/ https://[::1]:80/x"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn whip_urls_keep_interior_punctuation() {
+        for c in [',', ';', ')', '\'', ']', '}'] {
+            for p in [
+                "Location: https://host/s/",
+                "location=https://[::1]/s/",
+                "whips://host/app/",
+                "GET /whip/resource/",
+            ] {
+                let out = redact_sensitive_text(&format!("{p}abc{c}SECRET_TAIL next"));
+                assert!(!out.contains("SECRET_TAIL"), "{out}");
+                assert!(out.ends_with("[REDACTED] next"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn whip_tokens_end_at_json_escapes_but_keep_escaped_characters() {
+        for prefix in [
+            "Location: https://host/s/",
+            "whips://host/app/",
+            "credential=",
+        ] {
+            for suffix in [
+                r"\nnext",
+                r"\r\nnext",
+                r"\tnext",
+                r#"\"}"}"#,
+                r"\u000anext",
+                r"\\nnext",
+            ] {
+                let input = format!("{prefix}secret{suffix}");
+                let ranges = whip_secret_ranges(&input);
+                assert_eq!(ranges.last().unwrap().end, prefix.len() + 6, "{input}");
+            }
+        }
+        for input in [
+            r#"{"e":"Location: https:\/\/host\/s\/SECRET_TAIL"}"#,
+            r#"{"e":"Location: https:\\/\\/host\\/s\\/SECRET_TAIL"}"#,
+            r#"{"e":"Location: https://host/s?a=b\u0026sig=SECRET_TAIL"}"#,
+            r#"{"e":"credential=ab\/SECRET_TAIL"}"#,
+        ] {
+            let out = redact_sensitive_text(input);
+            assert!(!out.contains("SECRET_TAIL"), "{out}");
+            assert!(out.ends_with(r#"[REDACTED]"}"#), "{out}");
+        }
+    }
+
+    #[test]
+    fn whip_unquoted_ice_values_keep_closing_delimiters() {
+        for field in ["credential", "username"] {
+            for suffix in [
+                "\"}", "'", ")", "]", "}", "<", ">", ";", ",", "\t", "\\\"}", "\u{1}",
+            ] {
+                assert_eq!(
+                    redact_sensitive_text(&format!("{field}=turn_sec_1{suffix}")),
+                    format!("{field}=[REDACTED]{suffix}")
+                );
+            }
+        }
+        assert_eq!(
+            redact_sensitive_text(
+                r#"{"log":"Link: <turn:t.example.net:3478>; rel=ice-server; username=u; credential=turn_sec_1"}"#
+            ),
+            r#"{"log":"Link: <turn:t.example.net:3478>; rel=ice-server; username=[REDACTED]; credential=[REDACTED]"}"#
+        );
+    }
+
+    #[test]
+    fn whip_masking_is_idempotent() {
+        assert_eq!(
+            redact_stream_secrets("whips://h/k", &[]),
+            "whips://[REDACTED]"
+        );
+        for input in [
+            "whips://h/k",
+            "(whips://h/k), next",
+            "Location: https://host/s/abc)",
+            "Location: whips://h/k",
+            "credential=abc; username=\"u\"",
+        ] {
+            let once = redact_sensitive_text(input);
+            assert!(
+                once.contains("[REDACTED]") && !once.contains("]]"),
+                "{once}"
+            );
+            assert_eq!(redact_sensitive_text(&once), once);
+            assert_eq!(redact_stream_secrets(input, &[]), once);
+        }
+        // Text attached to a marker is still masked.
+        assert!(!redact_sensitive_text("whips://[REDACTED]tail").contains("tail"));
+    }
+
+    #[test]
+    fn whip_values_in_nested_json_are_masked() {
+        let input = r#"{"a":"{\"b\":\"{\\\"credential\\\":\\\"SECRET_TAIL\\\"}\"}"}"#;
+        assert_eq!(
+            redact_sensitive_text(input),
+            input.replace("SECRET_TAIL", "[REDACTED]")
+        );
+        let object = r#"{"location":{"x":1}}"#;
+        assert_eq!(redact_sensitive_text(object), object);
+    }
+
+    #[test]
+    fn whip_urls_stop_before_log_delimiters() {
+        for prefix in [
+            "Location: https://host/",
+            "location=",
+            "whip://host/",
+            "whips://[::1]/",
+        ] {
+            for suffix in [
+                " (ok)", "\t", "\r", "\n", ")", "]", "}", ",", ";", ">", "\"", "'",
+            ] {
+                let input = format!("{prefix}secret{suffix}");
+                let ranges = whip_secret_ranges(&input);
+                assert_eq!(ranges[0].end, prefix.len() + 6, "{input:?}");
+            }
+        }
+    }
 
     #[test]
     fn guard_defaults_and_bounds() {
@@ -1080,6 +1928,179 @@ mod tests {
             (
                 "[rTmPs://[::1]:1935/custom/配信キー]",
                 "[rTmPs://[::1]:1935/custom/[REDACTED]]",
+            ),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected);
+        }
+    }
+
+    #[test]
+    fn whip_masked_values_are_recognized_in_any_case() {
+        for log in [
+            "Location: [redacted]",
+            "credential: [Redacted]",
+            "whips://[redacted]",
+            r#"{"username":"[redacted]"}"#,
+        ] {
+            assert!(whip_secrets(log).is_empty(), "{log}");
+            assert_eq!(redact_sensitive_text(log), log);
+        }
+    }
+
+    #[test]
+    fn whip_escaped_backslashes_before_a_closing_quote_are_data() {
+        for (input, expected) in [
+            (
+                r#"{"log":"credential=\\","x":1}"#,
+                r#"{"log":"credential=[REDACTED]","x":1}"#,
+            ),
+            (
+                r#"{"log":"username: \\\\","x":1}"#,
+                r#"{"log":"username: [REDACTED]","x":1}"#,
+            ),
+            (
+                r#"{"log":"Location: \\","a":"/schema_version/b"}"#,
+                r#"{"log":"Location: [REDACTED]","a":"/schema_version/b"}"#,
+            ),
+            // Five backslashes are two escaped ones and the `\"` that closes the inner string.
+            (
+                r#"{"a":"{\"log\":\"credential=\\\\\",\"x\":1}"}"#,
+                r#"{"a":"{\"log\":\"credential=[REDACTED]\",\"x\":1}"}"#,
+            ),
+            // `\"` and `\\\"` still open a quoted value.
+            (
+                r#"{"log":"credential=\"a,b\"","x":1}"#,
+                r#"{"log":"credential=\"[REDACTED]\"","x":1}"#,
+            ),
+            (
+                r#"{"a":"{\"log\":\"credential=\\\"a,b\\\"\",\"x\":1}"}"#,
+                r#"{"a":"{\"log\":\"credential=\\\"[REDACTED]\\\"\",\"x\":1}"}"#,
+            ),
+            // No string is open, so the quote cannot close one.
+            (
+                r#"credential=\\"SECRET\\""#,
+                r#"credential=\\"[REDACTED]\\""#,
+            ),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected);
+            assert_eq!(redact_sensitive_text(expected), expected);
+        }
+    }
+
+    #[test]
+    fn whip_escaped_backslashes_before_a_closing_single_quote_are_data() {
+        for (input, expected) in [
+            (
+                r#"{"log":"msg='Location: \\'","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: [REDACTED]'","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"log":"msg='credential=\\\\'","x":1}"#,
+                r#"{"log":"msg='credential=[REDACTED]'","x":1}"#,
+            ),
+            (
+                r#"{"log":"msg='credential=\\\\' and 'more'","x":1}"#,
+                r#"{"log":"msg='credential=[REDACTED]' and 'more'","x":1}"#,
+            ),
+            // No other quote closes the string.
+            (
+                r#"{"log":"can't: msg='credential=\\' failed","x":1}"#,
+                r#"{"log":"can't: msg='credential=[REDACTED]' failed","x":1}"#,
+            ),
+            (
+                r#"{"a":"{\"log\":\"msg='credential=\\\\\\\\'\",\"x\":1}"}"#,
+                r#"{"a":"{\"log\":\"msg='credential=[REDACTED]'\",\"x\":1}"}"#,
+            ),
+            (
+                r"msg='credential=\\' next=1",
+                r"msg='credential=[REDACTED]' next=1",
+            ),
+            // An escaped quote still opens a value inside the string.
+            (
+                r#"{"log":"msg='credential=\\'a,b\\''","x":1}"#,
+                r#"{"log":"msg='credential=\\'[REDACTED]\\''","x":1}"#,
+            ),
+            (
+                r"msg='credential=\'a,b\''",
+                r"msg='credential=\'[REDACTED]\''",
+            ),
+            // No single-quoted string is open.
+            (
+                r#"{"log":"can't: credential=\\'a,b\\'","x":1}"#,
+                r#"{"log":"can't: credential=\\'[REDACTED]\\'","x":1}"#,
+            ),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected, "{input}");
+            assert_eq!(redact_sensitive_text(expected), expected);
+        }
+    }
+
+    #[test]
+    fn whip_single_quoted_values_never_cross_the_json_string() {
+        for (input, expected) in [
+            (
+                r#"{"log":"msg='Location: \\' (can't retry)","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: [REDACTED]' (can't retry)","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"log":"msg='Location: \\' (can\\'t retry)","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: [REDACTED]' (can\\'t retry)","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"log":"msg='Location: \\' and 'more'","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: [REDACTED]' and 'more'","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"log":"dir='C:\\' msg=' Location: \\\\'","a":"/schema_version/b"}"#,
+                r#"{"log":"dir='C:\\' msg=' Location: [REDACTED]'","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"log":"dir='C:\\' msg='[1] Location: \\'","a":"/schema_version/b"}"#,
+                r#"{"log":"dir='C:\\' msg='[1] Location: [REDACTED]'","a":"/schema_version/b"}"#,
+            ),
+            // Four backslashes are data before the `\\'` that closes the value.
+            (
+                r#"{"log":"msg='Location: \\'https://host/s\\\\\\''","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: \\'[REDACTED]\\''","a":"/schema_version/b"}"#,
+            ),
+            (
+                r#"{"a":"{\"log\":\"msg='Location: \\\\'https://host/s\\\\\\\\\\\\''\",\"a\":\"/schema_version/b\"}"}"#,
+                r#"{"a":"{\"log\":\"msg='Location: \\\\'[REDACTED]\\\\''\",\"a\":\"/schema_version/b\"}"}"#,
+            ),
+            // No quote closes the value inside the JSON string.
+            (
+                r#"{"log":"credential='abc","x":"it's"}"#,
+                r#"{"log":"credential='[REDACTED]","x":"it's"}"#,
+            ),
+            (
+                r#"{"log":"credential=\\'abc","x":"y\\'"}"#,
+                r#"{"log":"credential=\\'[REDACTED]","x":"y\\'"}"#,
+            ),
+            (
+                r#"{"log":"msg='Location: '","a":"/schema_version/b"}"#,
+                r#"{"log":"msg='Location: '","a":"/schema_version/b"}"#,
+            ),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected, "{input}");
+            assert_eq!(redact_sensitive_text(expected), expected);
+        }
+    }
+
+    #[test]
+    fn whip_escaped_single_quotes_inside_a_value_are_masked() {
+        for (input, expected) in [
+            (
+                r"credential=\'p\\\'w_SECRET\'",
+                r"credential=\'[REDACTED]\'",
+            ),
+            (
+                r#"{"log":"credential=\\'p\\\\\\'w_SECRET\\'","x":1}"#,
+                r#"{"log":"credential=\\'[REDACTED]\\'","x":1}"#,
+            ),
+            // The first `"` opens no JSON string.
+            (
+                r#"5" disk credential='a"w_SECRET' x"#,
+                r#"5" disk credential='[REDACTED]' x"#,
             ),
         ] {
             assert_eq!(redact_sensitive_text(input), expected);

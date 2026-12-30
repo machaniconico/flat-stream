@@ -14,8 +14,8 @@ use crate::engine::{
     epoch_ms, err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState,
 };
 use crate::multistream::{
-    adaptive, aggregate, spawn_stream, validate_ids, ReconnectClock, ReconnectPolicy, Resolved,
-    StreamResilience, StreamSpawner, StreamTargetRequest, StreamTargetStatus, Target,
+    adaptive, aggregate, validate_ids, ReconnectClock, ReconnectPolicy, Resolved, StreamResilience,
+    StreamSpawner, StreamTargetRequest, StreamTargetStatus, Target,
 };
 use flat_audio::BusOutputs;
 use flat_capture::texture_share::{
@@ -245,6 +245,7 @@ pub struct OutputStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
+    pub whip_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_removal: Option<BackgroundRemovalCapability>,
     pub available_encoders: Vec<VideoEncoderKind>,
@@ -528,6 +529,7 @@ impl StudioEngine {
 
 mod platform;
 
+#[cfg(test)]
 fn evaluate_preflight(
     project: &Project,
     active_slide: Option<&Slide>,
@@ -537,8 +539,52 @@ fn evaluate_preflight(
     srt_available: bool,
     encoders: &[VideoEncoderKind],
 ) -> PreflightReport {
+    evaluate_runtime_preflight(
+        project,
+        active_slide,
+        stream_url,
+        ffmpeg,
+        ffprobe,
+        (srt_available, false),
+        encoders,
+    )
+}
+fn evaluate_runtime_preflight(
+    project: &Project,
+    active_slide: Option<&Slide>,
+    stream_url: Option<&str>,
+    ffmpeg: bool,
+    ffprobe: bool,
+    (srt_available, whip_available): (bool, bool),
+    encoders: &[VideoEncoderKind],
+) -> PreflightReport {
     use PreflightSeverity::{Fail, Pass, Warn};
 
+    let target = stream_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            project
+                .output
+                .rtmp_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+        });
+
+    let destinations = target.into_iter().chain(
+        project
+            .stream_targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| t.url_base.as_str()),
+    );
+    let whip = destinations.clone().any(flat_core::has_whip_scheme);
+    let missing = if whip && destinations.clone().all(flat_core::has_whip_scheme) {
+        Warn
+    } else {
+        Fail
+    };
     let mut checks = Vec::with_capacity(6);
     let mut add = |id: &str, label: &str, (severity, detail, hint): (_, &str, Option<&str>)| {
         checks.push(PreflightCheckItem {
@@ -555,7 +601,7 @@ fn evaluate_preflight(
         "FFmpeg / ffprobe",
         match (ffmpeg, ffprobe) {
             (false, _) => (
-                Fail,
+                missing,
                 "FFmpeg が見つかりません",
                 Some("FFmpeg をインストールし、PATH を確認してください"),
             ),
@@ -588,7 +634,7 @@ fn evaluate_preflight(
         "映像エンコーダー",
         if available.is_empty() {
             (
-                Fail,
+                missing,
                 "利用可能な映像エンコーダーがありません",
                 Some("H.264 エンコーダーを含む FFmpeg を使用してください"),
             )
@@ -610,17 +656,6 @@ fn evaluate_preflight(
         },
     );
 
-    let target = stream_url
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .or_else(|| {
-            project
-                .output
-                .rtmp_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
-        });
     // Parser errors may quote input (for example, an invalid host or port).
     add(
         "stream_url",
@@ -636,6 +671,7 @@ fn evaluate_preflight(
                 "配信先 URL の形式が無効です",
                 Some("RTMPS、RTMP、SRT の URL を確認してください"),
             ),
+            Some(Ok(url)) if url.is_whip() => (Pass, "WHIP の URL 形式は有効です", None),
             Some(Ok(url)) if url.is_secure() => (Pass, "RTMPS の URL 形式は有効です", None),
             Some(Ok(url)) if url.is_srt() => (Pass, "SRT の URL 形式は有効です", None),
             Some(Ok(_)) => (
@@ -646,6 +682,17 @@ fn evaluate_preflight(
         },
     );
 
+    if whip && !whip_available {
+        add(
+            "whip_support",
+            "WHIP 出力",
+            (
+                Fail,
+                "WHIP output is unavailable",
+                Some("WHIP に対応したデスクトップ環境を使用してください。"),
+            ),
+        );
+    }
     if !srt_available
         && (target.is_some_and(flat_core::has_srt_scheme)
             || project
@@ -1010,8 +1057,26 @@ impl StudioEngine {
         Ok(stats)
     }
 
+    pub fn start_whip_streaming(
+        &self,
+        url: Option<String>,
+        bearer_token: Option<String>,
+    ) -> StudioResult<OutputStats> {
+        let raw = url
+            .or_else(|| lock(&self.scene).project.output.rtmp_url.clone())
+            .unwrap_or_default();
+        let endpoint = flat_core::normalize_whip_endpoint(&raw)
+            .ok_or_else(|| flat_output::whip::WhipError::InvalidEndpoint.to_string())?;
+        let spawn = self.stream_spawner();
+        self.start_single(
+            Some(endpoint),
+            bearer_token.as_deref(),
+            &*spawn,
+            Some((spawn.clone(), StreamResilience::default())),
+        )
+    }
     pub fn start_streaming(&self, url: Option<String>) -> StudioResult<OutputStats> {
-        self.start_streaming_resilient(url, Arc::new(spawn_stream), StreamResilience::default())
+        self.start_streaming_resilient(url, self.stream_spawner(), StreamResilience::default())
     }
     #[doc(hidden)]
     pub fn start_streaming_resilient(
@@ -1020,7 +1085,7 @@ impl StudioEngine {
         spawn: Arc<StreamSpawner>,
         resilience: StreamResilience,
     ) -> StudioResult<OutputStats> {
-        self.start_single(url, &*spawn, Some((spawn.clone(), resilience)))
+        self.start_single(url, None, &*spawn, Some((spawn.clone(), resilience)))
     }
     #[doc(hidden)]
     pub fn start_streaming_adaptive_with(
@@ -1031,6 +1096,7 @@ impl StudioEngine {
     ) -> StudioResult<OutputStats> {
         self.start_single(
             url,
+            None,
             &*spawn,
             Some((
                 spawn.clone(),
@@ -1044,7 +1110,7 @@ impl StudioEngine {
         url: Option<String>,
         spawn: &StreamSpawner,
     ) -> StudioResult<OutputStats> {
-        self.start_single(url, spawn, None)
+        self.start_single(url, None, spawn, None)
     }
 
     // The worker mutex serializes session boundaries. A terminal generation
@@ -1115,6 +1181,7 @@ impl StudioEngine {
     fn start_single(
         &self,
         url: Option<String>,
+        bearer: Option<&str>,
         spawn: &StreamSpawner,
         owned: Option<(Arc<StreamSpawner>, StreamResilience)>,
     ) -> StudioResult<OutputStats> {
@@ -1140,15 +1207,27 @@ impl StudioEngine {
             .as_deref()
             .or(settings.rtmp_url.as_deref())
             .ok_or("A stream URL is required")?;
-        let url = StreamUrl::parse(url).map_err(|_| "Invalid stream URL")?;
+        let url = StreamUrl::parse(url).map_err(|e| match e {
+            flat_output::OutputError::Whip(w) => w.to_string(),
+            _ => "Invalid stream URL".into(),
+        })?;
+        let url = if url.is_whip() {
+            config.audio_codec = flat_core::AudioCodec::Opus;
+            url.with_whip_bearer(bearer).map_err(err)?
+        } else {
+            url
+        };
         config.validate_stream(&url).map_err(err)?;
-        if adaptive(&settings) && owned.is_none() {
+        if !url.is_whip() && adaptive(&settings) && owned.is_none() {
             return Err("Dynamic bitrate requires start_streaming_adaptive_with".into());
         }
         let resolved = Resolved::single(&settings, config.clone(), url)?;
         self.reap_streams()?;
         let target = Target::start(resolved, spawn, owned);
         if !target.sink.live() {
+            if target.draining() {
+                lock(&self.scene).output.unreaped = true;
+            }
             return Err(target.sink.error.unwrap_or_default());
         }
         self.start_output_privacy_monitor();
@@ -1174,7 +1253,7 @@ impl StudioEngine {
     ) -> StudioResult<Vec<StreamTargetStatus>> {
         self.start_multi_stream_resilient(
             targets,
-            Arc::new(spawn_stream),
+            self.stream_spawner(),
             StreamResilience::default(),
         )
     }
@@ -1237,6 +1316,7 @@ impl StudioEngine {
         }
         let mut scene = lock(&self.scene);
         if !live {
+            scene.output.unreaped |= targets.iter().any(Target::draining);
             return Err("No stream target could be started".into());
         }
         if let Err(error) = self.ensure_worker(&mut worker) {
@@ -1460,7 +1540,15 @@ impl StudioEngine {
                 epoch_ms(),
             )
         };
-        let caps = self.get_system_capabilities();
+        let mut caps = self.get_system_capabilities();
+        if single
+            .iter()
+            .chain(urls.iter().flatten())
+            .any(|u| flat_core::has_whip_scheme(u))
+        {
+            // WHIP bypasses FFmpeg startup, so probe which listed encoders can actually run.
+            caps.available_encoders = flat_output::ffmpeg::usable_encoders("ffmpeg");
+        }
         diagnostics::build_diagnostic_bundle(diagnostics::DiagnosticBundleInput {
             mode: "desktop",
             os: std::env::consts::OS,
@@ -1763,6 +1851,7 @@ impl StudioEngine {
         let supported = output_available(ffmpeg_available, &available_encoders);
         let capture = lock(&self.scene).capture_status();
         SystemCapabilities {
+            whip_available: lock(&self.whip_factory).is_some(),
             background_removal: Some(BackgroundRemovalCapability {
                 backend: "builtin-heuristic".into(),
                 model: false,
@@ -1791,13 +1880,13 @@ impl StudioEngine {
         let encoders = flat_output::ffmpeg::usable_encoders("ffmpeg");
         let srt_available = ffmpeg && flat_output::ffmpeg::detect_srt_support("ffmpeg");
         let scene = lock(&self.scene);
-        evaluate_preflight(
+        evaluate_runtime_preflight(
             &scene.project,
             scene.selected_slide(),
             stream_url,
             ffmpeg,
             ffprobe,
-            srt_available,
+            (srt_available, lock(&self.whip_factory).is_some()),
             &encoders,
         )
     }
@@ -1827,15 +1916,13 @@ fn retire(mut target: Target) -> std::sync::mpsc::Receiver<(Target, bool)> {
 }
 
 impl OutputPipeline {
-    pub(crate) fn has_srt_session(&self) -> bool {
+    pub(crate) fn has_transient_session(&self) -> bool {
         std::iter::once(&self.streaming)
             .chain(&self.targets)
             .any(|target| {
-                target
-                    .sink
-                    .secrets
-                    .first()
-                    .is_some_and(|url| flat_core::has_srt_scheme(url))
+                target.sink.secrets.first().is_some_and(|url| {
+                    flat_core::has_srt_scheme(url) || flat_core::has_whip_scheme(url)
+                })
             })
     }
 
@@ -1843,7 +1930,7 @@ impl OutputPipeline {
         self.targets
             .iter()
             .chain([&self.streaming])
-            .flat_map(|t| t.sink.secrets.clone())
+            .flat_map(|t| t.sink.candidates())
             .collect()
     }
     fn missed(&mut self, count: u64) {
@@ -3831,7 +3918,7 @@ mod windows_output_tests {
         let (mut second, req_b) = receiver("second", &b);
         thread::sleep(Duration::from_millis(400));
         engine
-            .start_multi_stream_with(vec![req_a, req_b], &spawn_stream)
+            .start_multi_stream_with(vec![req_a, req_b], &crate::multistream::spawn_stream)
             .unwrap();
         let now = Instant::now();
         while ![&a, &b]

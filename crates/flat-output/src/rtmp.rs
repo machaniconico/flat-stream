@@ -6,7 +6,7 @@ pub struct RtmpUrl(StreamUrl);
 impl RtmpUrl {
     pub fn parse(input: &str) -> Result<Self, OutputError> {
         let url = StreamUrl::parse(input)?;
-        if url.is_srt() {
+        if url.is_srt() || url.is_whip() {
             return Err(OutputError::InvalidRtmpUrl("expected RTMP or RTMPS".into()));
         }
         Ok(Self(url))
@@ -26,6 +26,7 @@ pub fn validate_stream_url(input: &str) -> Result<StreamUrl, OutputError> {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct StreamUrl {
+    bearer: Option<String>,
     srt: bool,
     raw: String,
     secure: bool,
@@ -36,7 +37,7 @@ pub struct StreamUrl {
 
 impl std::fmt::Debug for StreamUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.srt {
+        if self.srt || self.is_whip() {
             return f.write_str("StreamUrl(***)");
         }
         f.debug_tuple("StreamUrl").field(&self.host).finish()
@@ -155,6 +156,14 @@ impl StreamUrl {
     }
 
     pub fn parse(input: &str) -> Result<Self, OutputError> {
+        if flat_core::has_whip_scheme(input) {
+            let raw = flat_core::normalize_whip_endpoint(input)
+                .ok_or(crate::whip::WhipError::InvalidEndpoint)?;
+            let mut url = Self::parse(&raw.replacen("whip", "rtmp", 1))?;
+            url.raw = raw;
+            url.secure = false;
+            return Ok(url);
+        }
         if input.is_empty() {
             return Err(OutputError::InvalidRtmpUrl("URL is empty".to_string()));
         }
@@ -257,6 +266,7 @@ impl StreamUrl {
             validate_srt_query(input)?;
         }
         Ok(Self {
+            bearer: None,
             raw: input.to_string(),
             srt: scheme == "srt",
             secure: scheme == "rtmps",
@@ -289,6 +299,90 @@ impl StreamUrl {
 
 pub fn validate_rtmp_url(input: &str) -> Result<RtmpUrl, OutputError> {
     RtmpUrl::parse(input)
+}
+
+impl StreamUrl {
+    pub fn is_whip(&self) -> bool {
+        flat_core::has_whip_scheme(&self.raw)
+    }
+    pub fn whip_http_url(&self) -> Option<String> {
+        self.is_whip().then(|| self.raw.replacen("whip", "http", 1))
+    }
+    pub fn whip_bearer(&self) -> Option<&str> {
+        self.bearer.as_deref()
+    }
+    pub fn with_whip_bearer(
+        mut self,
+        bearer: Option<&str>,
+    ) -> Result<Self, crate::whip::WhipError> {
+        use crate::whip::WhipError;
+        if !self.is_whip() {
+            return Err(WhipError::InvalidEndpoint);
+        }
+        self.bearer = bearer
+            .map(|s| s.trim_matches([' ', '\t']))
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(token) = self.whip_bearer() {
+            let body = token.trim_end_matches('=');
+            if body.is_empty()
+                || token.len() > 4096
+                || !body
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._~+/-".contains(&c))
+                || self.reflects_bearer(&self.raw)
+            {
+                return Err(WhipError::InvalidBearer);
+            }
+        }
+        Ok(self)
+    }
+    pub fn reflects_bearer(&self, value: &str) -> bool {
+        let Some(token) = self.whip_bearer() else {
+            return false;
+        };
+        let mut s = value.to_owned();
+        loop {
+            let rest = s.split_once("://").map_or(s.as_str(), |(_, r)| r);
+            let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+            if token.len() >= 8 && s.contains(token)
+                || host
+                    .split(['.', ':'])
+                    .any(|v| v.eq_ignore_ascii_case(token))
+                || path.split(['/', '?', '&']).any(|v| {
+                    v == token
+                        || v.split_once('=')
+                            .is_some_and(|(k, v)| k == token || v == token)
+                })
+            {
+                return true;
+            }
+            if !s.contains('%') {
+                return false;
+            }
+            // Decode percent octets independently, including beside non-UTF8 path bytes.
+            let mut decoded = Vec::with_capacity(s.len());
+            let mut bytes = s.as_bytes();
+            while let Some((&first, rest)) = bytes.split_first() {
+                bytes = rest;
+                if first == b'%' && rest.len() >= 2 {
+                    if let (Some(a), Some(b)) = (
+                        (rest[0] as char).to_digit(16),
+                        (rest[1] as char).to_digit(16),
+                    ) {
+                        decoded.push((16 * a + b) as u8);
+                        bytes = &rest[2..];
+                        continue;
+                    }
+                }
+                decoded.push(first)
+            }
+            if decoded.len() == s.len() {
+                return false;
+            }
+            s = String::from_utf8_lossy(&decoded).into_owned();
+        }
+    }
 }
 
 #[cfg(test)]

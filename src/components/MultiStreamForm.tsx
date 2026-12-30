@@ -1,3 +1,4 @@
+import { hasWhipScheme, normalizeWhipEndpoint, validateWhipBearer, bearerLabel, whipUnavailable } from "../lib/whipUrl";
 import { targetGuide } from "../lib/platformGuides";
 import { PlatformGuide } from "./PlatformGuide";
 import { Eye, EyeOff, Plus, Trash2 } from "lucide-react";
@@ -13,8 +14,8 @@ function newTarget(): StreamTarget {
   return { id: makeId("stream"), platform: "custom", name: "", orientation: "landscape", enabled: true, url_base: "" };
 }
 
-function SecretField({ id, disabled, invalid, platform, onBase }: {
-  id: string; disabled: boolean; invalid: boolean; platform: StreamPlatform; onBase: (url: string) => void;
+function SecretField({ whip, id, disabled, invalid, platform, onBase }: {
+  whip: boolean; id: string; disabled: boolean; invalid: boolean; platform: StreamPlatform; onBase: (url: string) => void;
 }) {
   const provider = streamProvider(platform);
   const available = useStudio((s) => !!s.api.fetchOauthStreamKey);
@@ -35,6 +36,9 @@ function SecretField({ id, disabled, invalid, platform, onBase }: {
     }
     restore.current = null;
   }, [pending]);
+  useEffect(() => () => {
+    if (whip) useStudio.getState().setStreamSecret(id, "");
+  }, [whip, id]);
   const reason = disabled ? "配信中や接続処理中は取得できません。" : pending ? "配信キーを取得中です。"
     : account?.phase !== "connected" ? oauthError("OAUTH_NOT_CONNECTED") : "";
   useEffect(() => () => request.current?.abort(), []);
@@ -64,15 +68,15 @@ function SecretField({ id, disabled, invalid, platform, onBase }: {
   const [visible, setVisible] = useState(false);
   useEffect(() => { if (disabled) setVisible(false); }, [disabled]);
   return <div>
-    <label className="label" htmlFor={`key-${id}`}>ストリームキー（プロジェクトには保存しません）</label>
+    <label className="label" htmlFor={`key-${id}`}>{whip ? bearerLabel : "ストリームキー（プロジェクトには保存しません）"}</label>
     <div className="flex gap-2">
       <PrivateInput value={key ?? ""} id={`key-${id}`} className="field num min-w-0" autoComplete="off"
         type={visible && !pending ? "text" : "password"} disabled={disabled || pending} aria-invalid={invalid}
         aria-describedby={invalid ? "target-error" : undefined}
         onChange={(e) => { setSuccess(false); useStudio.getState().setStreamSecret(id, e.target.value); }} />
-      <button type="button" className="btn btn-icon pointer-coarse:min-h-11 pointer-coarse:w-11"
-        disabled={disabled || pending} onClick={() => setVisible(!visible)} aria-label={visible ? "キーを隠す" : "キーを表示"}>
-        {visible ? <EyeOff size={14} /> : <Eye size={14} />}
+      <button type="button" aria-controls={`key-${id}`} className="btn btn-icon !min-h-11 !min-w-11 focus-visible:ring-2 focus-visible:ring-select"
+        disabled={disabled || pending} onClick={() => setVisible(!visible)} aria-label={whip ? (visible ? "Bearer トークンを隠す" : "Bearer トークンを表示") : visible ? "キーを隠す" : "キーを表示"}>
+        {visible ? <EyeOff aria-hidden size={14} /> : <Eye aria-hidden size={14} />}
       </button>
     </div>
     {available && provider && <div className="mt-2 grid min-w-0 gap-2 text-xs" aria-busy={pending}>
@@ -136,9 +140,13 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
     wasActive.current = active;
   }, [active, saved]);
   const locked = active || busy;
+  const available = useStudio(s => s.capabilities?.whipAvailable);
+  const unavailable = available === false && rows.some(t => t.enabled && hasWhipScheme(t.url_base));
   const full = rows.length >= MAX_STREAM_TARGETS;
   const { startMultiStream, stopStreamTarget, stopStreaming, setStreamSecret, saveStreamTargets } = useStudio.getState();
   const update = (id: string, patch: Partial<StreamTarget>) => {
+    const previous = rows.find(t => t.id === id);
+    if (patch.url_base !== undefined && previous && hasWhipScheme(previous.url_base) !== hasWhipScheme(patch.url_base)) setStreamSecret(id, "");
     setRows((old) => old.map((row) => row.id === id ? { ...row, ...patch } : row));
     setError(null);
     setInvalid("");
@@ -157,7 +165,7 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (locked) return;
+    if (locked || unavailable) return;
     if (!rows.some((row) => row.enabled)) return fail(rows[0] ? `enable-${rows[0].id}` : "add-target", "配信ターゲットを1件以上有効にしてください");
     const requests: StreamTargetRequest[] = [];
     const { streamSecrets } = useStudio.getState();
@@ -165,6 +173,14 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
       const preset = presetFor(t.platform);
       const base = t.url_base.trim();
       const key = Object.hasOwn(streamSecrets, t.id) ? streamSecrets[t.id]?.trim() : "";
+      if (hasWhipScheme(base)) {
+        const endpoint = normalizeWhipEndpoint(base);
+        if (t.enabled && (!endpoint.ok || t.platform !== "custom")) return fail("url-" + t.id, "Invalid WHIP endpoint URL");
+        const token = validateWhipBearer(t.enabled ? streamSecrets[t.id] ?? "" : "", endpoint.ok ? endpoint.url : base);
+        if (!token.ok) return fail("key-" + t.id, token.message);
+        requests.push({ ...t, url_base: endpoint.ok ? endpoint.url : "", stream_key: token.bearerToken });
+        continue;
+      }
       const srt = /^srt:\/\//i.test(base);
       if (t.enabled) {
         if (!preset.orientations.includes(t.orientation)) return fail(`orientation-${t.id}`, "対応する向きを選択してください");
@@ -175,15 +191,17 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
       requests.push(srt ? { ...t, url_base: undefined, url: base } : { ...t, url_base: base, stream_key: t.enabled ? key : undefined });
     }
     const failure = await startMultiStream(requests);
-    setError(failure);
-    if (!failure) {
+    setError(failure === "" ? "[REDACTED]" : failure);
+    if (failure === null) {
+      rows.filter(t => hasWhipScheme(t.url_base)).forEach(t => setStreamSecret(t.id, ""));
       const stored = useStudio.getState().project.stream_targets;
       if (stored) setRows(stored);
     }
   };
 
   return <form className="space-y-3" onSubmit={(event) => void submit(event)}>
-    {error && <p id="target-error" role="alert" className="text-rec">{error}</p>}
+    {unavailable && <p role="alert" className="text-rec">{whipUnavailable}</p>}
+    {error && (!invalid || invalid === "add-target") && <p id="target-error" role="alert" className="text-rec">{error}</p>}
     <ul aria-label="配信ターゲット" className="divide-y divide-line">
       {rows.map((t, index) => {
         const preset = presetFor(t.platform);
@@ -214,7 +232,7 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
                   change({ platform: next.id, name: t.name.trim() ? t.name : next.label,
                     orientation: next.orientations[0]!, url_base: next.urlBase });
                 }}>
-                {STREAM_PLATFORMS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                {STREAM_PLATFORMS.map((p) => <option key={p.id} value={p.id}>{p.id === "custom" ? p.label + "/WHIP" : p.label}</option>)}
               </select>
             </div>
             <div>
@@ -245,8 +263,9 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
               aria-invalid={invalid === `url-${t.id}`} aria-describedby={invalid === `url-${t.id}` ? "target-error" : guideId}
               autoComplete="off" placeholder="rtmp://example.com/live" onChange={(e) => change({ url_base: e.target.value })} />
           </div>
-          <SecretField key={t.platform} platform={t.platform} onBase={(url_base) => change({ url_base })}
+          <SecretField whip={hasWhipScheme(t.url_base)} key={t.platform + hasWhipScheme(t.url_base)} platform={t.platform} onBase={(url_base) => change({ url_base })}
             id={t.id} disabled={locked} invalid={invalid === `key-${t.id}`} />
+          {error && invalid.slice(invalid.indexOf("-") + 1) === t.id && <p id="target-error" className="text-rec" role="alert">{error}</p>}
         </li>;
       })}
     </ul>
@@ -259,7 +278,7 @@ export function MultiStreamForm({ onClose }: { onClose: () => void }) {
       <button type="button" className="btn" onClick={onClose}>{active ? "閉じる" : "やめる"}</button>
       {active ? <button type="button" className="btn !text-rec" disabled={busy}
         onClick={() => void stopStreaming()}>すべての配信を停止</button>
-        : <button type="submit" className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
+        : <button type="submit" className="btn !border-live !bg-live !text-obsidian" disabled={busy || unavailable} aria-busy={busy}>
           {busy ? "接続中..." : "同時配信を開始する"}
         </button>}
     </div>

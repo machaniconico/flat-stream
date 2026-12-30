@@ -1,3 +1,4 @@
+import { hasWhipScheme } from "./whipUrl";
 import { validStreamUrl } from "./streamUrl";
 import { canvasSizeSupported } from "./projectJson";
 import { defaultRecordingEncoder, sparseQuality, withoutStreamingOptions } from "./presets";
@@ -48,6 +49,8 @@ function issue(video: boolean, audio: boolean, message: string) {
 
 export function codecIssue(config: OutputConfig, url?: string) {
   const { video_codec: video = "h264", audio_codec: audio = "aac" } = url === undefined ? effectiveRecordingConfig(config) : config;
+  if (url && hasWhipScheme(url)) return issue(video !== "h264" && video !== "av1", false,
+    "WHIP requires H.264 or AV1 video and Opus audio");
   if (url !== undefined && /^srt:/i.test(url.trim())) {
     return issue(video !== "h264" && video !== "h265", audio !== "aac" && audio !== "opus",
       "SRT (MPEG-TS) は映像に H.264 または H.265、音声に AAC または Opus を選択してください。");

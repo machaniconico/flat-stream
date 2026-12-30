@@ -19,6 +19,8 @@ pub use output::OutputTickFault;
 #[doc(hidden)]
 pub use output::RecordingProbe;
 pub mod updater;
+#[doc(hidden)]
+pub mod whip;
 pub mod whisper;
 pub mod whisper_models;
 pub mod subtitle_export;
@@ -54,7 +56,7 @@ pub fn run() {
                 engine.set_subtitle_export_dir(dir);
             }
             let preview = Arc::new(preview_surface::PreviewSurfaceManager::new(engine.clone()));
-            app.manage((engine, preview.clone()));
+            app.manage((engine.clone(), preview.clone()));
             app.manage(preview.clone());
             if let Some(window) = app.get_webview_window("main") {
                 let handle = window.clone();
@@ -62,7 +64,12 @@ pub fn run() {
                     tauri::WindowEvent::Resized(size) => preview.resize(
                         size.width == 0 || size.height == 0 || handle.is_minimized().unwrap_or(false)
                     ),
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => preview.stop(),
+                    tauri::WindowEvent::CloseRequested { .. } => preview.stop(),
+                    tauri::WindowEvent::Destroyed => {
+                        engine.set_whip_media_factory(None);
+                        engine.whip_bridge.destroy();
+                        preview.stop();
+                    }
                     _ => {}
                 });
             }
@@ -191,6 +198,10 @@ pub fn run() {
             commands::stop_stream_target,
             commands::set_stream_targets,
             commands::start_streaming,
+            commands::start_whip_streaming,
+            whip::media_bridge::whip_media_ready,
+            whip::media_bridge::whip_media_report,
+            whip::media_bridge::whip_media_pull,
             commands::stop_streaming,
             commands::get_output_stats,
             commands::retry_stream_reconnect,

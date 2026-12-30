@@ -2171,6 +2171,8 @@ fn diagnostic_vector() -> (OutputConfig, OutputStatus, RendererStatus) {
         network_dropped_frames: Some(1),
         actual_fps: Some(29.5),
         actual_bitrate_kbps: Some(1600.0),
+        rtt_ms: None,
+        packet_loss_pct: None,
     }];
     let renderer = RendererStatus {
         preference: "software".into(),

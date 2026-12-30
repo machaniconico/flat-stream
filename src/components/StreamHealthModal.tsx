@@ -33,6 +33,12 @@ const drops = [
   ["network", "ネットワーク"],
   ["unattributed", "原因未特定"],
 ] as const;
+function Gauges({ rtt_ms: rtt, packet_loss_pct: loss }: Pick<import("../lib/types").OutputStats, "rtt_ms" | "packet_loss_pct">) {
+  return <>
+    {rtt != null && Number.isFinite(rtt) && rtt >= 0 && <span>RTT {rtt.toFixed(1)} ms</span>}
+    {loss != null && Number.isFinite(loss) && loss >= 0 && loss <= 100 && <span>Packet Loss {loss.toFixed(1)}%</span>}
+  </>;
+}
 function countdown(ms?: number | null) {
   const n = counter(ms);
   return n !== null && <span className="text-muted">待機時間: {n} ms</span>;
@@ -148,6 +154,9 @@ function HealthPanel({ epoch }: { epoch: number }) {
           <strong className={health === "good" ? "text-rcd" : health === "idle" ? "text-muted" : "text-warn"}>
             {labels[health]}
           </strong>
+          {!rows.length && output?.streaming.live && output.streaming.packet_loss_pct === 0 && (health === "warn" || health === "critical") && (
+            <span className="text-muted">直近のパケット受信は正常です</span>
+          )}
           {output?.reconnecting && countdown(output.nextRetryInMs)}
         </div>
         {!rows.length && (
@@ -160,6 +169,7 @@ function HealthPanel({ epoch }: { epoch: number }) {
           </button>
         )}
       </div>
+      {!rows.length && output && <div className="flex flex-wrap gap-2 empty:hidden"><Gauges {...output.streaming} /></div>}
       {!!rows.length && (
         <ul aria-label="配信先一覧" className="divide-y divide-line">
           {rows.map((row, i) => {
@@ -176,6 +186,8 @@ function HealthPanel({ epoch }: { epoch: number }) {
             return (
               <li key={row.id} aria-label={title} className="flex flex-wrap items-center gap-2 py-2">
                 {title}
+                {row.name && <span className="min-w-0 break-all">{row.name}</span>}
+                <Gauges {...row} />
                 <span className={state === "good" ? "text-rcd" : "text-warn"}>{labels[state]}</span>
                 {row.reconnecting && countdown(row.next_retry_in_ms)}
                 <button

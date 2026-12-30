@@ -491,11 +491,14 @@ export interface StreamTarget {
 }
 export interface StreamTargetRequest {
   id: string; platform: StreamPlatform; name: string; orientation: StreamOrientation; enabled: boolean;
+  // stream_key is the transient Bearer token on tagged WHIP destinations.
   url_base?: string; stream_key?: string; url?: string; video_bitrate_kbps?: number;
 }
 export type OutputErrorCode = "connection_failed" | "all_targets_failed" | "render_failed" | "encoder_failed" | "stop_unconfirmed" | "output_error";
 
 interface OutputMeasurements {
+  rtt_ms?: number | null;
+  packet_loss_pct?: number | null;
   render_dropped_frames?: number | null;
   encode_dropped_frames?: number | null;
   network_dropped_frames?: number | null;
@@ -634,6 +637,7 @@ export interface NativeAudioCapability {
 }
 
 export interface SystemCapabilities {
+  whipAvailable?: boolean;
   backgroundRemoval?: { backend: string; model: boolean };
   availableEncoders: VideoEncoderKind[];
   encodersByCodec?: Partial<Record<VideoCodec, VideoEncoderKind[]>>;

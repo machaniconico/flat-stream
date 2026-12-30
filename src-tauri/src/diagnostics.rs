@@ -70,7 +70,7 @@ impl Secrets {
     fn spellings(&mut self, s: &str) {
         let trimmed =
             s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || is_masked(trimmed) {
             return;
         }
         if trimmed != s {
@@ -123,7 +123,12 @@ impl Secrets {
                 self.add(v)
             }
         }
-        if !scheme.eq_ignore_ascii_case("srt") {
+        if flat_core::has_whip_scheme(s) {
+            self.resource_path(path);
+            for part in q.split(['&', '=']) {
+                self.add_form(part)
+            }
+        } else if !scheme.eq_ignore_ascii_case("srt") {
             if let Some((_, tail)) = path.split_once('/') {
                 self.add(tail);
                 for v in tail.split('/') {
@@ -170,7 +175,132 @@ impl Secrets {
             next = decode(&decoded);
         }
     }
+    fn resource(&mut self, raw: &str) {
+        self.add_form(raw);
+        let (path, query) = split_reference(raw);
+        for part in query.split(['?', '&', '=', '#']) {
+            self.add_form(part)
+        }
+        self.resource_path(after_resource_prefix(path));
+    }
+    fn whip(&mut self, raw: &str) {
+        if flat_core::has_whip_scheme(raw) {
+            self.url(raw)
+        } else {
+            self.resource(raw)
+        }
+    }
+    /// Punctuation inside an unquoted URL may be data or the end of the URL, so also register
+    /// the shorter readings of every path segment and query value.
+    fn cuts(&mut self, url: &str) {
+        let host = if url.contains("//[") {
+            url.find(']').map_or(0, |i| i + 1)
+        } else {
+            0
+        };
+        if let Some(i) = url[host..].find(URL_PUNCTUATION) {
+            self.whip(&url[..host + i]);
+        }
+        let (path, query) = split_reference(url);
+        for part in path.split('/').filter(|s| s.contains(CUTS)) {
+            for (reading, _) in readings(part) {
+                self.resource_path(reading);
+            }
+        }
+        for part in query.split(['?', '&', '#']).filter(|s| s.contains(CUTS)) {
+            let value = part
+                .split_once('=')
+                .filter(|(key, _)| !key.contains(CUTS))
+                .map_or(part, |(_, value)| value);
+            for (piece, head) in readings(value) {
+                if head {
+                    self.add_form(piece);
+                    continue;
+                }
+                let (key, value) = piece.split_once('=').unwrap_or(("", piece));
+                // The key of a later `next=1` is not a value and could match any bundle, but
+                // the `=` of `sec==` is padding.
+                let bare = piece.trim_end_matches('=');
+                let values = [piece, if bare == key { bare } else { value }];
+                for v in values {
+                    if v.len() >= MIN_PIECE && !v.ends_with(':') {
+                        self.add_form(v);
+                    }
+                }
+            }
+        }
+    }
+    fn resource_path(&mut self, path: &str) {
+        self.add(path);
+        for part in path.split('/').filter(|s| !matches!(*s, "." | "..")) {
+            self.add(part);
+            let mut next = decode(part);
+            while let Some(decoded) = next {
+                for segment in decoded.split('/').filter(|s| !matches!(*s, "." | "..")) {
+                    self.spellings(segment);
+                }
+                next = decode(&decoded);
+            }
+        }
+    }
     fn scan(&mut self, s: &str) {
+        for (r, is_url) in flat_core::whip_secrets(s) {
+            let before = &s[..r.start];
+            let raw = &s[r.clone()];
+            // These URLs are found without a field, so a quote before them need not delimit them.
+            let bare_url = flat_core::has_whip_scheme(raw)
+                || raw.to_ascii_lowercase().contains("/whip/resource/");
+            // Each JSON layer around an escaped `"` adds one level of escaping to the value. A `'`
+            // is not escaped by the layers around it, so they are unknown.
+            let levels =
+                before
+                    .strip_suffix('"')
+                    .filter(|_| !bare_url)
+                    .map_or(MAX_LAYERS, |head| {
+                        let slashes = head.len() - head.trim_end_matches('\\').len();
+                        (slashes + 1).ilog2() as usize + 1
+                    });
+            let mut spellings = vec![raw.to_owned()];
+            // The JSON pass runs last, so `plain` ends as the fully unescaped value.
+            let mut plain = raw.to_owned();
+            for decode in [unquote, json_unescape] {
+                plain = raw.to_owned();
+                for _ in 0..levels {
+                    if !plain.contains('\\') {
+                        break;
+                    }
+                    let next = decode(&plain);
+                    if next == plain {
+                        break;
+                    }
+                    spellings.push(next.clone());
+                    plain = next;
+                }
+            }
+            let quoted = before.ends_with('"') || (before.ends_with('\'') && !bare_url);
+            for spelling in &spellings {
+                self.add_form(spelling);
+            }
+            // A URL is only split after unescaping every layer, because `WHIP\/Resource\/` and
+            // `WHIP\u002fResource\u002f` hide the resource prefix. The `/` of an opaque credential is
+            // data and not a path separator.
+            if is_url
+                || plain.contains("://")
+                || plain.starts_with("//")
+                || plain.to_ascii_lowercase().starts_with("/whip/resource/")
+            {
+                self.whip(&plain);
+                if !quoted {
+                    self.cuts(&plain);
+                }
+            }
+            // Only the whole token: a lone `,` or `}` as a path segment would match any bundle.
+            let rest = &s[r.end..];
+            let tail = rest.len() - rest.trim_start_matches(URL_PUNCTUATION).len();
+            if tail > 0 {
+                self.add(&s[r.start..r.end + tail]);
+            }
+        }
         for range in flat_core::srt_credential_ranges(s) {
             let quoted = s[..range.start].ends_with(['\'', '"']);
             let raw = &s[range];
@@ -188,16 +318,7 @@ impl Secrets {
                 }
             }
             if quoted {
-                let mut chars = raw.chars();
-                let mut plain = String::new();
-                while let Some(c) = chars.next() {
-                    plain.push(if c == '\\' {
-                        chars.next().unwrap_or(c)
-                    } else {
-                        c
-                    });
-                }
-                self.add(&plain);
+                self.add(&unquote(raw));
             }
         }
         let lower = s.to_ascii_lowercase();
@@ -298,17 +419,128 @@ impl Secrets {
             .map(String::from)
     }
 }
+const URL_PUNCTUATION: [char; 6] = [',', ';', ')', ']', '}', '\''];
+/// Punctuation around or between the readings of a value, including opening marks.
+const CUTS: [char; 10] = [',', ';', ')', ']', '}', '\'', '"', '(', '[', '{'];
+const MIN_PIECE: usize = 4;
+/// Longest reading in pieces, which bounds the work for a long list.
+const MAX_PIECES: usize = 32;
+/// Whether `value` is already masked. Its `]` may count as trailing punctuation.
+fn is_masked(value: &str) -> bool {
+    let marker = match value.split_once("://") {
+        Some((_, rest)) if flat_core::has_whip_scheme(value) => rest,
+        _ => value,
+    };
+    ["[REDACTED", "[REDACTED]"]
+        .iter()
+        .any(|m| marker.eq_ignore_ascii_case(m))
+}
+/// The readings of a value that `CUTS` split, and whether each one starts the value.
+fn readings(value: &str) -> Vec<(&str, bool)> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for piece in value.split(CUTS) {
+        if !piece.is_empty() {
+            pieces.push(start..start + piece.len());
+        }
+        // Every mark in `CUTS` is one byte long.
+        start += piece.len() + 1;
+    }
+    let mut found = Vec::new();
+    for (n, first) in pieces.iter().enumerate() {
+        // The value may be enclosed, as in `'ab,cd'`, but the `x` of `);x` is other text.
+        let head = n == 0
+            && (first.start == 0 || value[..first.start].ends_with(['\'', '"', '(', '[', '{']));
+        for last in pieces[n..].iter().take(MAX_PIECES) {
+            let reading = &value[first.start..last.end];
+            let bare = reading.trim_end_matches(':');
+            // The marker of a masked value and the scheme of a following URL are not secrets.
+            if bare.eq_ignore_ascii_case("REDACTED")
+                || (bare != reading
+                    && ["whip", "whips", "rtmp", "rtmps", "srt"]
+                        .iter()
+                        .any(|scheme| bare.eq_ignore_ascii_case(scheme)))
+            {
+                continue;
+            }
+            if head {
+                found.push((reading, true));
+                if bare != reading {
+                    found.push((bare, true));
+                }
+            } else if reading.len() >= MIN_PIECE && bare == reading {
+                // A short piece such as the `2` of `v1,2` would match any bundle. A longer reading
+                // from the same start adds nothing, because it contains this one.
+                found.push((reading, false));
+                break;
+            }
+        }
+    }
+    found
+}
+/// More JSON string layers than any log nests.
+const MAX_LAYERS: usize = 8;
+/// Split a URL or relative reference into its path and the rest from the first `?` or `#`.
+/// The authority ends at the first `/`, `?` or `#`.
+fn split_reference(raw: &str) -> (&str, &str) {
+    let delimiters = ['/', '?', '#'];
+    let rest = raw
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains(delimiters))
+        .map(|(_, r)| r)
+        .or_else(|| raw.strip_prefix("//"))
+        .map_or(raw, |r| {
+            let r = &r[r.find(delimiters).unwrap_or(r.len())..];
+            r.strip_prefix('/').unwrap_or(r)
+        });
+    rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()))
+}
+/// The part of `path` after its `whip/resource/` prefix, whose slashes may still be JSON-escaped.
+fn after_resource_prefix(path: &str) -> &str {
+    let lower = path.to_ascii_lowercase();
+    lower
+        .match_indices("whip")
+        // `whip` must be a whole path segment, unlike in `notwhip/resource/`.
+        .filter(|(i, _)| *i == 0 || lower[..*i].ends_with('/'))
+        .find_map(|(i, word)| {
+            let tail = lower[i + word.len()..]
+                .trim_start_matches('\\')
+                .strip_prefix("/resource")?
+                .trim_start_matches('\\')
+                .strip_prefix('/')?;
+            Some(&path[path.len() - tail.len()..])
+        })
+        .unwrap_or(path)
+}
+/// Remove one JSON string layer, which unlike `unquote` also decodes `\uXXXX`.
+fn json_unescape(raw: &str) -> String {
+    serde_json::from_str(&format!("\"{raw}\"")).unwrap_or_else(|_| unquote(raw))
+}
+fn unquote(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let mut plain = String::new();
+    while let Some(c) = chars.next() {
+        plain.push(if c == '\\' {
+            chars.next().unwrap_or(c)
+        } else {
+            c
+        });
+    }
+    plain
+}
 pub(crate) fn safe_display(msg: &str, secrets: &[String]) -> Option<String> {
     let mut set = Secrets::default();
     for s in secrets {
-        set.url(s)
+        set.url(s);
+        set.text(s);
     }
     set.display(msg)
 }
 pub(crate) fn safe_error(raw: &str, code: OutputErrorCode, secrets: &[String]) -> Option<String> {
     let mut set = Secrets::default();
     for s in secrets {
-        set.url(s)
+        set.url(s);
+        set.text(s);
     }
     set.text(raw);
     let clean = redact_sensitive_text(&redact_stream_secrets(
@@ -328,7 +560,7 @@ fn endpoint(raw: Option<&str>, set: &mut Secrets) -> Option<String> {
     let base = stream_url_base_for_storage(raw);
     let (scheme, rest) = base.split_once("://")?;
     // Storage reduction lowercases the scheme and validates IPv6 and decimal ports.
-    if !matches!(scheme, "rtmp" | "rtmps" | "srt") {
+    if !matches!(scheme, "rtmp" | "rtmps" | "srt" | "whip" | "whips") {
         return None;
     }
     let authority = rest.split('/').next()?;
@@ -543,6 +775,7 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
     let o = i.output_status;
     let mut set = Secrets::default();
     for s in i.secret_candidates {
+        set.text(s);
         set.add(s)
     }
     for s in [
@@ -667,7 +900,430 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
 
 #[cfg(test)]
 mod tests {
-    use super::Secrets;
+    use super::{
+        build_diagnostic_bundle, safe_display, safe_error, DiagnosticBundleInput, OutputErrorCode,
+        Secrets,
+    };
+
+    #[test]
+    fn whip_log_delimiters_are_excluded_from_bundle_secrets() {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        let settings = engine.get_project().output;
+        let mut status = engine.get_output_stats();
+        for (log, secret) in [
+            ("201 Location: https://whip.example.com/sessions/sec_tok_123 (ok)\nDELETE https://whip.example.com/sessions/sec_tok_123 -> 500", "sec_tok_123"),
+            ("(whips://live.example.com/app/key_123) POST https://live.example.com/app/key_123", "key_123"),
+        ] {
+            let mut set = Secrets::default();
+            set.text(log);
+            assert!(set.forms.contains(secret));
+            status.streaming_error = Some(log.into());
+            let bundle = build_diagnostic_bundle(DiagnosticBundleInput {
+                mode: "desktop", os: "linux", app_version: None, exported_at_ms: 1.,
+                output_settings: &settings, output_status: &status, capabilities: None,
+                renderer: None, single_stream_url: None, stream_target_urls: &[], secret_candidates: &[],
+            });
+            if secret == "key_123" {
+                // The path component "app" collides with a mandatory schema key.
+                assert_eq!(bundle.unwrap_err(), super::FAIL);
+            } else {
+                assert!(!bundle.unwrap().contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn whip_tokens_end_at_json_escapes_in_bundles() {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        let settings = engine.get_project().output;
+        let status = engine.get_output_stats();
+        let export = |streaming_error: &str, candidates: &[&str]| {
+            let mut status = status.clone();
+            status.streaming_error = Some(streaming_error.into());
+            build_diagnostic_bundle(DiagnosticBundleInput {
+                mode: "desktop",
+                os: "linux",
+                app_version: None,
+                exported_at_ms: 1.,
+                output_settings: &settings,
+                output_status: &status,
+                capabilities: None,
+                renderer: None,
+                single_stream_url: None,
+                stream_target_urls: &[],
+                secret_candidates: candidates,
+            })
+        };
+        let log = r#"{"err":"201 Location: https://whip.example.com/sessions/sec_tok_123\nDELETE https://whip.example.com/sessions/sec_tok_123"}"#;
+        assert!(!export(log, &[]).unwrap().contains("sec_tok_123"));
+        // A mandatory schema key as the token proves that the token itself is registered.
+        assert_eq!(
+            export(&log.replace("sec_tok_123", "schema_version"), &[]).unwrap_err(),
+            super::FAIL
+        );
+
+        let candidate = r#"{"log":"{\"url\":\"whips://live.example.com/s/sec_tok_123\"}"}"#;
+        // The path component "s" collides with mandatory schema keys.
+        assert_eq!(
+            export("DELETE sec_tok_123 failed", &[candidate]).unwrap_err(),
+            super::FAIL
+        );
+        let distinct = candidate.replace("/s/", "/publish/");
+        // The error message is a fixed string, so check the registration itself.
+        for registered in [log, candidate, distinct.as_str()] {
+            let mut set = Secrets::default();
+            set.text(registered);
+            assert!(set.forms.contains("sec_tok_123"), "{registered}");
+        }
+        assert!(!export("DELETE sec_tok_123 failed", &[distinct.as_str()])
+            .unwrap()
+            .contains("sec_tok_123"));
+    }
+
+    #[test]
+    fn whip_url_punctuation_registers_every_reading() {
+        for prefix in ["Location: https://host/sessions/", "whips://[::1]/publish/"] {
+            let mut set = Secrets::default();
+            set.text(&format!("{prefix}abc),SECRET_TAIL); next"));
+            for secret in ["abc", "abc),SECRET_TAIL"] {
+                assert!(set.forms.contains(secret), "{prefix} {secret}");
+            }
+            let url = prefix.trim_start_matches("Location: ");
+            assert!(set.forms.contains(&format!("{url}abc),SECRET_TAIL);")));
+        }
+        let mut set = Secrets::default();
+        set.text("Location: https://host/sessions/, next");
+        assert!(!set.forms.contains(","));
+        let mut set = Secrets::default();
+        set.text(r#"{"e":"Location: https:\/\/host\/sessions\/sec_9\u003fsig=sec_8"}"#);
+        for secret in ["sec_9", "sec_8"] {
+            assert!(set.forms.contains(secret));
+        }
+    }
+
+    #[test]
+    fn whip_candidates_register_every_reading_and_still_export() {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        let settings = engine.get_project().output;
+        let mut status = engine.get_output_stats();
+        let mut export = |streaming_error: &str, candidate: &str| {
+            status.streaming_error = Some(streaming_error.into());
+            build_diagnostic_bundle(DiagnosticBundleInput {
+                mode: "desktop",
+                os: "linux",
+                app_version: None,
+                exported_at_ms: 1.,
+                output_settings: &settings,
+                output_status: &status,
+                capabilities: None,
+                renderer: None,
+                single_stream_url: None,
+                stream_target_urls: &[],
+                secret_candidates: &[candidate],
+            })
+        };
+        for (candidate, secret) in [
+            (
+                "201 (Location: https://whip.example.com/v1,2/uid/sec_tok_123);next=1",
+                "sec_tok_123",
+            ),
+            (
+                "201 (Location: https://whip.example.com/v1,2/uid?token=sec_tok_123);x",
+                "sec_tok_123",
+            ),
+            (
+                r"201 (Location: https:\/\/whip.example.com\/v1,2\u002fuid\u002fsec_tok_123);next=1",
+                "sec_tok_123",
+            ),
+            (
+                "Location: https://whip.example.com/sessions/v1,sec_tok_123;x",
+                "sec_tok_123",
+            ),
+            (
+                r#"{"err":"HTTP/1.1 201 Created\r\nLocation: https://whip.example.com/sessions/sec_tok_123\r\nDELETE https://whip.example.com/sessions/sec_tok_123"}"#,
+                "sec_tok_123",
+            ),
+            (
+                r#"{"log":"{\n\"credential\":\n\"TURN_SECRET_TAIL\"\n}"}"#,
+                "TURN_SECRET_TAIL",
+            ),
+            (
+                "Location: https://whip.example.com?token=sec_tok_123",
+                "sec_tok_123",
+            ),
+            ("Location: https://whip.example.com#frag_sec", "frag_sec"),
+            (
+                "Location: https://whip.example.com/sessions?token=v1,sec_tok_123;x",
+                "sec_tok_123",
+            ),
+            (
+                "Location: https://whip.example.com#v1,sec_tok_123;x",
+                "sec_tok_123",
+            ),
+            (
+                "Location: https://whip.example.com/sessions?token=v1,sec_tok_123==);next=opaque_9",
+                "sec_tok_123",
+            ),
+            (
+                "Location: https://whip.example.com/sessions?auth_9=v1;sig=sec_tok_123,x",
+                "sec_tok_123",
+            ),
+            (
+                "DELETE 'https://whip.example.com/whip/resource/sec_tok_123';next=1",
+                "sec_tok_123",
+            ),
+            ("credential=\u{a0}sec_nbsp_1", "sec_nbsp_1"),
+            (r#"{"log":"credential=\u00a0sec_nbsp_2"}"#, "sec_nbsp_2"),
+            (r#"{"log":"credential=\\u00a0sec_nbsp_2"}"#, "sec_nbsp_2"),
+            (r#"credential="::::""#, "::::"),
+            (
+                "Location: /sessions/sec_tok_123?then_9=https://whip.example.com/x_9",
+                "sec_tok_123",
+            ),
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains(secret), "{candidate}");
+            let message = format!("DELETE {secret} failed");
+            assert_eq!(
+                safe_display(&message, &[candidate.into()]).as_deref(),
+                Some("[REDACTED]")
+            );
+            assert!(!export(&message, candidate).unwrap().contains(secret));
+            assert!(!export(candidate, "").unwrap().contains(secret));
+            // A mandatory schema key as the secret proves that the bundle check sees it.
+            let collision = candidate.replace(secret, "schema_version");
+            assert_eq!(export("failed", &collision).unwrap_err(), super::FAIL);
+        }
+    }
+
+    #[test]
+    fn whip_credentials_are_not_split_like_urls() {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        let settings = engine.get_project().output;
+        let status = engine.get_output_stats();
+        let export = |candidate: &str| {
+            build_diagnostic_bundle(DiagnosticBundleInput {
+                mode: "desktop",
+                os: "linux",
+                app_version: None,
+                exported_at_ms: 1.,
+                output_settings: &settings,
+                output_status: &status,
+                capabilities: None,
+                renderer: None,
+                single_stream_url: None,
+                stream_target_urls: &[],
+                secret_candidates: &[candidate],
+            })
+        };
+        for candidate in [
+            r#"credential="abc/schema_version""#,
+            r#"username="abc/schema_version""#,
+            "credential=abc/schema_version",
+            r#"{"credential":"abc\/schema_version"}"#,
+            "Bearer abc/schema_version",
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("abc/schema_version"), "{candidate}");
+            assert!(!set.forms.contains("schema_version"), "{candidate}");
+            assert!(export(candidate).is_ok(), "{candidate}");
+        }
+        for candidate in [
+            r#"location="abc/schema_version""#,
+            r#"credential="https://host/abc/schema_version""#,
+            r#"credential="//host/abc/schema_version""#,
+            r#"credential="/whip/resource/schema_version""#,
+        ] {
+            assert_eq!(export(candidate).unwrap_err(), super::FAIL, "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_quoting_and_separators_register_the_exact_secret() {
+        for (candidate, secrets) in [
+            ("{\"credential\"\n:\"secret_nl_1\"}", &["secret_nl_1"][..]),
+            (r#"{"log":"credential\n=secret_nl_1"}"#, &["secret_nl_1"]),
+            (
+                r#"{"a":"{\"err\":\"Location: 'https://host/sessions/sec_9\\u003fsig=sec_8'\"}"}"#,
+                &["sec_9", "sec_8"],
+            ),
+            (r#"{"log":"credential='p\\'w_SECRET'"}"#, &["p'w_SECRET"]),
+            (r#"{"a":"{\"log\":\"username='a\\\\u0040b'\"}"}"#, &["a@b"]),
+            (r#"{"dir":"C:\\","username":",,,,","x":1}"#, &[",,,,"]),
+            (
+                "201 (Location: https://host/s?token='ab,cd');next=1",
+                &["ab,cd"],
+            ),
+            (
+                "201 (Location: https://host/s/'sec_tok_123:');next=1",
+                &["sec_tok_123:", "sec_tok_123"],
+            ),
+            ("Location: https://host/s/(sec_9)", &["sec_9"]),
+            ("Location: https://host/s/['sec_9'],x", &["sec_9"]),
+            ("Location: https://host/s#'ab,cd';x", &["ab,cd"]),
+            ("Location: https://host/s/v1,'ab,cd';x", &["ab,cd"]),
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            for secret in secrets {
+                assert!(set.forms.contains(*secret), "{candidate} -> {secret}");
+            }
+        }
+        // Other text after the URL is not a secret.
+        for (candidate, other) in [
+            ("Location: https://host/sessions/);x", "x"),
+            ("Location: https://host/sessions/v1,2", "2"),
+            ("Location: https://host/sessions/','whips://host/y", "whips"),
+            ("Location: https://host/sessions/sec_9,status: 5", "status"),
+            ("Location: [REDACTED]);next=1", "REDACTED"),
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(!set.forms.contains(other), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_fields_with_json_structure_do_not_block_the_export() {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        let settings = engine.get_project().output;
+        let status = engine.get_output_stats();
+        for candidate in [
+            r#"{"location":[]}"#,
+            r#"{"location":{}}"#,
+            r#"{"credential":[]}"#,
+            r#"{"username":{}}"#,
+            r#"{"log":"Location:\r\n"}"#,
+            r#"{"log":"Location: ","x":1}"#,
+            r#"{"location":null}"#,
+            r#"{"credential":true,"username":false}"#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.is_empty(), "{candidate} -> {:?}", set.forms);
+            let bundle = build_diagnostic_bundle(DiagnosticBundleInput {
+                mode: "desktop",
+                os: "linux",
+                app_version: None,
+                exported_at_ms: 1.,
+                output_settings: &settings,
+                output_status: &status,
+                capabilities: None,
+                renderer: None,
+                single_stream_url: None,
+                stream_target_urls: &[],
+                secret_candidates: &[candidate],
+            });
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_urls_in_single_quotes_are_unescaped_through_every_json_layer() {
+        let mut set = Secrets::default();
+        set.text(r#"{"a":"{\"err\":\"'whips://host/publish/sec_9\\\\u003fsig=sec_8'\"}"}"#);
+        for secret in ["sec_9", "sec_8"] {
+            assert!(set.forms.contains(secret), "{secret}");
+        }
+        // A backslash that no layer can remove must not repeat the unescaping forever.
+        set.text(r#"location="/whip/resource/sec_7\u005c""#);
+        assert!(set.forms.contains("sec_7\\"));
+    }
+
+    #[test]
+    fn safe_error_scans_the_text_of_every_candidate() {
+        // The fixed message is "Connection failed", so only a registered word can hide it.
+        for (candidate, expected) in [
+            ("Location: https://host/sessions/failed", "[REDACTED]"),
+            (
+                r#"Link: <turn:t.example.net:3478>; rel="ice-server"; credential="Connection""#,
+                "[REDACTED]",
+            ),
+            (
+                "Location: https://host/sessions/sec_tok_123",
+                "Connection failed",
+            ),
+        ] {
+            assert_eq!(
+                safe_error("x", OutputErrorCode::ConnectionFailed, &[candidate.into()]).as_deref(),
+                Some(expected),
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn whip_display_scans_every_candidate_and_quoted_pair() {
+        for (candidate, message, secret) in [
+            (
+                r#"Link: <turn:t.example.net:3478>; rel="ice-server"; username="u"; credential="turn_sec_1""#,
+                "TURN auth failed: turn_sec_1",
+                "turn_sec_1",
+            ),
+            (
+                "location: https://whip.example.com/s/sec_1",
+                "DELETE sec_1 failed",
+                "sec_1",
+            ),
+            (
+                r#"Link: <turn:t.example.net:3478>; rel="ice-server"; username="u"; credential="p\"w""#,
+                r#"TURN failed: p"w"#,
+                r#"p"w"#,
+            ),
+            (
+                r#"username="user\\name""#,
+                r#"TURN failed: user\name"#,
+                r#"user\name"#,
+            ),
+            (
+                r#"{"log":"{\"credential\":\"ab\\\"TURN_SECRET_TAIL\"}"}"#,
+                r#"ab"TURN_SECRET_TAIL"#,
+                r#"ab"TURN_SECRET_TAIL"#,
+            ),
+            (
+                r#"{"log":"Link: <turn:t.example.net:3478>; rel=ice-server; username=u; credential=turn_sec_1"}"#,
+                "TURN auth failed: turn_sec_1",
+                "turn_sec_1",
+            ),
+            (
+                r#"{"log":"{\"url\":\"whips://live.example.com/s/sec_tok_123\"}"}"#,
+                "DELETE sec_tok_123 failed",
+                "sec_tok_123",
+            ),
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains(secret));
+            assert_eq!(
+                safe_display(message, &[candidate.into()]).as_deref(),
+                Some("[REDACTED]")
+            );
+        }
+    }
+
+    #[test]
+    fn whip_paths_register_decoded_segments_independently() {
+        for prefix in [
+            "Location: https://whip.example.com/whip/resource/",
+            "Location: https://host/sessions/",
+            "whips://host/app/",
+        ] {
+            let candidate = format!("{prefix}id%2Fsec_9");
+            let mut set = Secrets::default();
+            set.text(&candidate);
+            for secret in ["id%2Fsec_9", "id/sec_9", "sec_9"] {
+                assert!(set.forms.contains(secret));
+            }
+            for msg in ["session id/sec_9 failed", "session sec_9 failed"] {
+                assert_eq!(
+                    safe_display(msg, std::slice::from_ref(&candidate)).as_deref(),
+                    Some("[REDACTED]")
+                );
+            }
+        }
+    }
 
     #[test]
     fn srt_secrets_are_registered_without_surrounding_quotes() {
@@ -931,5 +1587,228 @@ mod tests {
         secrets.add(r#"a\"b"#);
         assert!(secrets.hits(r#"a\\\"b"#));
         assert!(secrets.hits("a%5c%22b"));
+    }
+
+    /// Export with one endpoint, so that the bundle contains `://[REDACTED]`.
+    fn export_with(url: &str, candidates: &[&str]) -> Result<String, String> {
+        let engine = crate::engine::StudioEngine::new_with_manual_output_ticks_for_test();
+        build_diagnostic_bundle(DiagnosticBundleInput {
+            mode: "desktop",
+            os: "linux",
+            app_version: None,
+            exported_at_ms: 1.,
+            output_settings: &engine.get_project().output,
+            output_status: &engine.get_output_stats(),
+            capabilities: None,
+            renderer: None,
+            single_stream_url: Some(url),
+            stream_target_urls: &[],
+            secret_candidates: candidates,
+        })
+    }
+
+    #[test]
+    fn whip_masked_values_in_any_case_are_not_secrets() {
+        for marker in ["[redacted]", "[Redacted]", "[REDACTED]"] {
+            let candidates = [
+                format!("Location: {marker}"),
+                format!("Location: https://host/sess_9/{marker}"),
+                format!("Location: https://host/sess_9/{marker});next=1"),
+            ];
+            let mut set = Secrets::default();
+            candidates.iter().for_each(|s| set.text(s));
+            let marker = marker.trim_matches(['[', ']']);
+            for form in [
+                marker.to_owned(),
+                format!("[{marker}"),
+                format!("[{marker}]"),
+            ] {
+                assert!(!set.forms.contains(&form), "{form}");
+            }
+            let candidates = candidates.each_ref().map(String::as_str);
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &candidates);
+            assert!(bundle.unwrap().contains("whips://[REDACTED]"));
+        }
+    }
+
+    #[test]
+    fn whip_escaped_backslash_before_a_closing_quote_is_data() {
+        for candidate in [
+            r#"{"log":"Location: \\","a":"/schema_version/b"}"#,
+            r#"{"log":"credential=\\","a":"/schema_version/b"}"#,
+            r#"{"a":"{\"log\":\"Location: \\\\\",\"a\":\"/schema_version/b\"}"}"#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("\\"), "{candidate}");
+            assert!(!set.forms.contains("schema_version"), "{candidate}");
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &[candidate]);
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_escaped_backslash_before_a_closing_single_quote_is_data() {
+        for candidate in [
+            r#"{"log":"msg='Location: \\'","a":"/schema_version/b"}"#,
+            r#"{"log":"msg='Location: \\\\'","a":"/schema_version/b"}"#,
+            r#"{"log":"msg='credential=\\\\'","a":"//h/schema_version/b"}"#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("\\"), "{candidate}");
+            assert!(!set.forms.contains("schema_version"), "{candidate}");
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &[candidate]);
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_resource_prefix_is_stripped_in_any_case() {
+        for candidate in [
+            r#"{"username":"\/WHIP\/Resource\/sec_tok_123"}"#,
+            r#"{"location":"https://host/schema_version/WHIP\/Resource\/sec_tok_123"}"#,
+            r#"{"credential":"https://host/schema_version/WHIP\/Resource\/sec_tok_123"}"#,
+            r#"{"log":"Location: https://host/schema_version/WHIP\/Resource\/sec_tok_123"}"#,
+            r#"{"a":"{\"location\":\"https://host/schema_version/WHIP\\\/Resource\\\/sec_tok_123\"}"}"#,
+            r#"credential="https://host/schema_version/WHIP/Resource/sec_tok_123""#,
+            r#"credential="https://host/schema_version/whip/resource/sec_tok_123""#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("sec_tok_123"), "{candidate}");
+            for form in ["WHIP", "Resource", "whip", "resource", "schema_version"] {
+                assert!(!set.forms.contains(form), "{candidate}: {form}");
+            }
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &[candidate]);
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_escaped_urls_in_fields_register_their_userinfo() {
+        for field in ["credential", "username", "location"] {
+            let candidate = format!(r#"{{"{field}":"whips:\/\/user_9:sec_tok_123@host\/app_9"}}"#);
+            let mut set = Secrets::default();
+            set.text(&candidate);
+            for form in ["user_9", "sec_tok_123", "app_9"] {
+                assert!(set.forms.contains(form), "{candidate}: {form}");
+            }
+        }
+    }
+
+    #[test]
+    fn whip_url_shaped_credentials_register_their_segments() {
+        for candidate in [
+            r#"credential="https://host/abc/sec_tok_123""#,
+            r#"credential="//host/abc/sec_tok_123""#,
+            r#"{"credential":"\/whip\/resource\/sec_tok_123"}"#,
+            r#"{"username":"\/WHIP\/Resource\/sec_tok_123"}"#,
+            "credential=https://host/abc(sec_tok_123",
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("sec_tok_123"), "{candidate}");
+            let collision = candidate.replace("sec_tok_123", "schema_version");
+            let url = "whips://live.example.com/live_9/key_9";
+            assert_eq!(export_with(url, &[&collision]).unwrap_err(), super::FAIL);
+        }
+    }
+
+    #[test]
+    fn whip_escaped_resource_prefix_in_location_is_stripped() {
+        let candidate = r#"{"location":"https://host/schema_version/WHIP\/Resource\/sec_9"}"#;
+        let mut set = Secrets::default();
+        set.text(candidate);
+        assert!(set.forms.contains("sec_9"));
+        assert!(!set.forms.contains("schema_version"));
+        assert!(export_with("whips://live.example.com/live_9/key_9", &[candidate]).is_ok());
+    }
+
+    #[test]
+    fn whip_single_quoted_values_do_not_register_sibling_json_fields() {
+        for (candidate, secret) in [
+            (
+                r#"{"log":"msg='Location: \\' (can't retry)","a":"/schema_version/b"}"#,
+                r"\",
+            ),
+            (
+                r#"{"log":"msg='Location: \\' and 'more'","a":"/schema_version/b"}"#,
+                r"\",
+            ),
+            (
+                r#"{"log":"dir='C:\\' msg=' Location: \\\\'","a":"/schema_version/b"}"#,
+                r"\",
+            ),
+            (
+                r#"{"log":"dir='C:\\' msg='[1] Location: \\'","a":"/schema_version/b"}"#,
+                r"\",
+            ),
+            (
+                r#"{"log":"msg='Location: \\'https://host/s\\\\\\''","a":"/schema_version/b"}"#,
+                r"https://host/s\",
+            ),
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains(secret), "{candidate}");
+            assert!(!set.forms.contains("schema_version"), "{candidate}");
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &[candidate]);
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_resource_prefix_must_start_at_a_path_segment() {
+        let url = "whips://live.example.com/live_9/key_9";
+        for candidate in [
+            "Location: https://host/schema_version/notwhip/resource/sec_9",
+            r#"{"location":"https:\/\/host\/schema_version\/notwhip\/resource\/sec_9"}"#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            // Without the prefix every segment is opaque, so none of them may be skipped.
+            for form in ["schema_version", "notwhip", "resource", "sec_9"] {
+                assert!(set.forms.contains(form), "{candidate}: {form}");
+            }
+            assert_eq!(export_with(url, &[candidate]).unwrap_err(), super::FAIL);
+        }
+        let candidate =
+            "Location: https://host/schema_version/notwhip/resource/a/whip/resource/sec_9";
+        let mut set = Secrets::default();
+        set.text(candidate);
+        assert!(set.forms.contains("sec_9"));
+        assert!(!set.forms.contains("schema_version"));
+        assert!(export_with(url, &[candidate]).is_ok());
+    }
+
+    #[test]
+    fn whip_urls_are_split_only_after_unescaping_every_layer() {
+        for candidate in [
+            r#"{"location":"https://host/schema_version/WHIP\u002fResource\u002fsec_9"}"#,
+            r#"{"credential":"https://host/schema_version/WHIP\u002fResource\u002fsec_9"}"#,
+            r#"{"log":"Location: https://host/schema_version/WHIP\u002fResource\u002fsec_9"}"#,
+            r#"{"a":"{\"location\":\"https://host/schema_version/WHIP\\u002fResource\\u002fsec_9\"}"}"#,
+        ] {
+            let mut set = Secrets::default();
+            set.text(candidate);
+            assert!(set.forms.contains("sec_9"), "{candidate}");
+            assert!(!set.forms.contains("schema_version"), "{candidate}");
+            let bundle = export_with("whips://live.example.com/live_9/key_9", &[candidate]);
+            assert!(bundle.is_ok(), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn whip_nested_json_urls_register_no_partly_escaped_segments() {
+        let candidate = r#"{"outer":"{\"location\":\"https:\\/\\/example.com\\/whip\\/tok123\"}"}"#;
+        let mut set = Secrets::default();
+        set.text(candidate);
+        for form in ["https://example.com/whip/tok123", "whip/tok123", "tok123"] {
+            assert!(set.forms.contains(form), "{form}");
+        }
+        for form in [r"\", r"https:\", r"example.com\", r"whip\", "example.com"] {
+            assert!(!set.forms.contains(form), "{form}");
+        }
     }
 }

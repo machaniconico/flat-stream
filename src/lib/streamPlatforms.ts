@@ -1,3 +1,4 @@
+import { hasWhipScheme, storedWhip, whipSpellings } from "./whipUrl";
 import { srtCredentials, encodeQueryValue, normalizeEscapes } from "./srtUrl";
 import { validStreamUrl } from "./streamUrl";
 import type { StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest } from "./types";
@@ -30,6 +31,7 @@ export function validStreamTargetId(id: string) {
 }
 
 export function streamUrlBaseForStorage(input: string): string {
+  if (hasWhipScheme(input)) return storedWhip(input);
   const match = /^(rtmps?|srt):\/\/([^/?#]*)([^?#]*)/i.exec(input.trim());
   if (!match) return "";
   const scheme = match[1]!.toLowerCase();
@@ -104,14 +106,53 @@ export function validateBitrate({ id, video_bitrate_kbps: rate }: StreamTargetRe
   }
 }
 
+const whipErrors = [
+  "Invalid WHIP endpoint URL",
+  "Invalid WHIP Bearer token",
+  "WHIP output is unavailable",
+  "WHIP requires H.264 or AV1 video and Opus audio",
+  "WHIP requires the desktop media transport",
+  "Invalid WHIP SDP offer",
+  "WHIP response must be application/sdp",
+  "Invalid WHIP SDP answer",
+  "WHIP response is missing Location",
+  "WHIP response has an unsafe Location",
+  "WHIP POST redirect rejected",
+  "WHIP network request failed",
+  "WHIP operation timed out",
+  "WHIP authentication required (HTTP 401)",
+  "WHIP access denied (HTTP 403)",
+  "WHIP method not allowed (HTTP 405)",
+  "WHIP answer format not acceptable (HTTP 406)",
+  "WHIP offer media type unsupported (HTTP 415)",
+  "WHIP rate limited (HTTP 429)",
+  "WHIP media transport failed",
+  "WHIP media transport stop could not be confirmed",
+  "No stream target could be started"
+];
+
 // An IPC rejection can include the original arguments. Only present plain
 // messages that do not contain a URL, a credential, or a query value.
 export function streamError(error: unknown, requests: Partial<StreamTargetRequest>[] = []): string {
+  if (requests.some(r => hasWhipScheme(r.url || "") || hasWhipScheme(r.url_base || ""))) {
+    const message = error instanceof Error ? error.message : String(error);
+    const allowed = whipErrors.includes(message) ||
+      /^(?:WHIP server error|Unexpected WHIP response|WHIP session cleanup failed) \(HTTP \d{3}\)$/.test(message);
+    const safe = allowed ? message : "WHIP media transport failed";
+    const tokens = requests.flatMap(r => {
+      const url = r.url || r.url_base || "";
+      return [r.stream_key?.trim(), ...url.replace(/^\w+:\/\/[^/]*/, "").split(/[/?#&=]/)];
+    }).filter(Boolean);
+    return [safe, "[REDACTED]"].find(s => !tokens.some(t => [...whipSpellings(t!)].some(v => s.includes(v)))) ?? "";
+  }
   const srt = requests.some(({ url, url_base }) =>
     [url, url_base].some(value => value && /^srt:\/\//i.test(value.trim())));
   const message = srt && error instanceof Error ? error.message : String(error);
   const normalized = normalizeEscapes(message);
   const fallback = "配信処理に失敗しました。接続先と認証情報を確認してください。";
+  for (const value of whipSpellings(message)) {
+    if (/\b(?:location|credential)["']?\s*[:=]|\bbearer\s+|\/whip\/resource\//i.test(value)) return fallback;
+  }
   if (/\w+:\/\/|[?&]\S+=|stream_key|passphrase|streamid/i.test(message)) return fallback;
   for (const { stream_key, url, url_base } of requests) {
     if (stream_key && message.includes(stream_key)) return fallback;

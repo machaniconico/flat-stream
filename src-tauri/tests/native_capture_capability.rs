@@ -10,7 +10,7 @@ use flat_capture::{NativeCaptureBackend, NativeCaptureCapability};
 use flat_studio::engine::StudioEngine;
 use serde_json::Value;
 
-const EXISTING_TOP_LEVEL_KEYS: [&str; 13] = [
+const EXISTING_TOP_LEVEL_KEYS: [&str; 14] = [
     "availableEncoders",
     "encodersByCodec",
     "os",
@@ -18,6 +18,7 @@ const EXISTING_TOP_LEVEL_KEYS: [&str; 13] = [
     "ffmpegAvailable",
     "ffprobeAvailable",
     "srtAvailable",
+    "whipAvailable",
     "recordingAvailable",
     "streamingAvailable",
     "videoSources",
@@ -72,7 +73,7 @@ fn system_capabilities_reports_native_capture_additively() {
     top.insert("nativeAudio".to_string());
     top.insert("backgroundRemoval".to_string());
     assert_eq!(keys_of(&value), top);
-    assert_eq!(top.len(), 16);
+    assert_eq!(top.len(), 17);
 
     assert_eq!(keys_of(&value["capture"]), expected(&CAPTURE_KEYS));
     assert_eq!(

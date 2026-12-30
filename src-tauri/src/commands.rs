@@ -977,3 +977,57 @@ pub fn set_subtitle_style(studio: Studio<'_>, style: SubtitleStyle) -> StudioRes
 pub async fn export_subtitles(studio: Studio<'_>, format: SubtitleFormat, path: Option<String>) -> StudioResult<SubtitleExportResult> {
     blocking(studio, move |engine| engine.export_subtitles(format, path)).await
 }
+
+#[tauri::command]
+pub async fn start_whip_streaming(
+    studio: Studio<'_>,
+    url: Option<String>,
+    bearer_token: Option<String>,
+) -> StudioResult<OutputStats> {
+    blocking(studio, move |engine| {
+        engine.start_whip_streaming(url, bearer_token)
+    })
+    .await
+}
+
+// Private WebView protocol. These commands are independent of the public StudioApi.
+pub(crate) mod media_bridge {
+    use super::{Studio, StudioResult};
+    fn require_main_webview(webview: &tauri::WebviewWindow) -> StudioResult<()> {
+        if webview.label() != "main" {
+            return Err("Invalid WHIP media bridge request".into());
+        }
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn whip_media_ready(
+        studio: Studio<'_>,
+        webview: tauri::WebviewWindow,
+        available: bool,
+    ) -> StudioResult<()> {
+        require_main_webview(&webview)?;
+        studio.set_whip_media_factory(studio.whip_bridge.ready(webview, available));
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub fn whip_media_report(
+        studio: Studio<'_>,
+        webview: tauri::WebviewWindow,
+        report: crate::whip::WhipMediaReport,
+    ) -> StudioResult<()> {
+        require_main_webview(&webview)?;
+        studio.whip_bridge.report(report)
+    }
+
+    #[tauri::command]
+    pub fn whip_media_pull(
+        studio: Studio<'_>,
+        webview: tauri::WebviewWindow,
+        id: String,
+    ) -> StudioResult<tauri::ipc::Response> {
+        require_main_webview(&webview)?;
+        studio.whip_bridge.pull(&id).map(tauri::ipc::Response::new)
+    }
+}

@@ -19,6 +19,11 @@ pub struct RecordingFileResult {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OutputStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_loss_pct: Option<f64>,
+
     #[serde(default)]
     pub render_dropped_frames: Option<u64>,
     #[serde(default)]

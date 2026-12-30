@@ -114,6 +114,8 @@ impl PreviewProfile {
 }
 
 pub struct StudioEngine {
+    pub(crate) whip_bridge: Arc<crate::whip::Bridge>,
+    pub(crate) whip_factory: Mutex<Option<Arc<crate::whip::WhipMediaFactory>>>,
     pub(crate) models_dir: OnceLock<std::path::PathBuf>,
     pub(crate) subtitle_export_dir: OnceLock<std::path::PathBuf>,
     preview_profile: Option<Mutex<PreviewProfile>>,
@@ -484,6 +486,8 @@ impl StudioEngine {
             .expect("the starter project has valid audio sources");
         let scene = Arc::new(Mutex::new(scene));
         Self {
+            whip_bridge: Arc::default(),
+            whip_factory: Mutex::default(),
             os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),
             preview_profile: PreviewProfile::from_env(),
             video_specs: Mutex::default(),
@@ -582,8 +586,8 @@ impl StudioEngine {
 
     pub fn export_project_json(&self) -> StudioResult<String> {
         let scene = lock(&self.scene);
-        if scene.output.has_srt_session() {
-            // A runtime SRT session must not change the saved output preferences.
+        if scene.output.has_transient_session() {
+            // A runtime SRT or WHIP session must not change the saved output preferences.
             let mut project = scene.project.clone();
             project.output.stream_enabled = false;
             return project.to_json().map_err(err);

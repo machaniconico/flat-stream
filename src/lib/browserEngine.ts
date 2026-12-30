@@ -1,3 +1,4 @@
+import { hasWhipScheme } from "./whipUrl";
 import { buildDiagnosticBundle, EXPORT_FAILURE, safeOutputMessage } from "./diagnostics";
 import { version } from "../../package.json";
 import { validStreamUrl } from "./streamUrl";
@@ -704,6 +705,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     });
 
   const capabilities = (): SystemCapabilities => ({
+    whipAvailable: false,
     backgroundRemoval: { backend: "builtin-heuristic", model: false },
     availableEncoders: ["x264"],
     encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
@@ -733,7 +735,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     if (commit) detectHighlight();
     return {
       ...(!rows.length && streaming.live && adaptive() && { effectiveVideoBitrateKbps: project.output.video_bitrate_kbps }),
-      ...(rows.length && { streamTargets: rows.map((t) => ({ ...t.status })) }),
+      streamTargets: rows.map((t) => ({ ...t.status })),
       textureShareLive: textureShareName !== null, textureShareName,
       virtualCameraLive: virtualCameraDevice !== null,
       virtualCameraDevice,
@@ -1232,6 +1234,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       if (!enabled.length) throw "At least one enabled stream target is required";
       if (streamLive()) throw "Output is already running";
       const at = now();
+      for (const t of enabled) {
+        const tagged = [t.url, t.url_base].find(v => v && hasWhipScheme(v));
+        if (tagged) {
+          if (!validStreamUrl(tagged) || (t.url && t.url_base)) throw "Invalid WHIP endpoint URL";
+          throw "WHIP output is unavailable";
+        }
+      }
       const resolved = enabled.map((t) => resolveTarget(t, at));
       if (!capturing()) outputSince = at;
       sinks.streaming = { stats: emptyStats(), startedAt: 0 };
@@ -1251,12 +1260,18 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       freezeBufferIfIdle();
       return refreshTarget(target, true);
     }),
+    startWhipStreaming: (url) => call(() => {
+      const target = url ?? project.output.rtmp_url;
+      if (!target || !hasWhipScheme(target) || !validStreamUrl(target)) throw "Invalid WHIP endpoint URL";
+      throw "WHIP output is unavailable";
+    }),
     startStreaming: (url) =>
       call(() => {
         if (streamLive()) throw "Output is already running";
         const target = url ?? project.output.rtmp_url;
         if (!target) throw "An RTMP URL is required";
         if (!validStreamUrl(target)) throw "Invalid RTMP or SRT URL";
+        if (hasWhipScheme(target)) throw "WHIP output is unavailable";
         validateEncoder(project.output);
         const error = codecError(project.output, target);
         if (error) throw error;
@@ -1328,6 +1343,9 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const add = (id: string, label: string, severity: PreflightCheckItem["severity"], detail: string, hint: string | null = null) => {
           checks.push({ id, label, severity, detail, hint });
         };
+        if ((target && hasWhipScheme(target)) || project.stream_targets?.some(t => t.enabled && hasWhipScheme(t.url_base))) {
+          add("whip_support", "WHIP 出力", "fail", "WHIP output is unavailable", "WHIP に対応したデスクトップ環境を使用してください。");
+        }
         // Report the protocol and validation result only. The URL can contain credentials.
         if (!target) {
           add("stream_url", "配信先 URL", "warn", "配信先URL未設定", "配信先の URL を入力して再診断してください");
@@ -1336,7 +1354,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         } else if (/^rtmp:/i.test(target)) {
           add("stream_url", "配信先 URL", "warn", "RTMP は平文で送信します", "配信先が対応している場合は RTMPS を使用してください");
         } else {
-          add("stream_url", "配信先 URL", "pass", /^srt:/i.test(target) ? "SRT の URL 形式は有効です" : "RTMPS の URL 形式は有効です");
+          add("stream_url", "配信先 URL", "pass", hasWhipScheme(target) ? "WHIP の URL 形式は有効です" : /^srt:/i.test(target) ? "SRT の URL 形式は有効です" : "RTMPS の URL 形式は有効です");
         }
 
         if (project.audio_sources.some((channel) => channel.buses.stream && !channel.muted)) {

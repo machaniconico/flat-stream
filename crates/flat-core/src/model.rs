@@ -80,6 +80,7 @@ pub struct StreamTarget {
     pub video_bitrate_kbps: Option<u32>,
 }
 
+pub use crate::whip::*;
 pub fn has_srt_scheme(input: &str) -> bool {
     input
         .trim_start()
@@ -91,7 +92,10 @@ fn serialize_single_url<S: serde::Serializer>(
     value: &Option<String>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    if let Some(url) = value.as_deref().filter(|url| has_srt_scheme(url)) {
+    if let Some(url) = value
+        .as_deref()
+        .filter(|url| has_srt_scheme(url) || has_whip_scheme(url))
+    {
         let base = stream_url_base_for_storage(url);
         return (!base.is_empty()).then_some(base).serialize(serializer);
     }
@@ -105,7 +109,14 @@ impl std::fmt::Debug for StreamTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamTarget")
             .field("id", &self.id)
-            .field("url_base", &stream_url_base_for_storage(&self.url_base))
+            .field(
+                "url_base",
+                &if has_whip_scheme(&self.url_base) {
+                    "***".into()
+                } else {
+                    stream_url_base_for_storage(&self.url_base)
+                },
+            )
             .finish_non_exhaustive()
     }
 }
@@ -142,6 +153,9 @@ pub fn valid_stream_target_id(id: &str) -> bool {
 }
 
 pub fn stream_url_base_for_storage(input: &str) -> String {
+    if has_whip_scheme(input) {
+        return crate::whip::normalize(input, true).unwrap_or_default();
+    }
     fn reduce(input: &str) -> Option<String> {
         let (scheme, rest) = input.trim().split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
@@ -2242,6 +2256,9 @@ impl OutputConfig {
         self.record_audio_tracks = (self.record_audio_tracks & 0x3f).max(1);
         self.replay_buffer_seconds = self.replay_buffer_seconds.clamp(5, 300);
         let mut stream = RecordingEncoderConfig::from(&*self);
+        if let Some(value) = self.rtmp_url.as_deref().filter(|u| has_whip_scheme(u)) {
+            self.rtmp_url = crate::whip::normalize(value, true);
+        }
         stream.sanitize();
         stream.apply(self);
         if let Some(floor) = &mut self.dynamic_bitrate_min_kbps {
