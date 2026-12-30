@@ -1,3 +1,4 @@
+import { buildSrtUrl, type BuildSrtUrlResult } from "../lib/srtUrl";
 import { Copy, Download, Eye, EyeOff } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { validStreamUrl } from "../lib/streamUrl";
@@ -136,6 +137,41 @@ const SERVERS = {
   srt: "srt://",
 } as const;
 
+type SrtFailure = Extract<BuildSrtUrlResult, { ok: false }>;
+
+function SrtCredential({ field, value, onChange, error }: {
+  field: "streamid" | "passphrase";
+  value: string;
+  onChange: (value: string) => void;
+  error: SrtFailure | null;
+}) {
+  const [revealed, setRevealed] = useState(false);
+  const pass = field === "passphrase";
+  const name = pass ? "パスフレーズ" : "Stream ID";
+  const Icon = revealed ? EyeOff : Eye;
+  const id = "stream-" + field;
+  const invalid = error?.field === field;
+  return (
+    <div>
+      <label className="label" htmlFor={id}>
+        {pass ? "パスフレーズ（任意・10〜79文字・保存しません）" : "Stream ID（任意・保存しません）"}
+      </label>
+      <div className="flex gap-2">
+        <PrivateInput id={id} className="field num min-w-0" type={revealed ? "text" : "password"}
+          value={value} onChange={event => onChange(event.target.value)}
+          aria-invalid={invalid}
+          aria-describedby={[pass && "stream-byte-hint", invalid && "stream-error"].filter(Boolean).join(" ") || undefined} />
+        <button type="button" className="btn btn-icon" aria-label={name + (revealed ? " を隠す" : " を表示")}
+          onClick={() => setRevealed(!revealed)}>
+          <Icon size={14} aria-hidden="true" />
+        </button>
+      </div>
+      {pass && <p id="stream-byte-hint" className="mt-1 text-[11px] text-muted">長さは UTF-8 のバイト数で判定します。</p>}
+      {invalid && <p id="stream-error" className="text-rec" role="alert">{error.message}</p>}
+    </div>
+  );
+}
+
 export function StreamModal({ onClose }: { onClose: () => void }) {
   const output = useStudio((s) => s.project.output);
   const busy = useStudio((s) => s.pending.streaming);
@@ -143,29 +179,68 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   const session = useStudio((s) => Boolean(s.output?.streamTargets?.length));
   const [mode, setMode] = useState<"single" | "multi">(() =>
     session || useStudio.getState().project.stream_targets?.length ? "multi" : "single");
-  const [service, setService] = useState<keyof typeof SERVERS>(output.rtmp_url?.startsWith("srt://") ? "srt" : output.rtmp_url ? "custom" : "youtube");
+  const [service, setService] = useState<keyof typeof SERVERS>(/^srt:\/\//i.test(output.rtmp_url?.trim() ?? "") ? "srt" : output.rtmp_url ? "custom" : "youtube");
   const [server, setServer] = useState<string>(output.rtmp_url ?? SERVERS.youtube);
   const [key, setKey] = useState("");
   const [reveal, setReveal] = useState(false);
   const [bitrate, setBitrate] = useState(String(output.video_bitrate_kbps));
-  const [fps, setFps] = useState(output.fps);
+  const [selectedFps, setFps] = useState(output.fps);
+  function frameRates(destination: keyof typeof SERVERS) {
+    return new Set(destination === "srt" ? [24, 30, 60, output.fps] : [30, 60, output.fps]);
+  }
+  const fpsOptions = frameRates(service);
+  const fps = fpsOptions.has(selectedFps) ? selectedFps : output.fps;
+  const srtConnecting = service === "srt" && busy;
   const kbps = Math.round(Number(bitrate));
   const video_bitrate_kbps = Number.isFinite(kbps) && kbps > 0 ? Math.min(200000, Math.max(100, kbps)) : 6000;
   const [guide] = platformGuides({ ...output, video_bitrate_kbps }, [], server);
   const [error, setError] = useState<string | null>(null);
 
+  const capabilities = useStudio((s) => s.capabilities);
+  const [latency, setLatency] = useState<string | null>(null);
+  const [streamId, setStreamId] = useState("");
+  const [passphrase, setPassphrase] = useState("");
+  const [invalid, setInvalid] = useState<SrtFailure | null>(null);
+  useEffect(() => {
+    if (invalid) document.getElementById("stream-" + invalid.field)?.focus();
+  }, [invalid]);
+
+  function clearError() {
+    setError(null);
+    setInvalid(null);
+  }
+
+  function resetDraft() {
+    clearError();
+    setLatency(null);
+    setStreamId("");
+    setPassphrase("");
+    setReveal(false);
+    setKey("");
+    if (service === "srt") setServer(SERVERS.srt);
+  }
+
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (busy) return;
+    clearError();
     const base = server.trim();
-    if (!validStreamUrl(base) || (service === "srt") !== /^srt:/i.test(base)) {
-      setError(service === "srt" ? "srt:// で始まる有効な URL を入力してください" : "サーバー URL は rtmp:// または rtmps:// で始めてください");
-      return;
+    let url = base;
+    if (service === "srt") {
+      const ms = latency?.trim();
+      const result = buildSrtUrl(base, {
+        latencyMs: !ms ? undefined : /^\d+$/.test(ms) ? Number(ms) : NaN,
+        streamId, passphrase,
+      });
+      if (!result.ok) return setInvalid(result);
+      url = result.url;
+    } else {
+      if (!validStreamUrl(base) || /^srt:/i.test(base)) {
+        return setError("サーバー URL は rtmp:// または rtmps:// で始めてください");
+      }
+      if (service !== "custom" && !key.trim()) return setError("ストリームキーを入力してください");
+      if (key.trim()) url = `${base.replace(/\/+$/, "")}/${key.trim()}`;
     }
-    if (service !== "custom" && service !== "srt" && !key.trim()) {
-      setError("ストリームキーを入力してください");
-      return;
-    }
-    const url = service !== "srt" && key.trim() ? `${base.replace(/\/+$/, "")}/${key.trim()}` : base;
     const failure = await useStudio.getState().startStreaming(url, {
       fps,
       video_bitrate_kbps,
@@ -177,7 +252,11 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title={session ? "同時配信の状態" : "配信を開始"} onClose={onClose}>
       <div className="mb-3">
-        <Segmented label="配信モード" value={mode} disabled={busy || session} onChange={setMode}
+        <Segmented label="配信モード" value={mode} disabled={busy || session} onChange={next => {
+          if (service === "srt") resetDraft();
+          else clearError();
+          setMode(next);
+        }}
           options={[{ value: "single", label: "単一配信" }, { value: "multi", label: "同時配信" }]} />
       </div>
       {mode === "multi" ? <MultiStreamForm onClose={onClose} /> :
@@ -192,10 +271,10 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
             { value: "custom", label: "その他の RTMP" },
           ]}
           onChange={(next) => {
-            setKey("");
+            resetDraft();
+            setFps(frameRates(next).has(fps) ? fps : output.fps);
             setService(next);
             setServer(SERVERS[next]);
-            setError(null);
           }}
         />
         <div>
@@ -205,14 +284,39 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
           <PrivateInput
             id="stream-server" type={serverInputType(server)}
             className="field num"
+            aria-invalid={invalid?.field === "server"}
+            aria-describedby={invalid?.field === "server" ? "stream-error" : undefined}
             value={server}
             placeholder={service === "srt" ? "srt://example.com:9000" : "rtmp://example.com/live"}
             onChange={(event) => {
               setServer(event.target.value);
-              setError(null);
+              clearError();
             }}
           />
+          {invalid?.field === "server" && <p id="stream-error" role="alert" className="text-rec">{invalid.message}</p>}
         </div>
+        {service === "srt" && <>
+          <div>
+            <label className="label" htmlFor="stream-latency">レイテンシ (ms)</label>
+            <input id="stream-latency" inputMode="numeric" className="field num" value={latency ?? "120"}
+              aria-invalid={invalid?.field === "latency"}
+              aria-describedby={invalid?.field === "latency" ? "stream-range stream-error" : "stream-range"}
+              onChange={event => { setLatency(event.target.value); clearError(); }} />
+            <div id="stream-range" className="mt-1 text-[11px] text-muted">
+              20〜8000 ms
+              {latency === null && server.includes("?") && /(?:^|&)latency(?:=|&|$)/.test(server.slice(server.indexOf("?") + 1)) &&
+                <p>入力を変更すると URL のレイテンシを上書きします。</p>}
+            </div>
+            {invalid?.field === "latency" && <p id="stream-error" role="alert" className="text-rec">{invalid.message}</p>}
+          </div>
+          <SrtCredential field="streamid" value={streamId} error={invalid}
+            onChange={value => { setStreamId(value); clearError(); }} />
+          <SrtCredential field="passphrase" value={passphrase} error={invalid}
+            onChange={value => { setPassphrase(value); clearError(); }} />
+          {capabilities?.srtAvailable === false && (
+            <p role="alert" className="text-rec">SRT 出力を使用するには、デスクトップ版と libsrt に対応した FFmpeg が必要です。</p>
+          )}
+        </>}
         {service !== "srt" && <div>
           <label className="label" htmlFor="stream-key">
             ストリームキー（プロジェクトには保存しません）
@@ -265,7 +369,7 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
               disabled={onAir}
               onChange={(event) => setFps(Number(event.target.value))}
             >
-              {Array.from(new Set([30, 60, output.fps])).map((value) => (
+              {Array.from(fpsOptions).map((value) => (
                 <option key={value} value={value}>
                   {value} fps
                 </option>
@@ -284,8 +388,11 @@ export function StreamModal({ onClose }: { onClose: () => void }) {
           <button type="button" className="btn" onClick={onClose}>
             やめる
           </button>
-          <button type="submit" className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
-            {busy ? "接続中..." : "配信を開始する"}
+          <span role="status" id="stream-status" className="sr-only">{srtConnecting ? "接続中..." : ""}</span>
+          <button type="submit" aria-busy={busy} aria-describedby={srtConnecting ? "stream-status" : undefined}
+            className="btn !border-live !bg-live !text-obsidian" disabled={busy}>
+            {srtConnecting && <span className="sr-only">配信を開始する</span>}
+            <span aria-hidden={srtConnecting}>{busy ? "接続中..." : "配信を開始する"}</span>
           </button>
         </div>
       </form>}

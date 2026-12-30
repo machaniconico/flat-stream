@@ -663,7 +663,7 @@ exec cat >/dev/null
             &["-b:v", "6000k", "-maxrate", "8000k", "-bufsize", "7000k"],
             "libopus",
             "mpegts",
-            srt,
+            "srt://127.0.0.1:9000?mode=caller&transtype=live&pkt_size=1316&latency=120000",
         );
 
         let webm = dir.path().join("legacy.webm");

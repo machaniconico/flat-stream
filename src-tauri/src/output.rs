@@ -197,7 +197,7 @@ pub(crate) struct OutputPipeline {
     audio_remainder: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputStatus {
     #[serde(default)]
@@ -254,6 +254,7 @@ pub struct SystemCapabilities {
     pub whisper_cli_available: bool,
     pub ffmpeg_available: bool,
     pub ffprobe_available: bool,
+    pub srt_available: bool,
     pub recording_available: bool,
     pub streaming_available: bool,
     pub video_sources: Vec<String>,
@@ -533,6 +534,7 @@ fn evaluate_preflight(
     stream_url: Option<&str>,
     ffmpeg: bool,
     ffprobe: bool,
+    srt_available: bool,
     encoders: &[VideoEncoderKind],
 ) -> PreflightReport {
     use PreflightSeverity::{Fail, Pass, Warn};
@@ -643,6 +645,24 @@ fn evaluate_preflight(
             ),
         },
     );
+
+    if !srt_available
+        && (target.is_some_and(flat_core::has_srt_scheme)
+            || project
+                .stream_targets
+                .iter()
+                .any(|t| t.enabled && flat_core::has_srt_scheme(&t.url_base)))
+    {
+        add(
+            "srt_support",
+            "SRT 出力",
+            (
+                Fail,
+                "この FFmpeg は SRT 出力に対応していません。",
+                Some("libsrt に対応した FFmpeg をインストールし、PATH を確認してください。"),
+            ),
+        );
+    }
 
     add(
         "audio_stream_bus",
@@ -1753,6 +1773,7 @@ impl StudioEngine {
             whisper_cli_available: crate::whisper::detect_whisper_cli().is_some(),
             ffmpeg_available,
             ffprobe_available,
+            srt_available: ffmpeg_available && flat_output::ffmpeg::detect_srt_support(bin),
             recording_available: supported,
             streaming_available: supported,
             video_sources: self.video_specs(),
@@ -1768,6 +1789,7 @@ impl StudioEngine {
         let ffmpeg = tool_available("ffmpeg");
         let ffprobe = tool_available("ffprobe");
         let encoders = flat_output::ffmpeg::usable_encoders("ffmpeg");
+        let srt_available = ffmpeg && flat_output::ffmpeg::detect_srt_support("ffmpeg");
         let scene = lock(&self.scene);
         evaluate_preflight(
             &scene.project,
@@ -1775,6 +1797,7 @@ impl StudioEngine {
             stream_url,
             ffmpeg,
             ffprobe,
+            srt_available,
             &encoders,
         )
     }
@@ -1804,6 +1827,18 @@ fn retire(mut target: Target) -> std::sync::mpsc::Receiver<(Target, bool)> {
 }
 
 impl OutputPipeline {
+    pub(crate) fn has_srt_session(&self) -> bool {
+        std::iter::once(&self.streaming)
+            .chain(&self.targets)
+            .any(|target| {
+                target
+                    .sink
+                    .secrets
+                    .first()
+                    .is_some_and(|url| flat_core::has_srt_scheme(url))
+            })
+    }
+
     fn secrets(&self) -> Vec<String> {
         self.targets
             .iter()
@@ -2354,7 +2389,72 @@ mod preflight_tests {
     }
 
     fn report(project: &Project, url: Option<&str>) -> PreflightReport {
-        evaluate_preflight(project, project.slides.first(), url, true, true, &[Nvenc])
+        evaluate_preflight(
+            project,
+            project.slides.first(),
+            url,
+            true,
+            true,
+            true,
+            &[Nvenc],
+        )
+    }
+
+    #[test]
+    fn preflight_srt_availability_matrix() {
+        const SRT: &str = " SrT://relay:9000?passphrase=private-token ";
+        const RTMP: &str = "rtmps://example.test/live";
+        for (saved, url, enabled, ffmpeg, expected) in [
+            (RTMP, None, false, true, false),
+            (SRT, Some(RTMP), false, true, false),
+            (SRT, Some(" "), false, true, true),
+            (SRT, None, false, false, true),
+            (RTMP, Some(SRT), false, true, true),
+            (RTMP, Some("SRT://"), false, true, true),
+            (RTMP, Some(RTMP), true, true, true),
+            (SRT, None, true, true, true),
+        ] {
+            let mut p = project();
+            p.output.rtmp_url = Some(saved.into());
+            p.stream_targets.push(flat_core::StreamTarget {
+                enabled,
+                id: "private-target".into(),
+                url_base: SRT.into(),
+                ..Default::default()
+            });
+            let check = |available| {
+                evaluate_preflight(&p, p.slides.first(), url, ffmpeg, true, available, &[Nvenc])
+            };
+            let baseline = check(true);
+            assert!(baseline.checks.iter().all(|c| c.id != "srt_support"));
+            let mut result = check(false);
+            let wire = serde_json::to_string(&result).unwrap();
+            assert!(!wire.contains("private-") && !wire.contains("relay"));
+            if expected {
+                assert_eq!(result.overall, Fail);
+                let index = result
+                    .checks
+                    .iter()
+                    .position(|c| c.id == "stream_url")
+                    .unwrap();
+                let item = result.checks.remove(index + 1);
+                assert_eq!(item.id, "srt_support");
+                assert_eq!(item.severity, Fail);
+                assert_eq!(item.detail, "この FFmpeg は SRT 出力に対応していません。");
+            } else {
+                assert_eq!(result.overall, baseline.overall);
+            }
+            assert_eq!(
+                result.fail_count,
+                baseline.fail_count + usize::from(expected)
+            );
+            assert_eq!(result.pass_count, baseline.pass_count);
+            assert_eq!(result.warn_count, baseline.warn_count);
+            assert_eq!(
+                serde_json::to_value(result.checks).unwrap(),
+                serde_json::to_value(baseline.checks).unwrap()
+            );
+        }
     }
 
     fn severity(report: &PreflightReport, id: &str) -> PreflightSeverity {
@@ -2515,7 +2615,7 @@ mod preflight_tests {
             p.output.video_bitrate_kbps = min;
             assert_eq!(severity(&report(&p, None), "bitrate_fps"), Pass);
         }
-        let cpu = evaluate_preflight(&p, p.slides.first(), None, true, true, &[X264]);
+        let cpu = evaluate_preflight(&p, p.slides.first(), None, true, true, true, &[X264]);
         assert_eq!(severity(&cpu, "bitrate_fps"), Warn);
         assert!(cpu
             .checks
@@ -2560,6 +2660,7 @@ mod preflight_tests {
                 None,
                 ffmpeg,
                 ffprobe,
+                true,
                 encoders,
             );
             assert_eq!(severity(&report, "ffmpeg"), tool);
@@ -2611,7 +2712,7 @@ mod preflight_tests {
         assert_eq!(severity(&result, "audio_stream_bus"), Warn);
         assert_eq!(severity(&result, "active_scene"), Warn);
         assert_eq!((result.overall, result.warn_count), (Warn, 2));
-        let result = evaluate_preflight(&project, None, None, true, true, &[Nvenc]);
+        let result = evaluate_preflight(&project, None, None, true, true, true, &[Nvenc]);
         assert_eq!(severity(&result, "active_scene"), Warn);
     }
 
@@ -3653,7 +3754,7 @@ mod windows_output_tests {
                 Err(error)
             });
             let message = result.unwrap_err();
-            assert_eq!(message, "Stream encoder failed");
+            assert_eq!(message, "Connection failed");
             assert!(!message.contains(secret));
             assert!(!serde_json::to_string(&engine.get_output_stats())
                 .unwrap()

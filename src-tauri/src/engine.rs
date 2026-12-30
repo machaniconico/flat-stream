@@ -581,7 +581,14 @@ impl StudioEngine {
     }
 
     pub fn export_project_json(&self) -> StudioResult<String> {
-        lock(&self.scene).project.to_json().map_err(err)
+        let scene = lock(&self.scene);
+        if scene.output.has_srt_session() {
+            // A runtime SRT session must not change the saved output preferences.
+            let mut project = scene.project.clone();
+            project.output.stream_enabled = false;
+            return project.to_json().map_err(err);
+        }
+        scene.project.to_json().map_err(err)
     }
 
     pub fn import_obs_collection(&self, json: &str) -> StudioResult<ObsImportResult> {

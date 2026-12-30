@@ -92,6 +92,7 @@ fn preflight(project: &Project, url: Option<&str>) -> Value {
         url,
         true,
         true,
+        true,
         &[VideoEncoderKind::X264],
     ))
     .unwrap()

@@ -1,3 +1,4 @@
+import { srtCredentials, encodeQueryValue, normalizeEscapes } from "./srtUrl";
 import { validStreamUrl } from "./streamUrl";
 import type { StreamOrientation, StreamPlatform, StreamTarget, StreamTargetRequest } from "./types";
 
@@ -106,11 +107,24 @@ export function validateBitrate({ id, video_bitrate_kbps: rate }: StreamTargetRe
 // An IPC rejection can include the original arguments. Only present plain
 // messages that do not contain a URL, a credential, or a query value.
 export function streamError(error: unknown, requests: Partial<StreamTargetRequest>[] = []): string {
-  const message = String(error);
+  const srt = requests.some(({ url, url_base }) =>
+    [url, url_base].some(value => value && /^srt:\/\//i.test(value.trim())));
+  const message = srt && error instanceof Error ? error.message : String(error);
+  const normalized = normalizeEscapes(message);
   const fallback = "配信処理に失敗しました。接続先と認証情報を確認してください。";
   if (/\w+:\/\/|[?&]\S+=|stream_key|passphrase|streamid/i.test(message)) return fallback;
   for (const { stream_key, url, url_base } of requests) {
     if (stream_key && message.includes(stream_key)) return fallback;
+    for (const input of [url, url_base]) {
+      if (!input) continue;
+      for (const secret of srtCredentials(input)) {
+        const forms = /\p{Cs}/u.test(secret) ? [secret] : [secret, encodeQueryValue(secret)];
+        for (const form of forms) {
+          if (normalized.includes(normalizeEscapes(form)) ||
+              normalized.includes(normalizeEscapes(JSON.stringify(form).slice(1, -1)))) return fallback;
+        }
+      }
+    }
     const raw = url || url_base;
     if (!raw) continue;
     const base = streamUrlBaseForStorage(raw);

@@ -36,11 +36,120 @@ pub struct StreamUrl {
 
 impl std::fmt::Debug for StreamUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.srt {
+            return f.write_str("StreamUrl(***)");
+        }
         f.debug_tuple("StreamUrl").field(&self.host).finish()
     }
 }
 
+const SRT_KEYS: &[&str] = &[
+    "mode",
+    "transtype",
+    "latency",
+    "pkt_size",
+    "payload_size",
+    "pbkeylen",
+    "passphrase",
+    "streamid",
+];
+
+fn srt_pairs(url: &str) -> impl Iterator<Item = (&str, &str)> {
+    url.split_once('?')
+        .into_iter()
+        .flat_map(|(_, query)| query.split('&'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_once('=').unwrap_or((s, "")))
+        .map(|(key, v)| {
+            (
+                if key == "payload_size" {
+                    "pkt_size"
+                } else {
+                    key
+                },
+                v,
+            )
+        })
+}
+
+fn validate_srt_query(url: &str) -> Result<(), OutputError> {
+    use OutputError::InvalidRtmpUrl;
+    let mut seen = std::collections::HashMap::new();
+    for (key, raw) in srt_pairs(url) {
+        if key.is_empty()
+            || (!SRT_KEYS.contains(&key)
+                && flat_core::decode_percent(key, false)
+                    .is_some_and(|k| SRT_KEYS.iter().any(|name| name.eq_ignore_ascii_case(&k))))
+        {
+            return Err(InvalidRtmpUrl("invalid SRT option name".into()));
+        }
+        let invalid = || InvalidRtmpUrl(format!("invalid SRT option: {key}"));
+        let value = match key {
+            "mode" if !matches!(raw, "caller" | "listener" | "rendezvous") => return Err(invalid()),
+            "transtype" if !matches!(raw, "live" | "file") => return Err(invalid()),
+            "latency" | "pkt_size" | "pbkeylen" => {
+                if !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid());
+                }
+                let n = raw.parse::<u32>().map_err(|_| invalid())?;
+                let valid = match key {
+                    "latency" => (20_000..=8_000_000).contains(&n),
+                    "pkt_size" => (188..=1456).contains(&n),
+                    _ => matches!(n, 0 | 16 | 24 | 32),
+                };
+                if !valid {
+                    return Err(invalid());
+                }
+                n.to_string()
+            }
+            "passphrase" | "streamid" => flat_core::decode_percent(raw, true)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.chars().any(char::is_control)
+                        && (key != "passphrase" || (10..=79).contains(&s.len()))
+                })
+                .ok_or_else(invalid)?,
+            _ => raw.to_owned(),
+        };
+        if seen.get(key).is_some_and(|prev| prev != &value) {
+            return Err(InvalidRtmpUrl("conflicting SRT query options".into()));
+        }
+        seen.insert(key, value);
+    }
+    if seen.get("pbkeylen").is_some_and(|v| v != "0") && !seen.contains_key("passphrase") {
+        return Err(InvalidRtmpUrl("SRT pbkeylen requires a passphrase".into()));
+    }
+    Ok(())
+}
+
 impl StreamUrl {
+    pub fn ffmpeg_srt_url(&self) -> String {
+        let mut url = self.raw.clone();
+        if !self.srt {
+            return url;
+        }
+        url[..3].make_ascii_lowercase();
+        for (key, value) in [
+            ("mode", "caller"),
+            ("transtype", "live"),
+            ("pkt_size", "1316"),
+            ("latency", "120000"),
+        ] {
+            if srt_pairs(&self.raw).any(|(k, _)| k == key) {
+                continue;
+            }
+            match url.split_once('?') {
+                None => url.push('?'),
+                Some((_, query)) if !query.is_empty() && !query.ends_with('&') => url.push('&'),
+                _ => {}
+            }
+            url.push_str(key);
+            url.push('=');
+            url.push_str(value);
+        }
+        url
+    }
+
     pub fn is_srt(&self) -> bool {
         self.srt
     }
@@ -143,6 +252,9 @@ impl StreamUrl {
             return Err(OutputError::InvalidRtmpUrl(
                 "fragment is not allowed in RTMP URLs".to_string(),
             ));
+        }
+        if scheme == "srt" {
+            validate_srt_query(input)?;
         }
         Ok(Self {
             raw: input.to_string(),

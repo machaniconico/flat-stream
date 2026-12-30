@@ -220,6 +220,13 @@ pub(crate) fn spawn_stream(
 }
 impl std::fmt::Debug for StreamTargetRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if [self.url.as_deref(), self.url_base.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(flat_core::has_srt_scheme)
+        {
+            return f.write_str("StreamTargetRequest(***)");
+        }
         f.debug_struct("StreamTargetRequest")
             .field("id", &self.id)
             .field(

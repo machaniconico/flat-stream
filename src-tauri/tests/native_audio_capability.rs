@@ -10,13 +10,14 @@ use flat_audio::{NativeAudioBackend, NativeAudioCapability};
 use flat_studio::engine::StudioEngine;
 use serde_json::Value;
 
-const EXISTING_TOP_LEVEL_KEYS: [&str; 13] = [
+const EXISTING_TOP_LEVEL_KEYS: [&str; 14] = [
     "availableEncoders",
     "encodersByCodec",
     "os",
     "whisperCliAvailable",
     "ffmpegAvailable",
     "ffprobeAvailable",
+    "srtAvailable",
     "recordingAvailable",
     "streamingAvailable",
     "videoSources",
@@ -83,11 +84,11 @@ fn system_capabilities_reports_native_audio_additively() {
     let value = serde_json::to_value(engine.get_system_capabilities()).expect("serializes");
 
     let mut top = expected(&EXISTING_TOP_LEVEL_KEYS);
-    assert_eq!(top.len(), 13);
-    top.insert("nativeAudio".to_string());
     assert_eq!(top.len(), 14);
-    top.insert("backgroundRemoval".to_string());
+    top.insert("nativeAudio".to_string());
     assert_eq!(top.len(), 15);
+    top.insert("backgroundRemoval".to_string());
+    assert_eq!(top.len(), 16);
     assert_eq!(keys_of(&value), top);
 
     assert_eq!(keys_of(&value["nativeAudio"]), expected(&NATIVE_AUDIO_KEYS));

@@ -133,15 +133,59 @@ fn spawn_error(bin: &str, source: io::Error) -> OutputError {
     }
 }
 
-fn encoder_listing(bin: &str) -> Result<String, OutputError> {
+pub fn parse_srt_protocol_support(stdout: &str) -> bool {
+    let mut output = false;
+    for line in stdout.lines().map(str::trim) {
+        if output && line == "srt" {
+            return true;
+        }
+        if let Some(name) = line.strip_suffix(':') {
+            if name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b" _-".contains(&c))
+            {
+                output = name == "Output";
+            }
+        }
+    }
+    false
+}
+
+pub fn detect_srt_support(bin: &str) -> bool {
     #[cfg(windows)]
-    return windows::probe(bin, Command::new(bin).args(["-hide_banner", "-encoders"]));
+    return windows::probe(bin, Command::new(bin).args(["-hide_banner", "-protocols"]))
+        .is_ok_and(|s| parse_srt_protocol_support(&s));
+    #[cfg(unix)]
+    return Command::new(bin)
+        .args(["-hide_banner", "-protocols"])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && parse_srt_protocol_support(&String::from_utf8_lossy(&out.stdout))
+        });
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = bin;
+        false
+    }
+}
+
+fn encoder_listing(bin: &str) -> Result<String, OutputError> {
+    list_encoders(bin, false)
+}
+
+fn list_encoders(bin: &str, srt: bool) -> Result<String, OutputError> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["-hide_banner", "-encoders"]);
+    if srt {
+        cmd.env_remove("FFREPORT");
+    }
+    #[cfg(windows)]
+    return windows::probe(bin, &mut cmd);
     #[cfg(not(windows))]
     {
-        let out = std::process::Command::new(bin)
-            .args(["-hide_banner", "-encoders"])
-            .output()
-            .map_err(|source| spawn_error(bin, source))?;
+        let out = cmd.output().map_err(|source| spawn_error(bin, source))?;
         if !out.status.success() {
             return Err(OutputError::FfmpegFailed {
                 status: out.status.to_string(),
@@ -233,7 +277,11 @@ pub fn validate_codec_container_compatibility(
 
 // FFmpeg lists compiled-in drivers even on machines without the corresponding GPU.
 #[cfg(any(unix, windows))]
-fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKind, OutputError> {
+fn select_encoder(
+    config: &FfmpegConfig,
+    listing: &str,
+    srt: bool,
+) -> Result<VideoEncoderKind, OutputError> {
     let video = config.video_codec;
     let (width, height) = config.validated_output_size()?;
     let mut available = parse_for_video(listing, video);
@@ -254,7 +302,7 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
                 config.rate_control
             )));
         }
-        if requested != Auto || usable(&config.ffmpeg_bin, kind, video, Some(config))? {
+        if requested != Auto || usable(&config.ffmpeg_bin, kind, video, Some(config), srt)? {
             return Ok(kind);
         }
         available.retain(|&k| k != kind);
@@ -263,7 +311,7 @@ fn select_encoder(config: &FfmpegConfig, listing: &str) -> Result<VideoEncoderKi
 
 pub fn usable_encoders(bin: &str) -> Vec<VideoEncoderKind> {
     let mut available = detect_available_encoders(bin);
-    available.retain(|&kind| usable(bin, kind, VideoCodec::H264, None).unwrap_or(false));
+    available.retain(|&kind| usable(bin, kind, VideoCodec::H264, None, false).unwrap_or(false));
     available
 }
 
@@ -272,11 +320,15 @@ fn usable(
     kind: VideoEncoderKind,
     video: VideoCodec,
     profile: Option<&FfmpegConfig>,
+    srt: bool,
 ) -> Result<bool, OutputError> {
     if kind == X264 {
         return Ok(true);
     }
     let mut probe = std::process::Command::new(bin);
+    if srt {
+        probe.env_remove("FFREPORT");
+    }
     #[cfg(not(windows))]
     if kind == Vaapi {
         probe.args(["-vaapi_device", "/dev/dri/renderD128"]);
@@ -598,6 +650,7 @@ impl FfmpegConfig {
         // FFmpeg can repeat individual credentials outside the URL.
         let reason = match target {
             OutputTarget::File(_) => stderr.trim(),
+            OutputTarget::Stream(url) if url.is_srt() => return "Stream output failed".into(),
             _ => "Stream output failed",
         };
         format!(
@@ -1315,6 +1368,12 @@ impl FfmpegOutput {
         video_filter: Option<&str>,
         reservation: Option<&RecordingReservation>,
     ) -> Result<Self, OutputError> {
+        let srt = matches!(&target, OutputTarget::Stream(url) if url.is_srt());
+        if srt && config.extra_output_args.iter().any(|arg| arg == "-report") {
+            return Err(OutputError::InvalidConfig(
+                "FFmpeg reports are unavailable for SRT output".into(),
+            ));
+        }
         config.validate()?;
         match &target {
             OutputTarget::File(_) => {
@@ -1343,9 +1402,19 @@ impl FfmpegOutput {
         if let OutputTarget::File(path) = &target {
             win_plan::validate_record_path(path.to_str().unwrap_or_default())?;
         }
-        config.encoder = select_encoder(&config, &encoder_listing(&config.ffmpeg_bin)?)?;
+        let listing = list_encoders(&config.ffmpeg_bin, srt).map_err(|error| match error {
+            OutputError::FfmpegFailed { status, .. } if srt => OutputError::FfmpegFailed {
+                status,
+                stderr: "Stream output failed".into(),
+            },
+            other => other,
+        })?;
+        config.encoder = select_encoder(&config, &listing, srt)?;
         config.validate_rates()?;
         let mut command = Command::new(&config.ffmpeg_bin);
+        if srt {
+            command.env_remove("FFREPORT");
+        }
         #[cfg(unix)]
         if config.encoder == Vaapi {
             command.args(["-vaapi_device", "/dev/dri/renderD128"]);
@@ -1440,7 +1509,7 @@ impl FfmpegOutput {
                 command
                     .arg("-f")
                     .arg(if url.is_srt() { "mpegts" } else { "flv" })
-                    .arg(url.as_str());
+                    .arg(url.ffmpeg_srt_url());
             }
             OutputTarget::Rtmp(url) => {
                 command.arg("-f").arg("flv").arg(url.as_str());
@@ -2140,10 +2209,10 @@ mod codec_tests {
                 " V..... nonexistent_encoder",
                 &format!(" V..... {name}_other"),
             ] {
-                let error = select_encoder(&config, listing).unwrap_err();
+                let error = select_encoder(&config, listing, false).unwrap_err();
                 assert!(matches!(error, OutputError::InvalidConfig(msg) if msg.contains(name)));
             }
-            let selected = select_encoder(&config, &format!(" V..... {name}")).unwrap();
+            let selected = select_encoder(&config, &format!(" V..... {name}"), false).unwrap();
             assert_eq!(video_encoder(video, selected), name);
         }
         assert_eq!(parse_for_video(" V..... libsvtav1", Av1), [X264]);

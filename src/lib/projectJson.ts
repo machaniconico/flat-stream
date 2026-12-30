@@ -1,4 +1,4 @@
-import { sanitizeTargets } from "./streamPlatforms";
+import { sanitizeTargets, streamUrlBaseForStorage } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
@@ -440,6 +440,9 @@ export function serializeProject(project: Project): string {
   rest.slides = project.slides.map(slide => ({ ...slide, transition: normalizeTransition(slide.transition) }));
   rest.audio_sources = project.audio_sources.map(sanitizeAudio);
   rest.output = sparseQuality(project.output);
+  if (rest.output.rtmp_url && /^srt:\/\//i.test(rest.output.rtmp_url.trim())) {
+    rest.output.rtmp_url = streamUrlBaseForStorage(rest.output.rtmp_url) || null;
+  }
   if (!rest.output.auto_remux_mp4) delete rest.output.auto_remux_mp4;
   if (!rest.output.split_minutes) delete rest.output.split_minutes;
   if (!rest.output.split_size_mb) delete rest.output.split_size_mb;

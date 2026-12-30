@@ -31,7 +31,7 @@ pub enum CaptureMode {
     Fallback,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct CaptureStatus {
     pub screen: BTreeMap<String, CaptureMode>,
     pub media: BTreeMap<String, CaptureMode>,

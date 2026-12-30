@@ -358,6 +358,7 @@ fn preflight_warns_for_stream_cqp_and_ignores_recording_mode() {
             None,
             true,
             true,
+            true,
             &[VideoEncoderKind::Nvenc],
         )
     };

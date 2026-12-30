@@ -80,6 +80,24 @@ pub struct StreamTarget {
     pub video_bitrate_kbps: Option<u32>,
 }
 
+pub fn has_srt_scheme(input: &str) -> bool {
+    input
+        .trim_start()
+        .get(..6)
+        .is_some_and(|v| v.eq_ignore_ascii_case("srt://"))
+}
+
+fn serialize_single_url<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    if let Some(url) = value.as_deref().filter(|url| has_srt_scheme(url)) {
+        let base = stream_url_base_for_storage(url);
+        return (!base.is_empty()).then_some(base).serialize(serializer);
+    }
+    value.serialize(serializer)
+}
+
 fn serialize_base<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&stream_url_base_for_storage(value))
 }
@@ -2111,6 +2129,7 @@ pub struct OutputConfig {
     pub record_enabled: bool,
     pub stream_enabled: bool,
     pub record_path: String,
+    #[serde(serialize_with = "serialize_single_url")]
     pub rtmp_url: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub enhanced_rtmp: bool,

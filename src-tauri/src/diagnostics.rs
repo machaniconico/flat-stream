@@ -42,18 +42,7 @@ fn decode(s: &str) -> Option<String> {
     if !s.contains('%') {
         return None;
     }
-    let mut bytes = s.bytes();
-    let mut out = Vec::new();
-    while let Some(b) = bytes.next() {
-        out.push(if b == b'%' {
-            let hi = (bytes.next()? as char).to_digit(16)?;
-            let lo = (bytes.next()? as char).to_digit(16)?;
-            (hi * 16 + lo) as u8
-        } else {
-            b
-        })
-    }
-    String::from_utf8(out).ok()
+    flat_core::decode_percent(s, false)
 }
 fn normalized(s: &str) -> String {
     let mut b = s.as_bytes().to_vec();
@@ -114,11 +103,18 @@ impl Secrets {
             return;
         };
         let (rest, frag) = rest.split_once('#').unwrap_or((rest, ""));
-        self.add(frag);
+        self.fragment(frag);
         let (rest, q) = rest.split_once('?').unwrap_or((rest, ""));
         for item in q.split('&') {
-            if let Some((_, v)) = item.split_once('=') {
-                self.add(v)
+            if let Some((key, v)) = item.split_once('=') {
+                self.add(v);
+                if scheme.trim().eq_ignore_ascii_case("srt")
+                    && matches!(key, "passphrase" | "streamid")
+                {
+                    if let Some(decoded) = flat_core::decode_percent(v, true) {
+                        self.add(&decoded);
+                    }
+                }
             }
         }
         let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
@@ -136,6 +132,36 @@ impl Secrets {
             }
         }
     }
+    /// A raw `#` may start an SRT Access Control stream id such as `#!::u=name,s=secret`
+    /// instead of a fragment, so register the whole id and each of its values.
+    fn fragment(&mut self, frag: &str) {
+        if frag.is_empty() {
+            return;
+        }
+        self.add_form(frag);
+        self.add_form(&format!("#{frag}"));
+        for field in frag.split('&') {
+            self.add_form(field);
+            // A comma can be data, so register the whole value before its subfields.
+            if let Some((_, v)) = field.split_once('=') {
+                self.add_form(v);
+            }
+            for item in field.split(',') {
+                if let Some((_, v)) = item.split_once('=') {
+                    self.add_form(v);
+                }
+            }
+        }
+        if let Some((id, _)) = frag.split_once('&') {
+            self.add_form(&format!("#{id}"));
+        }
+    }
+    fn add_form(&mut self, s: &str) {
+        self.add(s);
+        if let Some(form) = flat_core::decode_percent(s, true) {
+            self.add(&form);
+        }
+    }
     fn text(&mut self, s: &str) {
         self.scan(s);
         let mut next = decode(s);
@@ -145,6 +171,35 @@ impl Secrets {
         }
     }
     fn scan(&mut self, s: &str) {
+        for range in flat_core::srt_credential_ranges(s) {
+            let quoted = s[..range.start].ends_with(['\'', '"']);
+            let raw = &s[range];
+            self.add(raw);
+            if let Some(form) = flat_core::decode_percent(raw, true) {
+                self.add(&form);
+            }
+            // Redaction keeps an ambiguous `'` or `\"` in the value; also match the value before it.
+            for quote in ["'", "\\\""] {
+                if let Some((end, _)) = raw.match_indices(quote).find(|(i, _)| {
+                    !raw[i + quote.len()..]
+                        .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                }) {
+                    self.add(raw[..end].trim_end_matches('\\'));
+                }
+            }
+            if quoted {
+                let mut chars = raw.chars();
+                let mut plain = String::new();
+                while let Some(c) = chars.next() {
+                    plain.push(if c == '\\' {
+                        chars.next().unwrap_or(c)
+                    } else {
+                        c
+                    });
+                }
+                self.add(&plain);
+            }
+        }
         let lower = s.to_ascii_lowercase();
         for (i, _) in s.char_indices() {
             let tail = &lower[i..];
@@ -152,12 +207,24 @@ impl Secrets {
                 .iter()
                 .any(|p| tail.starts_with(p))
             {
-                self.url(
+                let url = if tail.starts_with("srt://") {
+                    &s[i..flat_core::srt_url_end(s, i)]
+                } else {
                     s[i..]
-                        .split([' ', '\t', '\r', '\n', '"', '\''])
+                        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
                         .next()
-                        .unwrap(),
-                );
+                        .unwrap()
+                };
+                self.url(url);
+                // Quotes around the URL can remain at its end, such as the `\"` of a JSON string.
+                let unquoted = url.trim_end_matches(['\'', '"']).trim_end_matches('\\');
+                if url.ends_with(['\'', '"']) {
+                    self.url(unquoted);
+                }
+                // Markup can end a URL, but the same characters can also be data.
+                if let Some(end) = url.find(['<', '>']) {
+                    self.url(&url[..end]);
+                }
             }
             let value = if tail.starts_with("bearer")
                 && tail.as_bytes().get(6).is_some_and(u8::is_ascii_whitespace)
@@ -203,11 +270,11 @@ impl Secrets {
                 if v.starts_with(['\'', '"']) {
                     self.add(v[1..].split(v.as_bytes()[0] as char).next().unwrap())
                 } else {
-                    self.add(
-                        v.split(|c: char| c.is_ascii_whitespace() || "&#,;".contains(c))
-                            .next()
-                            .unwrap(),
-                    )
+                    let v = v
+                        .split(|c: char| c.is_whitespace() || "&#,;".contains(c))
+                        .next()
+                        .unwrap();
+                    self.add(flat_core::trim_field_quote(&s[..i], v))
                 }
             }
         }
@@ -601,6 +668,252 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
 #[cfg(test)]
 mod tests {
     use super::Secrets;
+
+    #[test]
+    fn srt_secrets_are_registered_without_surrounding_quotes() {
+        for (input, secret) in [
+            (
+                r#"err="bad url: srt://host:9000?passphrase="my_real_secret_123"""#,
+                "my_real_secret_123",
+            ),
+            (
+                r#"e="srt://h?passphrase="top private_tail",mode=caller""#,
+                "top private_tail",
+            ),
+            (
+                r#"{"msg":"srt://host:9000?passphrase=\"top private_tail\""}"#,
+                "top private_tail",
+            ),
+            (
+                r#"{"msg":"\"srt://h?passphrase=my_real_secret_123\""}"#,
+                "my_real_secret_123",
+            ),
+            (
+                "['srt://h?mode=caller',retrying,'a=1&passphrase=top&private_tail']",
+                "top&private_tail",
+            ),
+            (
+                "e='srt://h?mode=caller',retry&backoff,passphrase=top&private_tail",
+                "top&private_tail",
+            ),
+        ] {
+            let mut set = Secrets::default();
+            set.text(input);
+            // Compare whole forms, since `hits` also matches any shorter fragment.
+            assert!(set.forms.contains(secret), "{input} -> {:?}", set.forms);
+            assert!(set.hits(secret));
+        }
+    }
+
+    #[test]
+    fn srt_fragment_values_keep_their_commas() {
+        let mut set = Secrets::default();
+        set.url("srt://host:9000?streamid=#!::r=live&passphrase=a,my_real_secret_123");
+        assert!(set.forms.contains("a,my_real_secret_123"));
+        assert!(set.forms.contains("live"));
+    }
+
+    #[test]
+    fn scans_complete_srt_values_with_apostrophes() {
+        for input in [
+            r#"{"url":"srt://example.com:9000?passphrase=it's_a_secret_123"}"#,
+            "srt://example.com:9000?passphrase=it's_a_secret_123",
+            "srt://host?streamid=it's_a_secret_123&latency=20",
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            assert!(secrets.inputs.contains("it's_a_secret_123"));
+            assert!(!secrets.inputs.contains("it"));
+        }
+        let mut secrets = Secrets::default();
+        secrets.scan("'srt://host?streamid=private' next");
+        assert!(secrets.inputs.contains("private"));
+        assert!(secrets.inputs.contains("srt://host?streamid=private"));
+    }
+
+    #[test]
+    fn scans_srt_query_values_up_to_the_url_quote() {
+        for (input, expected) in [
+            (
+                r#"url="srt://example.com:9000?passphrase=" passphrase="my_real_secret_123""#,
+                &["my_real_secret_123"][..],
+            ),
+            (
+                r#"{"url":"srt://example.com:9000?streamid='tis_live","api_key":"it's_my_real_secret_123"}"#,
+                &["'tis_live", "it's_my_real_secret_123"],
+            ),
+            (
+                "['srt://host:9000?streamid=srt://foo?bar','passphrase=my_real_secret_123']",
+                &["my_real_secret_123", "srt://foo?bar"],
+            ),
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            for secret in expected {
+                assert!(secrets.inputs.contains(*secret), "{secret}: {input}");
+            }
+            assert!(!secrets.inputs.contains("my_real_secret_123']"));
+        }
+    }
+
+    #[test]
+    fn scans_srt_credentials_across_urls_quotes_and_nested_keys() {
+        for (input, expected) in [
+            (
+                r#"srt://h?passphrase="my_real_secret_123""#,
+                &["my_real_secret_123"][..],
+            ),
+            (
+                "'streamid=abc',private_tail'",
+                &["abc", "abc',private_tail"],
+            ),
+            (
+                "streamid=passphrase: my_real_secret_123",
+                &["my_real_secret_123"],
+            ),
+            (
+                "srt://h?passphrase=Flat+Stream\u{3000}retry",
+                &["Flat+Stream", "Flat Stream"],
+            ),
+            (
+                "srt://h?passphrase=Flat+Stream</url>",
+                &["Flat+Stream", "Flat Stream"],
+            ),
+            (
+                "['streamid=srt://foo?bar','streamid=#!::r=my_real_secret_123,m=publish']",
+                &["srt://foo?bar", "#!::r=my_real_secret_123,m=publish"],
+            ),
+            (
+                "{'streamid':'x_srt://foo?bar','passphrase':'part1&part2_secret_123'}",
+                &["x_srt://foo?bar", "part1&part2_secret_123"],
+            ),
+            (
+                "error='bad url: srt://host:9000?passphrase=my_real_secret_123' next",
+                &["my_real_secret_123"],
+            ),
+            (
+                "{'error':'bad url: srt://host:9000?mode=caller','streamid':'#!::r=my_real_secret_123,m=publish'}",
+                &["#!::r=my_real_secret_123,m=publish"],
+            ),
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            for secret in expected {
+                assert!(secrets.inputs.contains(*secret), "{secret}: {input}");
+            }
+        }
+        let mut secrets = Secrets::default();
+        secrets.scan("srt://h?passphrase=Flat+Stream\u{3000}retry");
+        assert!(secrets.hits("Flat Stream"));
+    }
+
+    #[test]
+    fn scans_srt_quoted_values_and_following_fields() {
+        for (input, secret) in [
+            (
+                r#"srt://h?passphrase= "my_real_secret_123""#,
+                "my_real_secret_123",
+            ),
+            ("srt://h?passphrase='top private_tail", "top private_tail"),
+            (
+                "error='bad url: srt://host:9000?mode=caller',passphrase='top secret_tail'",
+                "top secret_tail",
+            ),
+            (
+                "streamid='srt://foo?bar',passphrase='top secret_tail'",
+                "top secret_tail",
+            ),
+            (
+                "streamid='srt://foo?bar',streamid='#!::r=my_real_secret_123,m=publish'",
+                "#!::r=my_real_secret_123,m=publish",
+            ),
+            (
+                "srt://host:9000?passphrase='top secret_tail',mode=caller",
+                "top secret_tail",
+            ),
+            (
+                "srt://host:9000?streamid='#!::r=my_real_secret_123,m=publish',mode=caller",
+                "#!::r=my_real_secret_123,m=publish",
+            ),
+            (
+                "[b'bad url: srt://host:9000?mode=caller',b'passphrase=part1&part2_secret']",
+                "part1&part2_secret",
+            ),
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            assert!(secrets.inputs.contains(secret), "{secret}: {input}");
+            assert!(secrets.hits(secret));
+        }
+    }
+
+    #[test]
+    fn registers_access_control_stream_id_values() {
+        let input = "srt://host:9000?streamid=#!::u=alice,s=my_real_secret_123";
+        let mut url = Secrets::default();
+        url.url(input);
+        let mut scan = Secrets::default();
+        scan.scan(input);
+        for secrets in [url, scan] {
+            for secret in [
+                "#!::u=alice,s=my_real_secret_123",
+                "!::u=alice,s=my_real_secret_123",
+                "my_real_secret_123",
+            ] {
+                assert!(secrets.inputs.contains(secret), "{secret}");
+            }
+            assert!(secrets.hits("rejected my_real_secret_123"));
+        }
+
+        let mut secrets = Secrets::default();
+        secrets.url("srt://host?streamid=#!::u=a+b,s=top%2Dsecret+x&passphrase=other_secret");
+        for secret in [
+            "#!::u=a+b,s=top%2Dsecret+x",
+            "#!::u=a b,s=top-secret x",
+            "top-secret x",
+            "other_secret",
+        ] {
+            assert!(secrets.inputs.contains(secret), "{secret}");
+        }
+    }
+
+    #[test]
+    fn scans_credentials_after_ambiguous_quotes() {
+        for (input, secret, url) in [
+            (
+                "e='srt://h?mode=caller',retrying,passphrase=top&private_tail",
+                "top&private_tail",
+                "srt://h?mode=caller",
+            ),
+            (
+                r#"dir="C:\Users\bob\" url=srt://host:9000?passphrase="my_real_secret_123""#,
+                "my_real_secret_123",
+                r#"srt://host:9000?passphrase="my_real_secret_123""#,
+            ),
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            assert!(secrets.inputs.contains(secret), "{secret}: {input}");
+            assert!(secrets.inputs.contains(url), "{url}: {input}");
+            assert!(secrets.hits(secret));
+        }
+    }
+
+    #[test]
+    fn scans_credentials_after_empty_detached_fields() {
+        for (input, secret) in [
+            (
+                "streamid: passphrase: my_real_secret_123",
+                "my_real_secret_123",
+            ),
+            ("passphrase= streamid= secret123", "secret123"),
+            ("streamid: Bearer my_real_secret_123", "my_real_secret_123"),
+        ] {
+            let mut secrets = Secrets::default();
+            secrets.scan(input);
+            assert!(secrets.inputs.contains(secret));
+        }
+    }
 
     #[test]
     fn quoted_and_punctuated_keys_have_token_boundaries() {

@@ -619,6 +619,7 @@ fn save_and_preflight_validate_the_right_profiles() {
             None,
             true,
             true,
+            true,
             &[VideoEncoderKind::X264],
         )
     };

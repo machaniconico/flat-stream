@@ -1,3 +1,4 @@
+import { srtCredentials, encodeQueryValue, normalizeEscapes as normalize } from "./srtUrl";
 import { STREAM_PLATFORMS, streamUrlBaseForStorage } from "./streamPlatforms";
 import { counter, measurement } from "./streamTelemetry";
 import {
@@ -34,7 +35,6 @@ const messages: Record<OutputErrorCode, string> = {
   stop_unconfirmed: "配信エンコーダーの停止を確認できませんでした。",
   output_error: "[REDACTED]",
 };
-const normalize = (s: string) => s.replace(/%[\da-f]{2}/gi, (v) => v.toUpperCase());
 function* decoded(value: string) {
   while (true) {
     yield value;
@@ -54,7 +54,7 @@ class Secrets {
     for (const raw of decoded(value)) {
       for (const s of new Set([raw, raw.trim()])) {
         if (!s) continue;
-        const encoded = encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16));
+        const encoded = encodeQueryValue(s);
         for (const form of [s, encoded]) {
           this.forms.add(normalize(form));
           this.forms.add(normalize(JSON.stringify(form).slice(1, -1)));
@@ -79,6 +79,7 @@ class Secrets {
       tail.forEach((v) => this.add(v));
     }
     for (const pair of query.split("&")) if (pair.includes("=")) this.add(pair.slice(pair.indexOf("=") + 1));
+    for (const value of srtCredentials(raw)) this.add(value);
     this.add(fragment);
   }
   text(value?: string | null) {

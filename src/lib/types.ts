@@ -641,6 +641,7 @@ export interface SystemCapabilities {
   whisperCliAvailable: boolean;
   ffmpegAvailable: boolean;
   ffprobeAvailable: boolean;
+  srtAvailable: boolean;
   recordingAvailable: boolean;
   streamingAvailable: boolean;
   videoSources: string[];

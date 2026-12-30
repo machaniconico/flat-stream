@@ -720,6 +720,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     whisperCliAvailable: false,
     ffmpegAvailable: false,
     ffprobeAvailable: false,
+    srtAvailable: false,
     recordingAvailable: true,
     streamingAvailable: true,
     videoSources: VIDEO_TARGETS.map((target) => target.sourceSpec),
