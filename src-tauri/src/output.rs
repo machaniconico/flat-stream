@@ -245,6 +245,8 @@ pub struct OutputStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemCapabilities {
+    #[serde(default)]
+    pub vst_host_available: bool,
     pub whip_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_removal: Option<BackgroundRemovalCapability>,
@@ -1851,6 +1853,7 @@ impl StudioEngine {
         let supported = output_available(ffmpeg_available, &available_encoders);
         let capture = lock(&self.scene).capture_status();
         SystemCapabilities {
+            vst_host_available: self.plugin_host_available(),
             whip_available: lock(&self.whip_factory).is_some(),
             background_removal: Some(BackgroundRemovalCapability {
                 backend: "builtin-heuristic".into(),
@@ -1900,6 +1903,7 @@ impl Drop for StudioEngine {
         let _ = self.stop_replay_buffer();
         let _ = self.stop_recording();
         let _ = self.stop_streaming();
+        self.shutdown_plugins();
     }
 }
 

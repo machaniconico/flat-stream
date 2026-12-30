@@ -13,6 +13,9 @@ import {
 } from "./types";
 import type { OutputConfig, OutputStatus, RendererStatus, SystemCapabilities } from "./types";
 
+import { redactUserProfilePaths } from "./profilePaths";
+export { redactUserProfilePaths };
+
 export interface DiagnosticBundleInput {
   mode: "desktop" | "browser";
   os: "linux" | "windows" | "macos" | "other" | "browser";
@@ -418,6 +421,7 @@ class Secrets {
   }
   hits(value: unknown): boolean {
     if (typeof value === "string") {
+      if (redactUserProfilePaths(value) !== value) return true;
       const text = normalize(value);
       for (const form of this.forms) if (text.includes(form)) return true;
     } else if (Array.isArray(value)) return value.some((v) => this.hits(v));
@@ -569,7 +573,7 @@ export function buildDiagnosticBundle(i: DiagnosticBundleInput): string {
       }),
     };
     const bytes = JSON.stringify(bundle);
-    if (secrets.hits(bytes) || secrets.hits(bundle)) throw new Error(EXPORT_FAILURE);
+    if (secrets.hits(bytes) || secrets.hits(bundle) || secrets.hits(JSON.parse(bytes))) throw new Error(EXPORT_FAILURE);
     return bytes;
   } catch {
     throw new Error(EXPORT_FAILURE);

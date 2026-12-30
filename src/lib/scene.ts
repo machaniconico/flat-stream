@@ -1,4 +1,5 @@
 // flat-core (model.rs / magic_move.rs / snap.rs) と engine.rs の add_overlays を写した純関数。
+import { normalizePluginChain } from "./audioPlugins";
 import type {
   AudioSourceConfig,
   CommentItem,
@@ -249,8 +250,11 @@ export function withLoudnessTarget(output: OutputConfig, target: number | null):
   return next;
 }
 
-export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
-  const { device_spec, ...rest } = source;
+export function sanitizeAudio(
+  source: Omit<AudioSourceConfig, "plugin_chain"> & { plugin_chain?: unknown },
+): AudioSourceConfig {
+  const { device_spec, plugin_chain, ...rest } = source;
+  const slots = normalizePluginChain(plugin_chain);
   rest.record_tracks = finiteOr(source.record_tracks ?? 1, 1) & 0x3f;
   for (const key of ["sync_offset_ms", "balance", "eq_low_db", "eq_mid_db", "eq_high_db"] as const) {
     const value = finiteOr(source[key] ?? 0, 0);
@@ -278,6 +282,7 @@ export function sanitizeAudio(source: AudioSourceConfig): AudioSourceConfig {
   return {
     ...rest,
     ...(spec ? { device_spec: spec } : {}),
+    ...(slots.length ? { plugin_chain: slots } : {}),
     gain_db: clamp(finiteOr(source.gain_db, 0), -96, 24),
     noise_gate_db: clamp(finiteOr(source.noise_gate_db, -50), -120, -1),
   };

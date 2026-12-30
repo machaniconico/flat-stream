@@ -8,6 +8,10 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
+    #[error("Audio plugin slot not found")]
+    SlotMissing,
+    #[error("Audio plugin host restart unavailable")]
+    RestartUnavailable,
     #[error("audio source not found: {0}")]
     SourceNotFound(String),
     #[error("duplicate audio source id: {0}")]
@@ -123,6 +127,7 @@ impl MixerSource {
 
 #[derive(Debug, Clone)]
 pub struct AudioMixer {
+    host: crate::vst_host::Host,
     sample_rate: u32,
     channels: u16,
     sources: Vec<MixerSource>,
@@ -139,12 +144,53 @@ impl AudioMixer {
         };
         let channels = if channels == 0 { 2 } else { channels.min(8) };
         Self {
+            host: crate::vst_host::Host::new(Default::default(), sample_rate, channels),
             sample_rate,
             channels,
             sources: Vec::new(),
             loudness: StreamLoudness::new(sample_rate),
             bus_meters: [Meter::new(); 3],
         }
+    }
+
+    pub fn with_plugin_host(
+        sample_rate: u32, channels: u16, options: crate::AudioPluginHostOptions,
+    ) -> Result<Self, AudioError> {
+        options.validate()?;
+        let mut mixer = Self::new(sample_rate, channels);
+        mixer.host = crate::vst_host::Host::new(options, mixer.sample_rate, mixer.channels);
+        Ok(mixer)
+    }
+
+    pub fn host_probe(&self) -> std::sync::Arc<crate::vst_host::HostProbe> {
+        self.host.probe.clone()
+    }
+
+    pub fn shutdown_plugins(&mut self) -> std::sync::Arc<crate::vst_host::HostProbe> {
+        self.host.shutdown();
+        self.host_probe()
+    }
+
+    pub fn audio_plugin_status(&self) -> crate::AudioPluginHostStatus {
+        self.host.status()
+    }
+
+    pub fn restart_audio_plugin_host(&self, source_id: &str, slot_id: &str)
+        -> Result<crate::AudioPluginHostStatus, AudioError> {
+        self.host.restart(source_id, slot_id)
+    }
+
+    pub fn reconcile_plugins(&mut self) {
+        self.host.reconcile(&self.sources);
+    }
+
+    pub fn adopt_plugin_host(&mut self, previous: &mut Self, preserve: bool) {
+        if preserve && self.sample_rate == previous.sample_rate && self.channels == previous.channels {
+            std::mem::swap(&mut self.host, &mut previous.host);
+        } else {
+            self.host.probe = previous.host_probe();
+        }
+        self.reconcile_plugins();
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -155,7 +201,14 @@ impl AudioMixer {
         self.channels
     }
 
-    pub fn add_source(&mut self, mut config: AudioSourceConfig) -> Result<(), AudioError> {
+    pub fn add_source(&mut self, config: AudioSourceConfig) -> Result<(), AudioError> {
+        self.stage_source(config)?;
+        self.reconcile_plugins();
+        Ok(())
+    }
+
+    /// Stage a configuration transaction before adopting the existing host.
+    pub fn stage_source(&mut self, mut config: AudioSourceConfig) -> Result<(), AudioError> {
         if config.id.trim().is_empty() {
             return Err(AudioError::InvalidSource(
                 "audio source id must not be empty".to_string(),
@@ -173,6 +226,7 @@ impl AudioMixer {
     pub fn remove_source(&mut self, id: &str) -> bool {
         let before = self.sources.len();
         self.sources.retain(|s| s.config.id != id);
+        self.reconcile_plugins();
         self.sources.len() != before
     }
 
@@ -260,6 +314,7 @@ impl AudioMixer {
         &mut self,
         id: &str,
         input: &[f32],
+        budget: &mut Option<std::time::Instant>,
     ) -> Result<(usize, Vec<f32>), AudioError> {
         let sample_rate = self.sample_rate;
         let (index, source) = self
@@ -309,13 +364,16 @@ impl AudioMixer {
                 pair[1] *= 1.0 + pan.min(0.0);
             }
         }
+        if !source.config.plugin_chain.is_empty() {
+            self.host.process(id, &mut processed, budget);
+        }
         source.meter.update(&processed);
         Ok((index, processed))
     }
 
     /// Processes one source through gain, DSP and mute. Bus routing is applied by `mix`.
     pub fn process_source(&mut self, id: &str, input: &[f32]) -> Result<Vec<f32>, AudioError> {
-        self.process_source_internal(id, input)
+        self.process_source_internal(id, input, &mut None)
             .map(|(_, samples)| samples)
     }
 
@@ -355,8 +413,9 @@ impl AudioMixer {
         } else {
             Vec::new()
         };
+        let mut budget = None;
         for &(id, samples) in inputs {
-            let (index, processed) = self.process_source_internal(id, samples)?;
+            let (index, processed) = self.process_source_internal(id, samples, &mut budget)?;
             let config = &self.sources[index].config;
             if ducking && !config.muted && config.kind == AudioSourceKind::Microphone {
                 for (peak, frame) in peaks.iter_mut().zip(processed.chunks(channels)) {

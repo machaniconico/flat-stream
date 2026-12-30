@@ -72,8 +72,11 @@ fn system_capabilities_reports_native_capture_additively() {
     top.insert("nativeCapture".to_string());
     top.insert("nativeAudio".to_string());
     top.insert("backgroundRemoval".to_string());
-    assert_eq!(keys_of(&value), top);
     assert_eq!(top.len(), 17);
+    top.insert("vstHostAvailable".to_string());
+    assert_eq!(top.len(), 18);
+    assert!(value["vstHostAvailable"].is_boolean());
+    assert_eq!(keys_of(&value), top);
 
     assert_eq!(keys_of(&value["capture"]), expected(&CAPTURE_KEYS));
     assert_eq!(

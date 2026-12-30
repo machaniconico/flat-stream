@@ -28,3 +28,6 @@ pub use dsp::{
 pub use mixer::{silence_meter, AudioBus, AudioError, AudioMixer, BusOutputs, MixerSource};
 pub mod soundboard;
 pub use soundboard::SoundboardPlayer;
+pub mod vst_host;
+pub use vst_host::{AudioPluginHostOptions, AudioPluginHostStatus, AudioPluginSlotStatus,
+    AudioPluginSlotState, AudioPluginFailure, AudioPluginRecovery};

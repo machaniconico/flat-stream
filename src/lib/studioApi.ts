@@ -10,6 +10,7 @@ import type {
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
+  AudioPluginHostStatus,
   AudioSourceConfig,
   OAuthClientRequest, OAuthProvider, OAuthStatus, OAuthStreamKey,
   ChatConnectConfig,
@@ -137,6 +138,8 @@ export interface StudioApi {
   getPreviewSurfaceStats?(): Promise<PreviewSurfaceStats>;
   renderPreviewFrame(vertical: boolean, program?: boolean): Promise<PreviewFrame>;
   renderPreviewRaw?(vertical: boolean, program?: boolean): Promise<ArrayBuffer>;
+  getAudioPluginStatus(): Promise<AudioPluginHostStatus>;
+  restartAudioPluginHost(sourceId: string, slotId: string): Promise<AudioPluginHostStatus>;
   getAudioState(): Promise<AudioSourceConfig[]>;
   setLoudnessTarget(target: number | null): Promise<void>;
   updateAudioSource(source: AudioSourceConfig): Promise<AudioSourceConfig>;
@@ -324,6 +327,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     retryStreamReconnect: (targetId) => invoke("retry_stream_reconnect", { targetId: targetId ?? null }),
     exportDiagnosticBundle: () => invoke("export_diagnostic_bundle"),
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
+    getAudioPluginStatus: () => invoke("get_audio_plugin_status"),
+    restartAudioPluginHost: (sourceId, slotId) => invoke("restart_audio_plugin_host", { sourceId, slotId }),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
     runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),
     getOauthStatus: () => invoke("get_oauth_status"),

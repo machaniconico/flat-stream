@@ -1,13 +1,55 @@
+import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
 import { Volume2, VolumeX } from "lucide-react";
 import { formatDb } from "../lib/format";
 import { clamp } from "../lib/scene";
-import type { AudioSourceConfig } from "../lib/types";
+import type { AudioSourceConfig, AudioPluginSlot, AudioPluginSlotStatus } from "../lib/types";
 import { useStudio } from "../store/studio";
 import { Meter } from "./AudioMatrix";
 
 const openAudio = () => useStudio.getState().setTab("audio");
 
+function PluginFault({ source, slot, status, mute }: {
+  source: AudioSourceConfig;
+  slot: AudioPluginSlot;
+  status: AudioPluginSlotStatus;
+  mute: RefObject<HTMLButtonElement | null>;
+}) {
+  const pending = useStudio((s) => s.pluginPending);
+  const error = useStudio((s) => s.pluginError);
+  const control = useRef<HTMLButtonElement>(null);
+  const unavailable = !!pending || !status.canRestart;
+  const repeated = source.plugin_chain?.some((s) => s.id !== slot.id && s.name === slot.name);
+  const suffix = repeated ? ` (${slot.id})` : "";
+  useLayoutEffect(() => {
+    const button = control.current;
+    return () => {
+      if (button === document.activeElement) mute.current?.focus();
+    };
+  }, [mute]);
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-1 py-1 text-xs">
+      <span className="min-w-0 font-medium [overflow-wrap:anywhere]">{slot.name}</span>
+      <span className="text-warn">プラグイン応答停止（バイパス中）</span>
+      <button
+        ref={control}
+        type="button"
+        className="btn shrink-0 aria-disabled:cursor-not-allowed aria-disabled:text-faint"
+        aria-label={`${source.name} / ${slot.name}${suffix} のプラグインホストを再起動`}
+        aria-disabled={unavailable}
+        onClick={() => {
+          if (!unavailable) void useStudio.getState().restartPlugin(source.id, slot.id);
+        }}
+      >再起動</button>
+      {error?.sourceId === source.id && error.slotId === slot.id && (
+        <span className="text-warn">プラグインホストを再起動できませんでした</span>
+      )}
+    </div>
+  );
+}
+
 function MixerChannel({ source }: { source: AudioSourceConfig }) {
+  const mute = useRef<HTMLButtonElement>(null);
+  const plugins = useStudio((s) => s.pluginStatus);
   const reading = useStudio((s) => s.meters?.sources[source.id]);
   const { patchAudio } = useStudio.getState();
   const label = `ミキサー: ${source.name}`;
@@ -20,6 +62,7 @@ function MixerChannel({ source }: { source: AudioSourceConfig }) {
     <li className="flex items-center gap-2 border-b border-line px-3 py-1 last:border-b-0">
       <button
         type="button"
+        ref={mute}
         className="btn btn-quiet btn-icon"
         aria-label={`${label} をミュート`}
         aria-pressed={source.muted}
@@ -56,12 +99,22 @@ function MixerChannel({ source }: { source: AudioSourceConfig }) {
           />
           <span className="num w-14 flex-none text-right text-[11px]">{gain}</span>
         </div>
+        {source.plugin_chain?.length ? (
+          <div aria-live="polite">
+            {source.plugin_chain.map((slot) => {
+              const row = plugins?.slots.find((s) => s.sourceId === source.id && s.slotId === slot.id);
+              if (!slot.enabled || !row || (row.state !== "bypassed_timeout" && row.state !== "bypassed_crashed")) return null;
+              return <PluginFault key={slot.id} source={source} slot={slot} status={row} mute={mute} />;
+            })}
+          </div>
+        ) : null}
       </div>
     </li>
   );
 }
 
 export function AudioDock() {
+  useEffect(() => useStudio.getState().watchPlugins(), []);
   const sources = useStudio((s) => s.project.audio_sources);
   const audioActive = useStudio((s) => s.tab === "audio");
 

@@ -265,6 +265,18 @@ pub fn set_loudness_target(studio: Studio<'_>, target: Option<f32>) {
 }
 
 #[tauri::command]
+pub fn get_audio_plugin_status(studio: Studio<'_>) -> flat_audio::AudioPluginHostStatus {
+    studio.get_audio_plugin_status()
+}
+
+#[tauri::command]
+pub fn restart_audio_plugin_host(
+    studio: Studio<'_>, source_id: String, slot_id: String,
+) -> StudioResult<flat_audio::AudioPluginHostStatus> {
+    studio.restart_audio_plugin_host(&source_id, &slot_id)
+}
+
+#[tauri::command]
 pub fn update_audio_source(
     studio: Studio<'_>,
     source: AudioSourceConfig,

@@ -440,7 +440,37 @@ impl StudioEngine {
         Self::with_capture_devices(CaptureDevices::detect())
     }
 
+    pub fn new_with_audio_plugin_host_options(
+        options: flat_audio::AudioPluginHostOptions,
+    ) -> StudioResult<Self> {
+        let mixer = AudioMixer::with_plugin_host(48_000, 2, options).map_err(err)?;
+        Ok(Self::with_mixer(CaptureDevices::detect(), mixer))
+    }
+
+    pub(crate) fn shutdown_plugins(&self) {
+        let probe = lock(&self.scene).mixer.shutdown_plugins();
+        probe.wait_for_shutdown();
+    }
+
+    pub(crate) fn plugin_host_available(&self) -> bool {
+        let probe = lock(&self.scene).mixer.host_probe();
+        probe.available()
+    }
+
+    pub fn get_audio_plugin_status(&self) -> flat_audio::AudioPluginHostStatus {
+        lock(&self.scene).mixer.audio_plugin_status()
+    }
+
+    pub fn restart_audio_plugin_host(&self, source_id: &str, slot_id: &str)
+        -> StudioResult<flat_audio::AudioPluginHostStatus> {
+        lock(&self.scene).mixer.restart_audio_plugin_host(source_id, slot_id).map_err(err)
+    }
+
     fn with_capture_devices(capture_devices: CaptureDevices) -> Self {
+        Self::with_mixer(capture_devices, AudioMixer::new(48_000, 2))
+    }
+
+    fn with_mixer(capture_devices: CaptureDevices, mixer: AudioMixer) -> Self {
         let mut scene = StudioState {
             obs: Default::default(),
             os_evaluator: Default::default(),
@@ -467,7 +497,7 @@ impl StudioEngine {
             project_epoch: 0,
             guests: HashMap::new(),
             guest_mix: HashMap::new(),
-            mixer: AudioMixer::new(48_000, 2),
+            mixer,
             audio_sources: HashMap::new(),
             active_topic: None,
             subtitle_overlay: true,
@@ -931,6 +961,7 @@ impl StudioEngine {
         if source.muted || rebind {
             mixer_source.reset_processing();
         }
+        scene.mixer.reconcile_plugins();
         if rebind {
             let input = scene.audio_input(&source);
             scene.audio_sources.insert(id.clone(), input);
@@ -1461,7 +1492,7 @@ impl StudioState {
         mixer.set_loudness_target(output.loudness_target_lufs);
         let mut inputs = HashMap::new();
         for source in sources {
-            mixer.add_source(source.clone()).map_err(err)?;
+            mixer.stage_source(source.clone()).map_err(err)?;
             inputs.insert(
                 source.id.clone(),
                 AudioInput::new(&self.capture_devices, source, mixer.sample_rate(), mixer.channels()),
@@ -1474,6 +1505,7 @@ impl StudioState {
             tap.reset();
         }
         self.soundboard = Default::default();
+        mixer.adopt_plugin_host(&mut self.mixer, preserve_guests);
         self.mixer = mixer;
         self.audio_sources = inputs;
         Ok(())

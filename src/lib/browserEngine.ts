@@ -705,6 +705,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     });
 
   const capabilities = (): SystemCapabilities => ({
+    vstHostAvailable: false,
     whipAvailable: false,
     backgroundRemoval: { backend: "builtin-heuristic", model: false },
     availableEncoders: ["x264"],
@@ -1318,6 +1319,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       renderer.fallbackReason = preference === "software" ? null : demoFallback;
       return { ...renderer };
     }),
+    getAudioPluginStatus: async () => ({ available: false, slots: [] }),
+    restartAudioPluginHost: async () => { throw new Error("Audio plugin host unavailable"); },
     getSystemCapabilities: () => call(capabilities),
     runPreflightCheck: (streamUrl) =>
       call<PreflightReport>(() => {

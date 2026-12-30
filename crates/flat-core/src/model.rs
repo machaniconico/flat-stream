@@ -1345,6 +1345,100 @@ impl BusRouting {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioPluginFormat {
+    Vst3,
+    Clap,
+    Vst2,
+}
+
+impl AudioPluginFormat {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "vst3" => Some(Self::Vst3),
+            "clap" => Some(Self::Clap),
+            "vst2" => Some(Self::Vst2),
+            _ => None,
+        }
+    }
+}
+
+// Derived unit enums also accept objects such as {"vst3":null}.
+impl<'de> Deserialize<'de> for AudioPluginFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?)
+            .ok_or_else(|| serde::de::Error::custom("invalid audio plugin format"))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioPluginSlot {
+    pub id: String,
+    pub plugin_id: String,
+    pub name: String,
+    pub format: AudioPluginFormat,
+    #[serde(default = "default_plugin_true")]
+    pub enabled: bool,
+    #[serde(default = "default_plugin_true")]
+    pub bypass_on_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_b64: Option<String>,
+}
+
+fn default_plugin_true() -> bool {
+    true
+}
+
+fn deserialize_plugin_chain<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<AudioPluginSlot>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let mut slots = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| {
+            Some(AudioPluginSlot {
+                id: v["id"].as_str()?.into(),
+                plugin_id: v["plugin_id"].as_str()?.into(),
+                name: v["name"].as_str().unwrap_or_default().into(),
+                format: AudioPluginFormat::parse(v["format"].as_str()?)?,
+                enabled: v["enabled"].as_bool().unwrap_or(true),
+                bypass_on_error: v["bypass_on_error"].as_bool().unwrap_or(true),
+                state_b64: v["state_b64"].as_str().map(str::to_owned),
+            })
+        })
+        .collect();
+    sanitize_plugins(&mut slots);
+    Ok(slots)
+}
+
+fn sanitize_plugins(slots: &mut Vec<AudioPluginSlot>) {
+    use crate::audio_plugin_protocol::{valid_id, valid_state};
+    let mut seen = std::collections::HashSet::new();
+    slots.retain_mut(|s| {
+        if seen.len() == 8
+            || !valid_id(&s.id, 64)
+            || !valid_id(&s.plugin_id, 128)
+            || !seen.insert(s.id.clone())
+        {
+            return false;
+        }
+        let name = s.name.trim_matches(' ');
+        s.name = if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+            s.plugin_id.clone()
+        } else {
+            name.to_owned()
+        };
+        s.state_b64 = s
+            .state_b64
+            .take()
+            .filter(|v| !v.is_empty() && valid_state(v));
+        true
+    });
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AudioSourceConfig {
     #[serde(
@@ -1408,6 +1502,8 @@ pub struct AudioSourceConfig {
     pub invert_polarity: bool,
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub pre_gain_db: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_plugin_chain")]
+    pub plugin_chain: Vec<AudioPluginSlot>,
 }
 
 fn default_expander_threshold() -> f32 {
@@ -1518,6 +1614,7 @@ impl Default for AudioSourceConfig {
             high_pass_hz: 0.0,
             invert_polarity: false,
             pre_gain_db: 0.0,
+            plugin_chain: Vec::new(),
         }
     }
 }
@@ -1532,6 +1629,7 @@ impl AudioSourceConfig {
     }
 
     pub fn sanitize(&mut self) {
+        sanitize_plugins(&mut self.plugin_chain);
         self.record_tracks &= 0x3f;
         self.device_spec = self.device_spec.take().and_then(|mut spec| {
             let original_len = spec.len();
@@ -2612,7 +2710,40 @@ impl Project {
     }
 
     pub fn to_json(&self) -> Result<String, CoreError> {
-        Ok(serde_json::to_string_pretty(self)?)
+        if self.audio_sources.iter().all(|s| s.plugin_chain.is_empty()) {
+            return Ok(serde_json::to_string_pretty(self)?);
+        }
+        let mut project = self.clone();
+        for source in &mut project.audio_sources {
+            sanitize_plugins(&mut source.plugin_chain);
+        }
+        let pretty = serde_json::to_string_pretty(&project)?;
+        if project.audio_sources.iter().all(|s| s.plugin_chain.is_empty()) {
+            return Ok(pretty);
+        }
+        // Distinguish the ordered slot records from the surrounding project
+        // fields without changing field order or rewriting string contents.
+        let mut out = String::with_capacity(pretty.len());
+        let mut in_chain = false;
+        for line in pretty.split_inclusive('\n') {
+            let key = line.trim_start();
+            if !in_chain && key.starts_with('"') {
+                if let Some((name, value)) = line.split_once("\": ")
+                    .filter(|(key, _)| !key.contains('\\'))
+                {
+                    out.push_str(name);
+                    out.push_str("\" : ");
+                    out.push_str(value);
+                    in_chain = key.starts_with("\"plugin_chain\": [");
+                    continue;
+                }
+            }
+            if key.starts_with(']') {
+                in_chain = false;
+            }
+            out.push_str(line);
+        }
+        Ok(out)
     }
 
     pub fn from_json(json: &str) -> Result<Self, CoreError> {
@@ -2714,4 +2845,23 @@ fn widget_clock_boundaries() {
     assert_eq!(format_widget_clock(Stopwatch, 1, false, Some(0), 61000, 90000), "01:01");
     assert_eq!(format_widget_clock(Stopwatch, 1, true, Some(2000), 1000, 0), "00:01");
     assert_eq!(format_widget_clock(Stopwatch, 1, true, Some(0), 1000, 3600000), "01:00:01");
+}
+
+#[test]
+fn project_discards_object_plugin_format() {
+    let mut project = Project::default();
+    project
+        .audio_sources
+        .push(AudioSourceConfig::new("mic", "Mic"));
+    let mut value = serde_json::to_value(project).unwrap();
+    value["audio_sources"][0]["plugin_chain"] = serde_json::json!([
+        {"id":"bad", "plugin_id":"mock.gain", "name":"Gain", "format":{"vst3":null}},
+        {"id":"good", "plugin_id":"mock.gain", "format":"vst3"}
+    ]);
+    let loaded = Project::from_json(&value.to_string()).unwrap();
+    let chain = &loaded.audio_sources[0].plugin_chain;
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].id, "good");
+    let bad = &value["audio_sources"][0]["plugin_chain"][0];
+    assert!(serde_json::from_value::<AudioPluginSlot>(bad.clone()).is_err());
 }

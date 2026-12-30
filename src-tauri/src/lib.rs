@@ -207,6 +207,8 @@ pub fn run() {
             commands::retry_stream_reconnect,
             commands::export_diagnostic_bundle,
             commands::get_system_capabilities,
+            commands::get_audio_plugin_status,
+            commands::restart_audio_plugin_host,
             commands::diagnose_and_optimize_output,
             commands::run_preflight_check,
         ])
@@ -230,6 +232,7 @@ pub fn run() {
                         eprintln!("Failed to finalize studio output: {error}");
                     }
                 }
+                studio.shutdown_plugins();
             }
         });
 }

@@ -156,7 +156,42 @@ export type DspPreset = "off" | "talk" | "game" | "music";
 export type BusName = "monitor" | "stream" | "record";
 export type BusRouting = Record<BusName, boolean>;
 
+export type AudioPluginFormat = "vst3" | "clap" | "vst2";
+
+export interface AudioPluginSlot {
+  id: string;
+  plugin_id: string;
+  name: string;
+  format: AudioPluginFormat;
+  enabled: boolean;
+  bypass_on_error: boolean;
+  state_b64?: string;
+}
+
+export type AudioPluginSlotState =
+  "disabled" | "unavailable" | "starting" | "active" |
+  "bypassed_timeout" | "bypassed_crashed";
+export type AudioPluginFailure =
+  "host_unavailable" | "plugin_unavailable" | "capacity" | "timeout" |
+  "crashed" | "protocol" | "ring" | "non_finite_output";
+export type AudioPluginRecovery = "idle" | "scheduled" | "starting" | "cooldown" | "exhausted";
+export interface AudioPluginSlotStatus {
+  sourceId: string;
+  slotId: string;
+  state: AudioPluginSlotState;
+  failure: AudioPluginFailure | null;
+  recovery: AudioPluginRecovery;
+  autoRestartAttempts: number;
+  retryInMs: number | null;
+  canRestart: boolean;
+}
+export interface AudioPluginHostStatus {
+  available: boolean;
+  slots: AudioPluginSlotStatus[];
+}
+
 export interface AudioSourceConfig {
+  plugin_chain?: AudioPluginSlot[];
   record_tracks?: number;
   id: string;
   name: string;
@@ -637,6 +672,7 @@ export interface NativeAudioCapability {
 }
 
 export interface SystemCapabilities {
+  vstHostAvailable?: boolean;
   whipAvailable?: boolean;
   backgroundRemoval?: { backend: string; model: boolean };
   availableEncoders: VideoEncoderKind[];

@@ -571,6 +571,7 @@ export function parseProject(json: string): Project {
       const where = `audio_sources[${i}]`;
       const buses = s.buses === undefined ? {} : object(s.buses, `${where}.buses`);
       return sanitizeAudio({
+        plugin_chain: s.plugin_chain,
         record_tracks: num(s.record_tracks ?? 1, `${where}.record_tracks`),
         id: str(s.id, `${where}.id`),
         name: str(s.name, `${where}.name`),

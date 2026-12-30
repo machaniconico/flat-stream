@@ -111,7 +111,7 @@ impl StudioState {
             .copied()
             .unwrap_or_default()
             .apply(&mut config);
-        mixer.add_source(config).map_err(err)?;
+        mixer.stage_source(config).map_err(err)?;
         Ok(source)
     }
 

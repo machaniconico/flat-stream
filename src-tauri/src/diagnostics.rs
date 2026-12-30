@@ -401,6 +401,7 @@ impl Secrets {
         }
     }
     fn hits(&self, s: &str) -> bool {
+        if redact_diagnostic_user_paths(s) != s { return true; }
         let text = normalized(s);
         self.forms.iter().any(|key| text.contains(key))
     }
@@ -528,13 +529,17 @@ fn unquote(raw: &str) -> String {
     }
     plain
 }
+pub fn redact_diagnostic_user_paths(text: &str) -> String {
+    flat_core::redact_user_profile_paths(text)
+}
+
 pub(crate) fn safe_display(msg: &str, secrets: &[String]) -> Option<String> {
     let mut set = Secrets::default();
     for s in secrets {
         set.url(s);
         set.text(s);
     }
-    set.display(msg)
+    set.display(&redact_diagnostic_user_paths(msg))
 }
 pub(crate) fn safe_error(raw: &str, code: OutputErrorCode, secrets: &[String]) -> Option<String> {
     let mut set = Secrets::default();
@@ -892,7 +897,8 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
     })
     .map_err(|_| FAIL)?;
     let bytes = serde_json::to_string(&bundle).map_err(|_| FAIL)?;
-    if !valid_numbers(&bundle) || set.hits(&bytes) || set.collision(&bundle) {
+    let decoded: Value = serde_json::from_slice(bytes.as_bytes()).map_err(|_| FAIL)?;
+    if !valid_numbers(&bundle) || set.hits(&bytes) || set.collision(&bundle) || set.collision(&decoded) {
         return Err(FAIL.into());
     }
     Ok(bytes)

@@ -1,4 +1,5 @@
 import { isCurrentStreamOutput, resetStreamTelemetry, sampleStreamOutput, type StreamTelemetryState, type StreamOutputCursor } from "../lib/streamTelemetry";
+import { samePluginChains } from "../lib/audioPlugins";
 import { textureName } from "../lib/localSettings";
 import { definition, streamError } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
@@ -33,6 +34,7 @@ import type {
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
+  AudioPluginHostStatus,
   AudioSourceConfig,
   AudioSourceKind,
   ChatConnectConfig,
@@ -127,6 +129,11 @@ export interface StudioState {
   textureShareCapability: TextureShareCapability | null;
   cameraCapability: VirtualCameraCapability | null;
   meters: AudioMeters | null;
+  pluginStatus: AudioPluginHostStatus | null;
+  pluginPending: { sourceId: string; slotId: string } | null;
+  pluginError: { sourceId: string; slotId: string } | null;
+  watchPlugins(): () => void;
+  restartPlugin(sourceId: string, slotId: string): Promise<void>;
   tab: SidebarTab;
   toasts: Toast[];
   osMonitorStatus: OsMonitorStatus | null;
@@ -341,6 +348,9 @@ const initialData = () => ({
   textureShareCapability: null,
   cameraCapability: null,
   meters: null,
+  pluginStatus: null,
+  pluginPending: null,
+  pluginError: null,
   tab: "inspector" as SidebarTab,
   toasts: [] as Toast[],
   osMonitorStatus: null,
@@ -451,6 +461,92 @@ export const needsLivePolling = (
 
 export const useStudio = create<StudioState>()((set, get) => {
   const api = () => get().api;
+  // The dock owns the subscription. A restart invalidates any outstanding
+  // read, but the next read waits for both that call and the new timer.
+  let pluginTimer: ReturnType<typeof setTimeout> | undefined;
+  let pluginGeneration = 0;
+  let polling = false;
+  let due = false;
+  let mounted = 0;
+  let pluginApi: StudioApi | undefined;
+  let pluginEpoch = -1;
+  let pluginSources: AudioSourceConfig[] = [];
+
+  function schedulePlugins(delay: number) {
+    clearTimeout(pluginTimer);
+    due = false;
+    pluginTimer = setTimeout(() => { due = true; void pollPlugins(); }, delay);
+  }
+
+  async function pollPlugins() {
+    if (!due || polling || !pluginApi || get().pluginPending) return;
+    const engine = pluginApi;
+    const generation = pluginGeneration;
+    polling = true;
+    due = false;
+    try {
+      const pluginStatus = await engine.getAudioPluginStatus();
+      if (generation === pluginGeneration && engine === api() && pluginEpoch === projectEpoch) {
+        set({ pluginStatus });
+      }
+    } catch {
+      // Older desktop versions may lack the command. Keep the current snapshot.
+    } finally {
+      polling = false;
+      if (generation === pluginGeneration) schedulePlugins(250);
+      else if (due) void pollPlugins();
+    }
+  }
+
+  function syncPlugins() {
+    const { project, status, api: engine } = get();
+    const sources = project.audio_sources;
+    const backend = mounted && status === "ready" && engine.backend === "tauri" ? engine : undefined;
+    if (pluginApi === backend && pluginEpoch === projectEpoch && pluginSources === sources) return;
+    const previous = pluginSources;
+    pluginSources = sources;
+    if (pluginApi === backend && pluginEpoch === projectEpoch && samePluginChains(sources, previous)) return;
+    pluginGeneration++;
+    pluginApi = backend;
+    pluginEpoch = projectEpoch;
+    clearTimeout(pluginTimer);
+    due = !!backend && sources.some((s) => s.plugin_chain?.length);
+    set({ pluginStatus: null, pluginPending: null, pluginError: null });
+    if (due) void pollPlugins();
+  }
+
+  function watchPlugins() {
+    mounted++;
+    const unsubscribe = useStudio.subscribe(syncPlugins);
+    syncPlugins();
+    return () => {
+      unsubscribe();
+      mounted--;
+      syncPlugins();
+    };
+  }
+
+  async function restartPlugin(sourceId: string, slotId: string) {
+    const { pluginStatus, pluginPending } = get();
+    const row = pluginStatus?.slots.find((s) => s.sourceId === sourceId && s.slotId === slotId);
+    if (!pluginApi || pluginPending || !row?.canRestart) return;
+    const engine = pluginApi;
+    const generation = ++pluginGeneration;
+    const current = () => generation === pluginGeneration && engine === api() && pluginEpoch === projectEpoch;
+    clearTimeout(pluginTimer);
+    due = false;
+    const target = { sourceId, slotId };
+    set({ pluginPending: target, pluginError: null });
+    try {
+      const status = await engine.restartAudioPluginHost(sourceId, slotId);
+      if (current()) set({ pluginStatus: status, pluginPending: null });
+    } catch {
+      if (current()) set({ pluginError: target, pluginPending: null });
+    } finally {
+      if (current()) schedulePlugins(250);
+    }
+  }
+
   async function startSingle(url: string, config: Partial<OutputConfig>, whip: boolean, bearerToken?: string) {
     if (get().pending.streaming) return "配信処理中です";
     beginStreamAction();
@@ -1232,6 +1328,8 @@ export const useStudio = create<StudioState>()((set, get) => {
   return {
     api: createStudioApi({ clip: browserClipSink }),
     ...initialData(),
+    watchPlugins,
+    restartPlugin,
 
     async checkForUpdates() {
       const { checkForUpdates } = api();

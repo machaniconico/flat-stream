@@ -1,4 +1,6 @@
 use crate::PrivacyGuardConfig;
+mod profile;
+pub use profile::redact_user_profile_paths;
 
 pub fn should_mask_window_title(title: &str, cfg: &PrivacyGuardConfig) -> bool {
     if !cfg.enabled {
@@ -499,7 +501,7 @@ fn mask(text: &str, urls: Vec<std::ops::Range<usize>>) -> String {
 
 /// Mask common API keys, bearer credentials and RTMP stream keys in diagnostic text.
 pub fn redact_sensitive_text(text: &str) -> String {
-    mask(&mask_whip(text), Vec::new())
+    redact_user_profile_paths(&mask(&mask_whip(text), Vec::new()))
 }
 
 /// Remove credentials before applying the general diagnostic filters.
@@ -1755,8 +1757,8 @@ mod tests {
         for (input, sensitive, stream) in [
             (
                 r#"dir="C:\Users\bob\" url=srt://host:9000?passphrase="my_real_secret_123""#,
-                r#"dir="C:\Users\bob\" url=srt://host:9000?passphrase="[REDACTED]""#,
-                r#"dir="C:\Users\bob\" url=srt://host:9000 ***"#,
+                r#"dir="C:\Users\[REDACTED]\" url=srt://host:9000?passphrase="[REDACTED]""#,
+                r#"dir="C:\Users\[REDACTED]\" url=srt://host:9000 ***"#,
             ),
             (
                 r#"dir="C:\a\", tmp="C:\b\",url=srt://host:9000?passphrase="my_real_secret_123""#,
