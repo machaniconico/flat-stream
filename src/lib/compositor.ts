@@ -1,5 +1,6 @@
 // Canvas 2D コンポジタ。座標変換とレイヤー順は flat-render に合わせる。
 import {
+  beforeStingerCut,
   formatWidgetClock,
   canvasMapping,
   clamp,
@@ -780,6 +781,33 @@ function paintEffect(
   return true;
 }
 
+const stingerImages = new Map<string, { image?: HTMLImageElement }>();
+
+function stingerImage(path: string) {
+  let src: string;
+  if (/^data:image\/(png|webp);base64,/i.test(path)) {
+    src = path;
+  } else {
+    if (!path.startsWith("./") && !/^https?:\/\//i.test(path)) return;
+    try {
+      const url = new URL(path, document.baseURI);
+      if (url.origin !== window.location.origin || !/\.(png|webp)$/i.test(url.pathname)) return;
+      src = url.href;
+    } catch { return; }
+  }
+  const cached = stingerImages.get(src);
+  if (cached) return cached.image;
+  if (stingerImages.size >= 64) stingerImages.delete(stingerImages.keys().next().value!);
+  // Keep pending and failed entries cached. Eviction also invalidates late loads.
+  const entry: { image?: HTMLImageElement } = {};
+  stingerImages.set(src, entry);
+  const image = new Image();
+  image.onload = () => {
+    if (image.naturalWidth && image.naturalHeight) entry.image = image;
+  };
+  image.src = src;
+}
+
 function paintProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
   const { blend, slide, project, vertical } = input;
   const { kind, fade_color, duration_ms } = slide.transition;
@@ -793,6 +821,22 @@ function paintProgram(ctx: CanvasRenderingContext2D, input: ComposeInput) {
       ctx.clearRect(0, 0, width, height);
       paintScene(ctx, { ...input, slide: scene });
     };
+    if (kind === "stinger") {
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = "source-over";
+      if (!duration_ms || progress >= 1) return endpoint(slide);
+      if (!(progress >= 0)) return endpoint(from);
+      endpoint(beforeStingerCut(slide.transition, progress) ? from : slide);
+      const image = stingerImage(slide.transition.stinger?.path ?? "");
+      if (!image) return;
+      const scale = Math.max(width / image.naturalWidth, height / image.naturalHeight);
+      const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      ctx.clip();
+      ctx.drawImage(image, (width - w) / 2, (height - h) / 2, w, h);
+      return;
+    }
     if (duration_ms === 0 || progress >= 1) return endpoint(slide);
     if (!(progress > 0)) return endpoint(from);
     if (kind === "fade_to_color") {

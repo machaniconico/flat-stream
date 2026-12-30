@@ -18,6 +18,13 @@ pub struct Voice {
     routing: BusRouting,
 }
 
+impl Voice {
+    /// Transient cues can be quieter than the persisted pad floor.
+    pub fn set_linear_gain(&mut self, gain: f32) {
+        self.gain = gain;
+    }
+}
+
 impl SoundboardPlayer {
     pub fn new() -> Self {
         Self::default()

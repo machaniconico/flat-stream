@@ -39,7 +39,7 @@ fn transition_and_codec_json() {
     ] {
         let timing: MagicMoveTransition =
             serde_json::from_value(json!({"kind":kind,"fade_color":[1,2,255]})).unwrap();
-        let encoded = serde_json::to_value(timing).unwrap();
+        let encoded = serde_json::to_value(&timing).unwrap();
         assert_eq!(
             encoded
                 .get("kind")

@@ -238,7 +238,7 @@ pub fn interpolate_slides(from: &Slide, to: &Slide, t: f32) -> Slide {
         name: to.name.clone(),
         background: to.background.clone(),
         layers,
-        transition: to.transition,
+        transition: to.transition.clone(),
     }
 }
 
@@ -302,6 +302,6 @@ pub fn interpolate_with_transition(
 ) -> Slide {
     let mut target = to.clone();
     target.transition = transition;
-    let raw = if transition.is_instant() { 1.0 } else { t };
+    let raw = if target.transition.is_instant() { 1.0 } else { t };
     interpolate_slides(from, &target, raw)
 }

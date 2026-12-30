@@ -2,7 +2,7 @@ import { sanitizeTargets } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
-import { defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
+import { normalizeTransition, defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
 import { SUBTITLE_STYLES, MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
@@ -252,6 +252,7 @@ function parseLayer(raw: Json, where: string) {
 function parseSlide(raw: Json, index: number): Slide {
   const where = `slides[${index}]`;
   const transition = raw.transition === undefined ? {} : object(raw.transition, `${where}.transition`);
+  const stinger = transition.stinger == null ? null : object(transition.stinger, `${where}.transition.stinger`);
   const color = transition.fade_color;
   if (color != null && (!Array.isArray(color) || color.length !== 3)) {
     return fail(`${where}.transition.fade_color must be an RGB triple`);
@@ -265,7 +266,13 @@ function parseSlide(raw: Json, index: number): Slide {
     name: str(raw.name, `${where}.name`),
     background: str(raw.background, `${where}.background`, "#101014"),
     layers,
-    transition: {
+    transition: normalizeTransition({
+      ...(stinger && { stinger: {
+        path: str(stinger.path, `${where}.stinger.path`),
+        cut_point_ms: integer(stinger.cut_point_ms, `${where}.stinger.cut_point_ms`),
+        audio_enabled: bool(stinger.audio_enabled, `${where}.stinger.audio_enabled`),
+        audio_volume: num(stinger.audio_volume, `${where}.stinger.audio_volume`),
+      } }),
       ...(transition.kind !== undefined && { kind: oneOf(transition.kind, TRANSITION_KINDS, `${where}.transition.kind`) }),
       ...(color != null && { fade_color: color.map((c) =>
         integer(c, `${where}.transition.fade_color`, undefined, 255)) as [number, number, number] }),
@@ -276,7 +283,7 @@ function parseSlide(raw: Json, index: number): Slide {
         `${where}.easing`,
         "ease_in_out",
       ),
-    },
+    }),
   };
 }
 
@@ -430,6 +437,7 @@ export function parseDirector(raw: Json): DirectorConfig {
 export function serializeProject(project: Project): string {
   const { stream_targets, ...rest } = project;
   if (rest.subtitle_style === "classic") delete rest.subtitle_style;
+  rest.slides = project.slides.map(slide => ({ ...slide, transition: normalizeTransition(slide.transition) }));
   rest.audio_sources = project.audio_sources.map(sanitizeAudio);
   rest.output = sparseQuality(project.output);
   if (!rest.output.auto_remux_mp4) delete rest.output.auto_remux_mp4;

@@ -165,7 +165,7 @@ it("録画形式の非互換を一つの警告で伝え、修正すると解除�
 
 const effects = Object.keys(fixture.samples) as (keyof typeof fixture.samples)[];
 
-it("選択欄をキーボードでフォーカスでき、5分類に全27種が一度ずつ並ぶ", async () => {
+it("選択欄をキーボードでフォーカスでき、5分類に全28種が一度ずつ並ぶ", async () => {
   const user = userEvent.setup();
   const project = structuredClone(useStudio.getState().project);
   project.slides = [project.slides[0]!];
@@ -177,10 +177,10 @@ it("選択欄をキーボードでフォーカスでき、5分類に全27種が�
   expect(picker).toHaveFocus();
   const groups = Array.from(picker.querySelectorAll("optgroup"));
   expect(groups.map(g => [g.label, g.children.length])).toEqual([
-    ["基本", 4], ["スワイプ・スライド", 8], ["ズーム", 3], ["シェイプ・ワイプ", 9], ["エフェクト", 3],
+    ["基本", 5], ["スワイプ・スライド", 8], ["ズーム", 3], ["シェイプ・ワイプ", 9], ["エフェクト", 3],
   ]);
   const values = Array.from(picker.querySelectorAll("option"), o => o.value);
-  expect(new Set(values).size).toBe(27);
+  expect(new Set(values).size).toBe(28);
   expect(values.sort()).toEqual([...TRANSITION_KINDS].sort());
   expect(TRANSITION_KINDS[0]).toBe("magic_move");
   expect(TRANSITION_KINDS.at(-1)).toBe("fade_to_color");

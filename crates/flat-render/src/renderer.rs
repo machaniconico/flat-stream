@@ -6,6 +6,50 @@ use crate::{DualFrames, RenderError, RenderStyle};
 use flat_core::{finite_or, Layer, LayerKind, Project, Slide, TransitionKind};
 use std::collections::HashMap;
 
+fn valid(f: &Frame) -> bool {
+    canvas_size_supported(f.width, f.height) && f.is_valid()
+}
+
+/// A raw-time cut under a straight-alpha still or sequence frame.
+pub fn composite_stinger_transition(
+    from: &Frame,
+    to: &Frame,
+    progress: f64,
+    duration_ms: u64,
+    cut_point_ms: u64,
+    overlay: Option<&Frame>,
+) -> Frame {
+    if !valid(from) {
+        return to.clone();
+    }
+    if !valid(to) {
+        return from.clone();
+    }
+    if duration_ms == 0 || progress >= 1.0 {
+        return to.clone();
+    }
+    if progress.is_nan() || progress < 0.0 {
+        return from.clone();
+    }
+    let (w, h) = (from.width, from.height);
+    let cut = cut_point_ms.min(duration_ms) as f64 / duration_ms as f64;
+    let mut base = if progress < cut {
+        from.clone()
+    } else if (to.width, to.height) == (w, h) {
+        to.clone()
+    } else {
+        to.cover_resize(w, h)
+    };
+    if let Some(image) = overlay.filter(|frame| valid(frame)) {
+        if (image.width, image.height) == (w, h) {
+            base.composite(image, 0, 0, 1.0);
+        } else {
+            base.composite(&image.cover_resize(w, h), 0, 0, 1.0);
+        }
+    }
+    base
+}
+
 /// Composite rendered scenes on the outgoing canvas. Magic Move normally runs
 /// before rendering, so only a dissolve is possible for flattened inputs.
 pub fn composite_transition(
@@ -16,7 +60,9 @@ pub fn composite_transition(
     fade_color: [u8; 3],
 ) -> Frame {
     use TransitionKind::*;
-    let valid = |f: &Frame| canvas_size_supported(f.width, f.height) && f.is_valid();
+    if kind == Stinger {
+        return composite_stinger_transition(from, to, progress.into(), 2, 1, None);
+    }
     if !valid(from) || (kind == Cut && valid(to)) {
         return to.clone();
     }

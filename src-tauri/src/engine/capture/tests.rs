@@ -167,7 +167,7 @@ exec sleep 60
     project.slides = vec![
         Slide::new("a", "A")
             .with_layers(vec![screen_layer.clone()])
-            .with_transition(cut),
+            .with_transition(cut.clone()),
         Slide::new("b", "B").with_transition(cut),
     ];
     engine.replace_project(project).unwrap();

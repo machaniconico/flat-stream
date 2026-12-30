@@ -8,6 +8,7 @@ import type {
   LayerFilterKind,
   LiveSubtitleState,
   MagicMoveTransition,
+  StingerConfig,
   ProgramTakeOptions,
   StudioModeState,
   OutputConfig,
@@ -454,13 +455,38 @@ export function interpolateSlides(from: Slide, to: Slide, t: number): Slide {
 
 export const QUICK_FADE = { kind: "fade", duration_ms: 300 } as const;
 
-export function effectiveTiming(saved: MagicMoveTransition, opts: ProgramTakeOptions): MagicMoveTransition {
+export function stingerConfig(timing: MagicMoveTransition): StingerConfig {
+  return timing.stinger ?? {
+    path: "", cut_point_ms: Math.floor(timing.duration_ms / 2), audio_enabled: false, audio_volume: 1,
+  };
+}
+
+export function beforeStingerCut(timing: MagicMoveTransition, progress: number) {
+  return progress < Math.min(stingerConfig(timing).cut_point_ms, timing.duration_ms) / timing.duration_ms;
+}
+
+export function normalizeTransition({ stinger, ...timing }: MagicMoveTransition): MagicMoveTransition {
+  const duration_ms = clamp(Math.round(finiteOr(timing.duration_ms, 0)), 0, 60000);
+  if (!stinger) return { ...timing, duration_ms };
+  const trimmed = stinger.path.replace(/^[\p{White_Space}]+|[\p{White_Space}]+$/gu, "");
   return {
+    ...timing, duration_ms,
+    stinger: {
+      path: Array.from(trimmed).slice(0, 4096).join("").replace(/\p{White_Space}+$/u, ""),
+      cut_point_ms: clamp(Math.round(finiteOr(stinger.cut_point_ms, 0)), 0, duration_ms),
+      audio_enabled: stinger.audio_enabled,
+      audio_volume: clamp(finiteOr(Math.fround(Number(stinger.audio_volume)), 0), 0, 2),
+    },
+  };
+}
+
+export function effectiveTiming(saved: MagicMoveTransition, opts: ProgramTakeOptions): MagicMoveTransition {
+  return normalizeTransition({
     ...saved,
     kind: opts.kind ?? saved.kind ?? "magic_move",
-    duration_ms: clamp(opts.duration_ms ?? saved.duration_ms, 0, 60000),
+    duration_ms: opts.duration_ms ?? saved.duration_ms,
     easing: opts.easing ?? saved.easing,
-  };
+  });
 }
 
 // Compare serialized fields by name, preserving array order and ignoring absent optional values.
@@ -497,7 +523,8 @@ export function sampleTransition(from: Slide, to: Slide, elapsedMs: number, _rus
   if (to.transition.kind === "cut" || duration_ms === 0 || elapsedMs >= duration_ms) return { slide: to, interpolating: false };
   const raw = clamp(elapsedMs / duration_ms, 0, 1);
   if (to.transition.kind && to.transition.kind !== "magic_move") {
-    return { slide: to, interpolating: true, blend: { from, progress: ease(to.transition.easing, raw) } };
+    const progress = to.transition.kind === "stinger" ? raw : ease(to.transition.easing, raw);
+    return { slide: to, interpolating: true, blend: { from, progress } };
   }
   return { slide: interpolateSlides(from, to, raw), interpolating: true };
 }

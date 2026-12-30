@@ -9,6 +9,8 @@ import { browserClipSink, clearClipFrames } from "../lib/clipBuffer";
 import { parseDirector, serializeProject } from "../lib/projectJson";
 import { defaultAudioSource, emptyProject } from "../lib/presets";
 import {
+  beforeStingerCut,
+  normalizeTransition,
   effectiveTiming,
   defaultTransform,
   defaultWidget,
@@ -416,6 +418,13 @@ export function programSlide(state: StudioState, now = performance.now()) {
   return { slide, interpolating: false };
 }
 
+function visibleBase(sample: ReturnType<typeof displaySlide>) {
+  if (!sample) return;
+  const { slide, blend } = sample;
+  return blend && slide.transition.kind === "stinger" && beforeStingerCut(slide.transition, blend.progress)
+    ? blend.from : slide;
+}
+
 export const isCapturing = (output: OutputStatus | null) =>
   Boolean(output?.recording.live || output?.streaming.live || output?.replayBufferActive);
 
@@ -661,7 +670,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     if (replay) {
       set({ currentSlideId: slideId, transition: null });
     } else if (!reselect) {
-      const from = displaySlide(state)?.slide;
+      const from = visibleBase(displaySlide(state));
       set({
         currentSlideId: slideId,
         transition:
@@ -1118,7 +1127,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           if (canTake && !canTake()) return;
         }
         startedAt = performance.now();
-        from = programSlide(get(), startedAt)?.slide;
+        from = visibleBase(programSlide(get(), startedAt));
         studioMode = await api().transitionToProgram(opts.duration_ms, opts.easing, opts.kind, opts.swap);
         if (epoch !== projectEpoch) return;
         sequence = ++takeSequence;
@@ -1570,7 +1579,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     updateTransition(patch, group) {
       const slide = currentSlide(get());
       if (!slide) return;
-      const transition = { ...slide.transition, ...patch };
+      const transition = normalizeTransition({ ...slide.transition, ...patch });
       if (sameValue(slide.transition, transition)) return;
       checkpoint(group);
       patchSlide(slide.id, (s) => ({ ...s, transition }));

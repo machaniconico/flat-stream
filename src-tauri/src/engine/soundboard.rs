@@ -122,6 +122,24 @@ impl StudioEngine {
     }
 }
 
+pub(super) fn prepare_cue(
+    path: &str,
+    gain: f32,
+    rate: u32,
+    channels: u16,
+) -> Option<flat_audio::soundboard::Voice> {
+    let pad = SoundPad {
+        id: String::new(),
+        name: String::new(),
+        kind: flat_core::SoundPadKind::File { path: path.into() },
+        gain_db: 20.0 * gain.log10(),
+        routing: flat_core::BusRouting::all(),
+    };
+    let mut voice = SoundboardPlayer::prepare(&pad, rate, channels).ok()?;
+    voice.set_linear_gain(gain);
+    Some(voice)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,7 +94,7 @@ export const TRANSITION_KINDS = [
   "zoom_in", "zoom_out", "cross_zoom",
   "iris_open", "iris_close", "diamond_wipe", "clock_wipe", "barn_door_open", "barn_door_close", "diagonal_wipe", "blinds_horizontal", "blinds_vertical",
   "pixelate", "flash", "glitch",
-  "fade_to_color",
+  "stinger", "fade_to_color",
 ] as const;
 export type TransitionKind = typeof TRANSITION_KINDS[number];
 export const VIDEO_CODECS = ["h264", "h265", "av1", "vp9"] as const;
@@ -102,7 +102,15 @@ export type VideoCodec = typeof VIDEO_CODECS[number];
 export const AUDIO_CODECS = ["aac", "opus", "flac", "alac", "pcm"] as const;
 export type AudioCodec = typeof AUDIO_CODECS[number];
 
+export interface StingerConfig {
+  path: string;
+  cut_point_ms: number;
+  audio_enabled: boolean;
+  audio_volume: number;
+}
+
 export interface MagicMoveTransition {
+  stinger?: StingerConfig;
   kind?: TransitionKind;
   fade_color?: [number, number, number];
   duration_ms: number;

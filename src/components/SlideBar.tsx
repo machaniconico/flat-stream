@@ -1,11 +1,13 @@
 import { Copy, Pencil, Play, Plus, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
-import { type TransitionKind } from "../lib/types";
+import { stingerConfig } from "../lib/scene";
+import type { MagicMoveTransition, StingerConfig, TransitionKind } from "../lib/types";
 import { currentSlide, useStudio } from "../store/studio";
 import { SlideThumbnail } from "./SlideThumbnail";
 import { Segmented } from "./ui";
 
 const transitionNames: Record<TransitionKind, string> = {
+  stinger: "スティンガー",
   magic_move: "Magic Move", cut: "カット", fade: "フェード", fade_to_color: "カラーへフェード",
   swipe_left: "スワイプ（左から）", swipe_right: "スワイプ（右から）",
   swipe_up: "スワイプ（上から）", swipe_down: "スワイプ（下から）",
@@ -29,12 +31,75 @@ const transitionNames: Record<TransitionKind, string> = {
 };
 
 const transitionGroups = [
-  { label: "基本", kinds: ["magic_move", "cut", "fade", "fade_to_color"] },
+  { label: "基本", kinds: ["magic_move", "cut", "fade", "fade_to_color", "stinger"] },
   { label: "スワイプ・スライド", kinds: ["swipe_left", "swipe_right", "swipe_up", "swipe_down", "slide_left", "slide_right", "slide_up", "slide_down"] },
   { label: "ズーム", kinds: ["zoom_in", "zoom_out", "cross_zoom"] },
   { label: "シェイプ・ワイプ", kinds: ["iris_open", "iris_close", "diamond_wipe", "clock_wipe", "barn_door_open", "barn_door_close", "diagonal_wipe", "blinds_horizontal", "blinds_vertical"] },
   { label: "エフェクト", kinds: ["pixelate", "flash", "glitch"] },
 ] as const;
+
+function StingerField({ label, value, max, step, disabled, save }: {
+  label: string;
+  value: string | number;
+  max?: number;
+  step?: number;
+  disabled?: boolean;
+  save(value: string): void;
+}) {
+  const numeric = typeof value === "number";
+  const [draft, setDraft] = useState<{ original: typeof value; text: string }>();
+  const text = draft?.original === value ? draft.text : undefined;
+  const commit = () => {
+    if (!numeric && text !== undefined) save(text);
+    setDraft(undefined);
+  };
+  return (
+    <label className="flex min-w-0 items-center gap-2 text-xs">
+      <span className="shrink-0">{label}</span>
+      <input className={`field min-w-0 focus-visible:ring-2 focus-visible:ring-select ${numeric ? "!w-20" : "!w-48"}`}
+        type={numeric ? "number" : "text"} disabled={disabled}
+        min={numeric ? 0 : undefined} max={max} step={step}
+        value={text ?? value}
+        onChange={({ currentTarget }) => {
+          if (numeric && Number.isFinite(currentTarget.valueAsNumber)) {
+            save(currentTarget.value);
+            setDraft(undefined);
+          } else {
+            setDraft({ original: value, text: currentTarget.value });
+          }
+        }}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") setDraft(undefined);
+          if (e.key === "Enter") {
+            e.preventDefault();
+            commit();
+          }
+        }} />
+    </label>
+  );
+}
+
+function StingerControls({ timing }: { timing: MagicMoveTransition }) {
+  const config = stingerConfig(timing);
+  const patch = (changes: Partial<StingerConfig>) =>
+    useStudio.getState().updateTransition({ stinger: { ...config, ...changes } });
+  return (
+    <>
+      <StingerField label="スティンガーパス" value={config.path} save={(path) => patch({ path })} />
+      <StingerField label="カット位置 (ms)" value={config.cut_point_ms} max={timing.duration_ms} step={1}
+        save={(v) => patch({ cut_point_ms: Number(v) })} />
+      <label className="flex items-center gap-2 text-xs">
+        <input type="checkbox" className="focus-visible:ring-2 focus-visible:ring-select"
+          checked={config.audio_enabled} onChange={(e) => patch({ audio_enabled: e.target.checked })} />
+        スティンガー音声
+      </label>
+      <StingerField label="音量" value={Number(config.audio_volume.toPrecision(7))} max={2} step={0.01}
+        disabled={!config.audio_enabled} save={(v) => patch({ audio_volume: Number(v) })} />
+    </>
+  );
+}
 
 export function SlideBar() {
   const slides = useStudio((s) => s.project.slides);
@@ -79,13 +144,19 @@ export function SlideBar() {
           <>
             <select className="field !w-auto min-w-0 max-w-full" aria-label="トランジション種別"
               value={current.transition.kind ?? "magic_move"}
-              onChange={(e) => updateTransition({ kind: e.target.value as TransitionKind })}>
+              onChange={(e) => {
+                const kind = e.target.value as TransitionKind;
+                updateTransition(kind === "stinger" ? { kind, stinger: stingerConfig(current.transition) } : { kind });
+              }}>
               {transitionGroups.map(({ label, kinds }) => (
                 <optgroup key={label} label={label}>
                   {kinds.map((kind) => <option key={kind} value={kind}>{transitionNames[kind]}</option>)}
                 </optgroup>
               ))}
             </select>
+            {current.transition.kind === "stinger" && (
+              <StingerControls key={current.id} timing={current.transition} />
+            )}
             {current.transition.kind === "fade_to_color" && (
               <input type="color" aria-label="フェード色" className="field !w-12"
                 value={"#" + (current.transition.fade_color ?? [0, 0, 0]).map((c) => c.toString(16).padStart(2, "0")).join("")}
@@ -97,6 +168,7 @@ export function SlideBar() {
             {current.transition.kind !== "cut" && <>
               <Segmented
                 label="イージング"
+                disabled={current.transition.kind === "stinger"}
                 value={current.transition.easing}
                 options={[
                   { value: "linear", label: "Linear" },

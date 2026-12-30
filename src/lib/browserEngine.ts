@@ -12,7 +12,7 @@ import { parseObsSceneCollection } from "./obsImport";
 import { defaultAudioSource, presetProject, starterProject } from "./presets";
 import { destinationError, codecError, encodedDimensions, effectiveRecordingConfig, exceedsSvtLimit } from "./codecs";
 import { assertUniqueFilterIds, clampCanvasSize, parseDirector, parseMacro, parsePad, parseOutput, parseProject, serializeProject } from "./projectJson";
-import { clamp, effectiveTiming, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
+import { clamp, effectiveTiming, normalizeTransition, finiteOr, initialSubtitle, normalizeFontFamily, sanitizeAudio, sanitizeLayer, snapRectToCanvas, withLoudnessTarget } from "./scene";
 import { SUBTITLE_STYLES, type WhisperModelInfo, recordFormatExtension, DIGEST_LIMIT, type DigestExportResult } from "./types";
 import type { StudioApi } from "./studioApi";
 import type {
@@ -845,10 +845,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     updateTransition: (slideId, transition) =>
       call(() => {
         const slide = slideOf(slideId);
-        slide.transition = {
-          ...transition,
-          duration_ms: clamp(transition.duration_ms, 0, 60000),
-        };
+        slide.transition = normalizeTransition(transition);
         return clone(slide);
       }),
     addLayer: (slideId, layer) =>

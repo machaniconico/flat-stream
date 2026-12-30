@@ -31,6 +31,8 @@ pub use companion::CompanionStudioState;
 mod guest;
 pub(crate) mod obs;
 mod stills;
+mod stinger;
+pub use stinger::StingerTestClock;
 mod soundboard;
 pub use guest::*;
 use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
@@ -210,6 +212,9 @@ pub struct StudioModeState {
 }
 
 struct Transition {
+    visual: Option<Arc<stinger::Visual>>,
+    cue: Option<stinger::Cue>,
+    sampled_ms: u64,
     outgoing_media: HashMap<String, MediaInput>,
     timing: Option<MagicMoveTransition>,
     from: Slide,
@@ -217,10 +222,15 @@ struct Transition {
 }
 
 impl Transition {
+    fn elapsed(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.started).as_millis() as u64
+    }
+
     // Preview timing follows inspector edits. Program timing is fixed at take time.
-    fn sample(&self, target: &Slide) -> Option<Slide> {
-        let elapsed = self.started.elapsed().as_millis() as u64;
-        let timing = self.timing.unwrap_or(target.transition);
+    fn sample(&mut self, target: &Slide, now: Instant) -> Option<Slide> {
+        let elapsed = self.elapsed(now);
+        self.sampled_ms = elapsed;
+        let timing = self.timing.as_ref().unwrap_or(&target.transition);
         if elapsed >= timing.duration_ms || timing.kind == TransitionKind::Cut {
             return None;
         }
@@ -229,7 +239,7 @@ impl Transition {
         }
         Some(if self.timing.is_some() {
             let progress = elapsed as f32 / timing.duration_ms as f32;
-            interpolate_with_transition(&self.from, target, progress, timing)
+            interpolate_with_transition(&self.from, target, progress, timing.clone())
         } else {
             interpolate_at_elapsed(&self.from, target, elapsed)
         })
@@ -283,6 +293,7 @@ pub(crate) struct StudioState {
     renderer: CompositorRenderer,
     capture_devices: CaptureDevices,
     media_sources: HashMap<String, MediaInput>,
+    assets: stinger::Assets,
     stills: stills::ImageCache,
     guest_frames: HashMap<String, (Instant, Frame)>,
     video_sources: HashMap<(VideoKind, String), VideoInput>,
@@ -443,6 +454,7 @@ impl StudioEngine {
             renderer: CompositorRenderer::software(),
             capture_devices,
             media_sources: HashMap::new(),
+            assets: Default::default(),
             stills: stills::ImageCache::default(),
             guest_frames: HashMap::new(),
             video_sources: HashMap::new(),
@@ -518,6 +530,9 @@ impl StudioEngine {
         if scene.studio_mode != enabled {
             if !enabled && scene.program_slide.as_ref().map(|s| &s.id) != scene.selected.as_ref() {
                 scene.note_scene_switch();
+            }
+            if let Some(t) = &mut scene.transition {
+                t.cue = None;
             }
             scene.studio_mode = enabled;
             scene.program_slide = if enabled {
@@ -673,7 +688,11 @@ impl StudioEngine {
         let slide = scene.slide_mut(slide_id)?;
         transition.sanitize();
         slide.transition = transition;
-        Ok(slide.clone())
+        let slide = slide.clone();
+        if scene.selected.as_deref() == Some(slide_id) {
+            scene.prepare_stinger(false, &slide.transition, false);
+        }
+        Ok(slide)
     }
 
     pub fn add_layer(&self, slide_id: &str, mut layer: Layer) -> StudioResult<Layer> {
@@ -1190,6 +1209,30 @@ impl StudioState {
         Ok(value)
     }
 
+    // Keep the visible base (including its playback positions) on interruption.
+    // Rendering itself must still receive the incoming slide as its second input.
+    fn outgoing(&mut self, program: bool) -> Slide {
+        let (sampled, _) = if program {
+            self.sample_program()
+        } else {
+            self.sample_slide()
+        };
+        let slot = if program { &mut self.program_transition } else { &mut self.transition };
+        if let Some(t) = slot {
+            let timing = t.timing.as_ref().unwrap_or(&sampled.transition);
+            if timing.kind == TransitionKind::Stinger && t.sampled_ms < timing.stinger_cut_ms() {
+                let media = if !program && self.studio_mode {
+                    &mut self.preview_media
+                } else {
+                    &mut self.media_sources
+                };
+                *media = std::mem::take(&mut t.outgoing_media);
+                return t.from.clone();
+            }
+        }
+        sampled
+    }
+
     pub(crate) fn select(&mut self, slide_id: &str) -> StudioResult<Slide> {
         let target = self
             .project
@@ -1198,9 +1241,12 @@ impl StudioState {
             .ok_or_else(|| missing("slide", slide_id))?;
         self.pending_swap = None;
         if self.selected.as_deref() != Some(slide_id) {
-            let from = self.sample_slide().0;
+            let from = self.outgoing(false);
             self.transition =
                 (self.selected.is_some() && !target.transition.is_instant()).then(|| Transition {
+                    visual: None,
+                    cue: None,
+                    sampled_ms: 0,
                     timing: None,
                     outgoing_media: if target.transition.kind.is_default() {
                         HashMap::new()
@@ -1210,8 +1256,9 @@ impl StudioState {
                         std::mem::take(&mut self.media_sources)
                     },
                     from,
-                    started: Instant::now(),
+                    started: self.assets.now(),
                 });
+            self.prepare_stinger(false, &target.transition, true);
             self.select_for_output(Some(slide_id.into()));
             if self.transition.is_none() {
                 self.prune_media();
@@ -1233,7 +1280,7 @@ impl StudioState {
         let Some(target) = self.selected_slide().cloned() else {
             return self.mode_state();
         };
-        let mut timing = target.transition;
+        let mut timing = target.transition.clone();
         if let Some(ms) = duration_ms {
             timing.duration_ms = u64::from(ms);
         }
@@ -1244,15 +1291,19 @@ impl StudioState {
         // A second take starts at the frame currently on air.
         self.program_transition =
             (!timing.is_instant() && self.program_slide.is_some()).then(|| Transition {
-                from: self.sample_program().0,
+                visual: None,
+                cue: None,
+                sampled_ms: 0,
+                from: self.outgoing(true),
                 outgoing_media: if timing.kind.is_default() {
                     HashMap::new()
                 } else {
                     std::mem::take(&mut self.media_sources)
                 },
                 timing: Some(timing),
-                started: Instant::now(),
+                started: self.assets.now(),
             });
+        self.prepare_stinger(true, &target.transition, true);
         if self
             .program_slide
             .as_ref()
@@ -1503,7 +1554,7 @@ impl StudioState {
 
     pub(crate) fn finish_due_swap(&mut self) -> Option<String> {
         if self.program_transition.as_ref().is_some_and(|t| {
-            t.timing.is_some_and(|timing| t.started.elapsed().as_millis() >= u128::from(timing.duration_ms))
+            t.timing.as_ref().is_some_and(|timing| t.elapsed(self.assets.now()) >= timing.duration_ms)
         }) {
             self.program_transition = None;
         }
@@ -1521,7 +1572,7 @@ impl StudioState {
     }
 
     fn sample_program(&mut self) -> (Slide, bool) {
-        let sample = Self::sample(self.program_slide.as_ref(), &mut self.program_transition);
+        let sample = Self::sample(self.program_slide.as_ref(), &mut self.program_transition, self.assets.now());
         self.finish_swap();
         sample
     }
@@ -1541,14 +1592,14 @@ impl StudioState {
 
     fn sample_slide(&mut self) -> (Slide, bool) {
         let slide = self.selected.as_deref().and_then(|id| self.project.slide(id));
-        Self::sample(slide, &mut self.transition)
+        Self::sample(slide, &mut self.transition, self.assets.now())
     }
 
-    fn sample(slide: Option<&Slide>, transition: &mut Option<Transition>) -> (Slide, bool) {
+    fn sample(slide: Option<&Slide>, transition: &mut Option<Transition>, now: Instant) -> (Slide, bool) {
         let Some(slide) = slide else {
             return (Slide::new("", ""), false);
         };
-        if let Some(frame) = transition.as_ref().and_then(|t| t.sample(slide)) {
+        if let Some(frame) = transition.as_mut().and_then(|t| t.sample(slide, now)) {
             return (frame, true);
         }
         *transition = None;
@@ -1602,7 +1653,6 @@ impl StudioState {
         effect_scale: f32,
         mut profile: Option<&mut PreviewTiming>,
     ) -> StudioResult<(Frame, bool)> {
-        let target_timing = self.selected_slide().map(|slide| slide.transition);
         let slot = if self.studio_mode && program {
             &mut self.program_transition
         } else {
@@ -1611,11 +1661,15 @@ impl StudioState {
         let Some(t) = slot.as_mut() else {
             return self.render_sample(size, sample, !program, false, effect_scale, profile);
         };
-        let timing = t.timing.or(target_timing).unwrap_or_default();
+        let timing = t.timing.as_ref().unwrap_or(&sample.0.transition);
         if timing.kind.is_default() {
             return self.render_sample(size, sample, !program, false, effect_scale, profile);
         }
-        let progress = timing.progress(t.started.elapsed().as_millis() as u64);
+        let elapsed = t.sampled_ms;
+        let (kind, color) = (timing.kind, timing.fade_color.unwrap_or_default());
+        let (duration, cut) = (timing.duration_ms, timing.stinger_cut_ms());
+        let progress = timing.progress(elapsed);
+        let overlay = t.overlay(&mut self.assets, &sample.0.transition, elapsed);
         let from = t.from.clone();
         let (from, _) = self.render_sample(
             size,
@@ -1626,16 +1680,14 @@ impl StudioState {
             profile.as_deref_mut(),
         )?;
         let (to, _) = self.render_sample(size, sample, !program, false, effect_scale, profile)?;
-        Ok((
-            flat_render::composite_transition(
-                &from,
-                &to,
-                progress,
-                timing.kind,
-                timing.fade_color.unwrap_or_default(),
-            ),
-            true,
-        ))
+        let frame = if kind == TransitionKind::Stinger {
+            flat_render::composite_stinger_transition(
+                &from, &to, elapsed as f64 / duration as f64, duration, cut, overlay.as_deref(),
+            )
+        } else {
+            flat_render::composite_transition(&from, &to, progress, kind, color)
+        };
+        Ok((frame, true))
     }
 
     fn render_sample(
@@ -1811,7 +1863,7 @@ impl StudioState {
             self.sample_slide()
         };
         let slot = if program && self.studio_mode { &self.program_transition } else { &self.transition };
-        if transitioning && !slot.as_ref().and_then(|t| t.timing).unwrap_or(slide.transition).kind.is_default() {
+        if transitioning && !slot.as_ref().and_then(|t| t.timing.as_ref()).unwrap_or(&slide.transition).kind.is_default() {
             return Err("CPU transition".into());
         }
         // WebView redraws comments and Classic captions using system fonts.
@@ -1957,6 +2009,7 @@ impl StudioState {
             .iter()
             .map(|(id, pcm)| (id.as_str(), pcm.as_slice()))
             .collect();
+        self.enqueue_stinger();
         let (mut buses, mut tracks) = self
             .mixer
             .mix_with_soundboard(&entries, mask, &mut self.soundboard, frames)

@@ -734,7 +734,7 @@ mod tests {
         assert_eq!(elapsed, interpolate_slides(&from, &to, 0.1));
         assert_eq!(
             elapsed,
-            interpolate_with_transition(&from, &to, 0.1, to.transition)
+            interpolate_with_transition(&from, &to, 0.1, to.transition.clone())
         );
         let x = elapsed.layers[0].transform.x;
         assert!((x - 61.7639).abs() < 0.001, "x={x}");
@@ -752,7 +752,7 @@ mod tests {
         from.layers = vec![privacy_test_mask(1.0, Some(PRIVACY_GROUP))];
         let mut to = Slide::new("b", "B");
         let transition = MagicMoveTransition::new(1000, Easing::Spring);
-        to.transition = transition;
+        to.transition = transition.clone();
         to.layers = vec![privacy_test_mask(0.0, Some(PRIVACY_GROUP))];
 
         let mask = |slide: Slide| slide.layers.into_iter().find(|l| l.id == "mask").unwrap();

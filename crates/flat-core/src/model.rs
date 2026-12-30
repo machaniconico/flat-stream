@@ -1075,6 +1075,7 @@ pub enum TransitionKind {
     Pixelate,
     Flash,
     Glitch,
+    Stinger,
     FadeToColor,
 }
 
@@ -1117,9 +1118,19 @@ impl AudioCodec {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StingerConfig {
+    pub path: String,
+    pub cut_point_ms: u64,
+    pub audio_enabled: bool,
+    pub audio_volume: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct MagicMoveTransition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stinger: Option<StingerConfig>,
     #[serde(default, skip_serializing_if = "TransitionKind::is_default")]
     pub kind: TransitionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1133,6 +1144,7 @@ impl Default for MagicMoveTransition {
         Self {
             kind: TransitionKind::default(),
             fade_color: None,
+            stinger: None,
             duration_ms: 450,
             easing: Easing::EaseInOut,
         }
@@ -1167,6 +1179,22 @@ impl MagicMoveTransition {
 
     pub fn sanitize(&mut self) {
         self.duration_ms = self.duration_ms.min(60_000);
+        if let Some(config) = &mut self.stinger {
+            let path: String = config.path.trim().chars().take(4096).collect();
+            config.path = path.trim_end().to_owned();
+            config.cut_point_ms = config.cut_point_ms.min(self.duration_ms);
+            config.audio_volume = if config.audio_volume.is_finite() {
+                config.audio_volume.clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    pub fn stinger_cut_ms(&self) -> u64 {
+        self.stinger.as_ref().map_or(self.duration_ms / 2, |c| {
+            c.cut_point_ms.min(self.duration_ms)
+        })
     }
 }
 
