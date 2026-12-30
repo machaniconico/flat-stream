@@ -21,6 +21,7 @@ import type { StudioApi } from "./studioApi";
 import type {
   OptimizeGoal, OutputConfig, OutputOptimization,
   AudioCaptureTarget,
+  GameCaptureCapability, GameCaptureStatus, GameCaptureStartRequest,
   VideoCaptureTarget,
   AudioSourceConfig,
   CaptureStatus,
@@ -704,6 +705,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }
     });
 
+  const idleGameCapture = async (): Promise<GameCaptureStatus> => ({
+    generation: 0, mode: "auto", state: "idle", reason: null,
+  });
+
   const capabilities = (): SystemCapabilities => ({
     vstHostAvailable: false,
     whipAvailable: false,
@@ -712,6 +717,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
     os: "browser",
     renderer: { ...renderer },
+    gameCaptureAvailable: false,
     nativeCapture: {
       backend: null, available: false, screen: false, window: false, permission: "unknown",
       reason: "デスクトップ版で利用できます。",
@@ -1321,6 +1327,13 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     }),
     getAudioPluginStatus: async () => ({ available: false, slots: [] }),
     restartAudioPluginHost: async () => { throw new Error("Audio plugin host unavailable"); },
+    getGameCaptureCapability: async (): Promise<GameCaptureCapability> => ({
+      available: false, wgcAvailable: false, hookAvailable: false,
+      defaultMode: "auto", reason: "unsupported_platform",
+    }),
+    getGameCaptureStatus: idleGameCapture,
+    stopGameCapture: idleGameCapture,
+    startGameCapture: (_request: GameCaptureStartRequest) => Promise.reject("GAME_CAPTURE_UNAVAILABLE"),
     getSystemCapabilities: () => call(capabilities),
     runPreflightCheck: (streamUrl) =>
       call<PreflightReport>(() => {

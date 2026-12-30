@@ -2,6 +2,12 @@ use crate::{NativeCaptureBackend, RawFrameView, VideoCaptureTarget, VideoTargetK
 use flat_core::canvas_size_supported;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
+mod game_capture;
+mod game_helper;
+pub use game_capture::{
+    game_capture_helper_command, run_game_capture_helper, GameCaptureReceiver, GameCaptureSessionDir,
+};
+pub use game_helper::GameCaptureHelper;
 mod memory;
 mod receiver;
 pub use memory::MemoryTextureHub;

@@ -4,6 +4,12 @@ pub mod signaling;
 mod commands;
 mod preview_surface;
 pub mod engine;
+#[doc(hidden)]
+pub use engine::game_capture;
+pub use flat_core::{
+    GameCaptureCapability, GameCaptureMode, GameCaptureReason, GameCaptureStartRequest,
+    GameCaptureState, GameCaptureStatus,
+};
 pub use engine::RendererStatus;
 pub mod obs_ws;
 pub mod oauth;
@@ -84,6 +90,10 @@ pub fn run() {
         .manage((studio.clone(), companion.clone()))
         .manage((studio.clone(), obs.clone()))
         .invoke_handler(tauri::generate_handler![
+            commands::get_game_capture_capability,
+            commands::get_game_capture_status,
+            commands::start_game_capture,
+            commands::stop_game_capture,
             commands::set_preview_surface_layout,
             commands::get_preview_surface_stats,
             commands::select_renderer_backend,
@@ -222,6 +232,7 @@ pub fn run() {
                 signaling.stop();
                 obs.stop();
                 companion.stop();
+                let _ = studio.stop_game_capture();
                 studio.stop_whisper_subtitles();
                 studio.disconnect_chat();
                 let _ = studio.stop_texture_share();

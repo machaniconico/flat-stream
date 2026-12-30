@@ -264,6 +264,8 @@ pub struct SystemCapabilities {
     pub audio_buses: [&'static str; 3],
     pub capture: CaptureStatus,
     pub renderer: crate::RendererStatus,
+    #[serde(default)]
+    pub game_capture_available: bool,
     pub native_capture: flat_capture::NativeCaptureCapability,
     pub native_audio: flat_audio::NativeAudioCapability,
 }
@@ -1852,6 +1854,7 @@ impl StudioEngine {
         let available_encoders = encoders_by_codec["h264"].clone();
         let supported = output_available(ffmpeg_available, &available_encoders);
         let capture = lock(&self.scene).capture_status();
+        let native_capture = self.native_capture_capability();
         SystemCapabilities {
             vst_host_available: self.plugin_host_available(),
             whip_available: lock(&self.whip_factory).is_some(),
@@ -1872,7 +1875,8 @@ impl StudioEngine {
             audio_buses: ["monitor", "stream", "record"],
             capture,
             renderer: self.renderer_info(),
-            native_capture: self.native_capture_capability(),
+            game_capture_available: crate::game_capture::available(&native_capture),
+            native_capture,
             native_audio: self.native_audio_capability(),
         }
     }

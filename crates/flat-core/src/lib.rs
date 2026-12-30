@@ -7,6 +7,8 @@ pub use platform::*;
 pub mod preset;
 pub mod privacy;
 pub mod audio_plugin_protocol;
+pub mod game_capture;
+pub use game_capture::{GameCaptureMode, GameCaptureState, GameCaptureReason, GameCaptureCapability, GameCaptureStatus, GameCaptureStartRequest};
 pub mod probe;
 pub mod snap;
 mod whip;

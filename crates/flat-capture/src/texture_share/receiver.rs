@@ -11,13 +11,23 @@ use std::{
     time::Instant,
 };
 pub struct TextureShareNativeBackend {
-    backend: Arc<dyn TextureShareBackend>,
+    backend: Option<Arc<dyn TextureShareBackend>>,
+    game: Option<GameCaptureReceiver>,
     lost_timeout: Duration,
 }
 impl TextureShareNativeBackend {
+    pub fn for_game_capture(receiver: GameCaptureReceiver) -> Self {
+        Self {
+            backend: None,
+            game: Some(receiver),
+            lost_timeout: Duration::ZERO,
+        }
+    }
+
     pub fn new(backend: Arc<dyn TextureShareBackend>, lost_timeout: Duration) -> Self {
         Self {
-            backend,
+            backend: Some(backend),
+            game: None,
             lost_timeout,
         }
     }
@@ -59,18 +69,35 @@ impl NativeBackend for TextureShareNativeBackend {
         cfg: &NativeCaptureConfig,
         sink: FrameSink,
     ) -> Result<Box<dyn NativeSession>, Capture> {
-        let name = match &cfg.target {
-            NativeCaptureTarget::Spout { sender } | NativeCaptureTarget::Syphon { sender } => {
-                sender.clone()
-            }
-            _ => return Err(Capture::InvalidTarget(cfg.target.to_spec())),
-        };
-        validate_texture_sender_name(&name).map_err(map)?;
         let backend = self.backend.clone();
-        if backend.kind().native() != cfg.target.backend() {
-            return Err(Capture::Unsupported(cfg.target.to_spec()));
-        }
-        let mut receiver = backend.open_receiver(&name).map_err(map)?;
+        let (name, mut receiver): (String, Box<dyn TextureReceiver>) =
+            if let Some(backend) = &backend {
+                let name = match &cfg.target {
+                    NativeCaptureTarget::Spout { sender }
+                    | NativeCaptureTarget::Syphon { sender } => sender.clone(),
+                    _ => return Err(Capture::InvalidTarget(cfg.target.to_spec())),
+                };
+                validate_texture_sender_name(&name).map_err(map)?;
+
+                if backend.kind().native() != cfg.target.backend() {
+                    return Err(Capture::Unsupported(cfg.target.to_spec()));
+                }
+                let receiver = backend.open_receiver(&name).map_err(map)?;
+
+                (name, receiver)
+            } else {
+                if !matches!(cfg.target, NativeCaptureTarget::WgcWindow { .. }) {
+                    return Err(Capture::InvalidTarget("game capture".into()));
+                }
+                (
+                    String::new(),
+                    Box::new(
+                        self.game
+                            .take()
+                            .ok_or_else(|| Capture::TargetClosed("game capture".into()))?,
+                    ),
+                )
+            };
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let timeout = self.lost_timeout;
@@ -98,7 +125,12 @@ impl NativeBackend for TextureShareNativeBackend {
                         match result {
                             Ok(true) => lost = None,
                             Ok(false) if lost.is_none() => continue,
+                            Err(_) if backend.is_none() => {
+                                sink.fail(Capture::TargetClosed("game capture".into()));
+                                break;
+                            }
                             Err(Error::NotFound(_)) | Ok(false) => {
+                                let Some(backend) = &backend else { break };
                                 if lost.get_or_insert_with(Instant::now).elapsed() >= timeout {
                                     sink.fail(Capture::TargetClosed(name.clone()));
                                     break;

@@ -1043,3 +1043,41 @@ pub(crate) mod media_bridge {
         studio.whip_bridge.pull(&id).map(tauri::ipc::Response::new)
     }
 }
+
+use flat_core::{GameCaptureCapability, GameCaptureStatus};
+
+fn game_error(error: String) -> String {
+    let fixed = match error.as_str() {
+        "GAME_CAPTURE_INVALID_REQUEST" => "GAME_CAPTURE_INVALID_REQUEST",
+        "GAME_CAPTURE_BUSY" => "GAME_CAPTURE_BUSY",
+        _ => "GAME_CAPTURE_UNAVAILABLE",
+    };
+    crate::diagnostics::safe_display(&flat_core::redact_user_profile_paths(fixed), &[])
+        .unwrap_or_else(|| "GAME_CAPTURE_UNAVAILABLE".into())
+}
+
+#[tauri::command]
+pub async fn get_game_capture_capability(studio: Studio<'_>) -> StudioResult<GameCaptureCapability> {
+    blocking(studio, |engine| Ok(engine.get_game_capture_capability())).await.map_err(game_error)
+}
+
+#[tauri::command]
+pub async fn get_game_capture_status(studio: Studio<'_>) -> StudioResult<GameCaptureStatus> {
+    blocking(studio, |engine| Ok(engine.get_game_capture_status())).await.map_err(game_error)
+}
+
+#[tauri::command]
+pub async fn start_game_capture(
+    studio: Studio<'_>,
+    request: serde_json::Value,
+) -> StudioResult<GameCaptureStatus> {
+    blocking(studio, move |engine| {
+        let request = serde_json::from_value(request).map_err(|_| "GAME_CAPTURE_INVALID_REQUEST")?;
+        engine.start_game_capture(request)
+    }).await.map_err(game_error)
+}
+
+#[tauri::command]
+pub async fn stop_game_capture(studio: Studio<'_>) -> StudioResult<GameCaptureStatus> {
+    blocking(studio, StudioEngine::stop_game_capture).await.map_err(game_error)
+}

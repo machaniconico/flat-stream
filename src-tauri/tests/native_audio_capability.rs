@@ -93,6 +93,9 @@ fn system_capabilities_reports_native_audio_additively() {
     top.insert("vstHostAvailable".to_string());
     assert_eq!(top.len(), 18);
     assert!(value["vstHostAvailable"].is_boolean());
+    top.insert("gameCaptureAvailable".to_string());
+    assert_eq!(top.len(), 19);
+    assert!(value["gameCaptureAvailable"].is_boolean());
     assert_eq!(keys_of(&value), top);
 
     assert_eq!(keys_of(&value["nativeAudio"]), expected(&NATIVE_AUDIO_KEYS));

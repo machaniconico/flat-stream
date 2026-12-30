@@ -25,6 +25,8 @@ use std::{
 };
 
 mod capture;
+#[doc(hidden)]
+pub mod game_capture;
 mod companion;
 pub(crate) use companion::stream_configured;
 pub use companion::CompanionStudioState;
@@ -114,6 +116,7 @@ impl PreviewProfile {
 }
 
 pub struct StudioEngine {
+    game_driver: Option<Arc<dyn game_capture::GameCaptureDriver>>,
     pub(crate) whip_bridge: Arc<crate::whip::Bridge>,
     pub(crate) whip_factory: Mutex<Option<Arc<crate::whip::WhipMediaFactory>>>,
     pub(crate) models_dir: OnceLock<std::path::PathBuf>,
@@ -281,6 +284,7 @@ pub(crate) struct SurfaceSample {
 }
 
 pub(crate) struct StudioState {
+    game: game_capture::Session,
     pub(crate) obs: obs::ObsState,
     pub(crate) os_evaluator: OsAutomationEvaluator,
     pub(crate) os_simulation_time: (u64, Instant),
@@ -494,6 +498,7 @@ impl StudioEngine {
             video_sources: HashMap::new(),
             whisper_tap: None,
             soundboard: Default::default(),
+            game: Default::default(),
             project_epoch: 0,
             guests: HashMap::new(),
             guest_mix: HashMap::new(),
@@ -516,6 +521,7 @@ impl StudioEngine {
             .expect("the starter project has valid audio sources");
         let scene = Arc::new(Mutex::new(scene));
         Self {
+            game_driver: None,
             whip_bridge: Arc::default(),
             whip_factory: Mutex::default(),
             os_monitor: Arc::new(Mutex::new(OsMonitorManager::new(scene.clone()))),
@@ -862,7 +868,13 @@ impl StudioEngine {
             packet_start: start,
             renderer: "",
         });
-        let full_size = scene.canvas(vertical);
+        // Injected CPU feeds render at the project's logical resolution so
+        // monitor samples do not depend on the desktop dual-output preset.
+        let full_size = if self.game_driver.is_some() && !vertical {
+            (scene.project.canvas_width, scene.project.canvas_height)
+        } else {
+            scene.canvas(vertical)
+        };
         let size = if scaled {
             preview_render_size(full_size)
         } else {
@@ -1459,6 +1471,7 @@ impl StudioState {
         self.recent_chat.clear();
         self.last_scene_switch_ms = None;
         self.output.reset_idle();
+        self.game.cancel();
         self.project_epoch += 1;
         let old = std::mem::replace(&mut self.project, project);
         self.publish_selection();
@@ -1654,6 +1667,7 @@ impl StudioState {
     }
 
     fn prune_media(&mut self) {
+        self.game.reconcile(&self.project);
         let slide = self.selected.as_deref().and_then(|id| self.project.slide(id));
         let inputs = if self.studio_mode { &mut self.preview_media } else { &mut self.media_sources };
         Self::retain_media(inputs, slide);
@@ -1796,6 +1810,12 @@ impl StudioState {
         let preview = self.studio_mode && monitor_preview;
 
         let capture_start = timing.as_ref().map(|_| Instant::now());
+        let from = if self.studio_mode && !preview {
+            &self.program_transition
+        } else {
+            &self.transition
+        };
+        let managed = self.game.sample(slide, from.as_ref().map(|t| &t.from));
         // The outgoing scene can have different sources with identical layer IDs.
         let media = if outgoing {
             let transition = if self.studio_mode && !preview {
@@ -1842,6 +1862,15 @@ impl StudioState {
                 LayerKind::Window { source_id, .. } => (VideoKind::Window, source_id),
                 _ => continue,
             };
+            if let Some(sample) = &managed {
+                if kind == VideoKind::Window && sample.matches(&layer.id, source_id) {
+                    *source_id = sample.key.clone();
+                    if let Some(frame) = &sample.frame {
+                        frames.entry(sample.key.clone()).or_insert_with(|| frame.as_ref().clone());
+                    }
+                    continue;
+                }
+            }
             // The renderer indexes frames by string. Namespace the IDs in this sampled slide
             // so a screen and a camera can use the same project source ID independently.
             let frame_id = format!("{kind:?}:{source_id}");

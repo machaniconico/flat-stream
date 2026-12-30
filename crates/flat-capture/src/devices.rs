@@ -289,7 +289,7 @@ mod win32 {
         .unwrap_or(0)
     }
 
-    fn window_pid(hwnd: isize) -> Option<u32> {
+    pub(super) fn window_pid(hwnd: isize) -> Option<u32> {
         let mut pid = 0;
         // SAFETY: The output pointer is writable for one DWORD.
         let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -597,4 +597,12 @@ mod tests {
         }
         assert_eq!(list_video_targets().len(), 3);
     }
+}
+
+#[cfg(windows)]
+pub use crate::game_windows::GameWindowOwner;
+
+#[cfg(windows)]
+pub(crate) fn game_window_pid(hwnd: u64) -> Option<u32> {
+    win32::window_pid(hwnd as isize)
 }

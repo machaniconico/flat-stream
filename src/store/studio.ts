@@ -32,7 +32,7 @@ import type {
   SoundPad,
   StudioMacro,
   AudioCaptureTarget,
-  VideoCaptureTarget,
+  VideoCaptureTarget, GameCaptureStatus,
   AudioMeters,
   AudioPluginHostStatus,
   AudioSourceConfig,
@@ -199,6 +199,7 @@ export interface StudioState {
   replayTransition(): Promise<void>;
 
   selectLayer(layerId: string | null): void;
+  addGameCaptureLayer(target: Pick<VideoCaptureTarget, "sourceSpec" | "name">): Promise<GameCaptureStatus | null>;
   addLayer(type: NewLayerType, target?: Pick<VideoCaptureTarget, "sourceSpec" | "name">): Promise<boolean>;
   /** onlySlideId を指定すると、その ID の層でも指定スライドだけを更新する(目隠しの全スライド同期をしない) */
   patchLayer(layerId: string, patch: (layer: Layer) => Layer, onlySlideId?: string, group?: symbol): void;
@@ -906,8 +907,7 @@ export const useStudio = create<StudioState>()((set, get) => {
   // (描画順は z に関係なく目隠しが最前面だが、保存データの z も目隠しを最前面に保つ)
   // 更新は現在のスライド内の層だけに限定する(patchLayer の onlySlideId)。同じ ID の目隠しが別スライドにあっても
   // 座標・z_index を現在のスライドの値で上書きしない(他スライドの目隠しはそのスライド自身の編集で保つ)
-  const keepPrivacyOnTop = (group: symbol) => {
-    const slide = currentSlide(get());
+  const keepPrivacyOnTop = (group: symbol, slide = currentSlide(get())) => {
     if (!slide) return;
     const masks = slide.layers.filter(isPrivacyLayer);
     const others = slide.layers.filter((l) => !isPrivacyLayer(l));
@@ -922,7 +922,96 @@ export const useStudio = create<StudioState>()((set, get) => {
     }
   };
 
-  const insertLayer = async (slide: Slide, layer: Layer) => {
+  const makeLayer = (slide: Slide, type: NewLayerType, target?: Pick<VideoCaptureTarget, "sourceSpec" | "name">) => {
+    // 既定の目隠し(PRIVACY_Z)より前面には置かない。置くと隠した内容が露出し得る
+    // (それより低い z の目隠しは keepPrivacyOnTop で繰り上げる)
+    const z = Math.min(
+      PRIVACY_Z - 1,
+      Math.max(0, ...slide.layers.filter((l) => !isPrivacyLayer(l)).map((l) => l.transform.z_index)) + 10,
+    );
+    const base = { id: makeId(type), group_id: null as string | null };
+    const sourceLayer = (name: string, kind: Layer["kind"]): Layer => ({
+      ...base, name, kind,
+      transform: defaultTransform({ x: 320, y: 180, width: 1280, height: 720, z_index: z }),
+    });
+    const layers: Record<NewLayerType, () => Layer> = {
+      widget: () => {
+        const { canvas_width, canvas_height } = get().project;
+        const width = Math.min(canvas_width * 0.85, canvas_height * 0.48);
+        return {
+          ...base, name: "ウィジェット", kind: defaultWidget(),
+          transform: defaultTransform({
+            x: (canvas_width - width) / 2, y: canvas_height * 0.1,
+            width, height: width * 0.36, z_index: z,
+          }),
+        };
+      },
+      screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
+      window: () => sourceLayer(target?.name.trim() || "ウィンドウ", {
+        kind: "window", source_id: target?.sourceSpec ?? "", title: target?.name ?? "",
+      }),
+      image: () => sourceLayer("画像", { kind: "image", path: "" }),
+      media: () => sourceLayer("メディア", {
+        kind: "media", path: "", playing: true, looping: true, volume: 1, muted: false,
+      }),
+      browser: () => sourceLayer("ブラウザ", {
+        kind: "browser", url: "", width: 1280, height: 720, fps: 30, css: "",
+      }),
+      guest: () => {
+        const room_id = createRoomId();
+        const guest_name = "ゲスト " + (slide.layers.filter((l) => l.kind.kind === "guest").length + 1);
+        const invite_url = defaultInvite(room_id, guest_name, api().backend === "tauri");
+        return sourceLayer(guest_name, { kind: "guest", room_id, guest_name, invite_url, audio_enabled: true, muted: false });
+      },
+      camera: () => {
+        const device_id = target?.sourceSpec ?? "camera-0";
+        const name = target && device_id !== "camera-0" ? target.name : "カメラ";
+        const kind = { kind: "camera" as const, device_id };
+        if (device_id.startsWith("dshow:video=")) return sourceLayer(name, kind);
+        return {
+          ...base, name, kind,
+          transform: defaultTransform({
+            x: 1368, y: 762, width: 480, height: 270, corner_radius: 24, z_index: z,
+          }),
+        };
+      },
+      text: () => ({
+        ...base,
+        name: "テキスト",
+        kind: { kind: "text", text: "NEW TEXT", font_size: 64, color: "#ffffff" },
+        transform: defaultTransform({ x: 710, y: 500, width: 500, height: 90, z_index: z }),
+      }),
+      color_card: () => ({
+        ...base,
+        name: "カラーカード",
+        kind: { kind: "color_card", color: "#1f4e5f" },
+        transform: defaultTransform({ x: 640, y: 360, width: 640, height: 360, z_index: z }),
+      }),
+      privacy: () => ({
+        ...base,
+        group_id: PRIVACY_GROUP,
+        name: "プライバシー目隠し",
+        kind: { kind: "color_card", color: "#262d3a" },
+        // Magic Move のフェードで中身が透けないよう、全スライドの既存最大 z より前面に置く(i32 上限でクランプ)
+        transform: defaultTransform({
+          x: 1320,
+          y: 60,
+          width: 540,
+          height: 160,
+          z_index: Math.min(
+            I32_MAX,
+            Math.max(
+              PRIVACY_Z,
+              ...get().project.slides.flatMap((s) => s.layers.map((l) => l.transform.z_index + 1)),
+            ),
+          ),
+        }),
+      }),
+    };
+    return layers[type]();
+  };
+
+  const insertLocal = (slide: Slide, layer: Layer) => {
     const group = Symbol();
     checkpoint(group);
     const privacy = isPrivacyLayer(layer);
@@ -931,8 +1020,13 @@ export const useStudio = create<StudioState>()((set, get) => {
       patchSlide(slideId, (s) => ({ ...s, layers: [...s.layers, layer] }));
     }
     // 追加した層の z が既存の目隠し以上なら目隠しを繰り上げる
-    if (!privacy) keepPrivacyOnTop(group);
-    set({ selectedLayerId: layer.id, tab: "inspector" });
+    if (!privacy) keepPrivacyOnTop(group, get().project.slides.find((s) => s.id === slide.id));
+    if (get().currentSlideId === slide.id) set({ selectedLayerId: layer.id, tab: "inspector" });
+    return targets;
+  };
+
+  const insertLayer = async (slide: Slide, layer: Layer) => {
+    const targets = insertLocal(slide, layer);
     return (await write("ソースの追加に失敗しました", async () => {
       for (const slideId of targets) await api().addLayer(slideId, layer);
       return true;
@@ -1768,92 +1862,23 @@ export const useStudio = create<StudioState>()((set, get) => {
     async addLayer(type, target) {
       const slide = currentSlide(get());
       if (!slide) return false;
-      // 既定の目隠し(PRIVACY_Z)より前面には置かない。置くと隠した内容が露出し得る
-      // (それより低い z の目隠しは keepPrivacyOnTop で繰り上げる)
-      const z = Math.min(
-        PRIVACY_Z - 1,
-        Math.max(0, ...slide.layers.filter((l) => !isPrivacyLayer(l)).map((l) => l.transform.z_index)) + 10,
-      );
-      const base = { id: makeId(type), group_id: null as string | null };
-      const sourceLayer = (name: string, kind: Layer["kind"]): Layer => ({
-        ...base, name, kind,
-        transform: defaultTransform({ x: 320, y: 180, width: 1280, height: 720, z_index: z }),
+      return insertLayer(slide, makeLayer(slide, type, target));
+    },
+
+    async addGameCaptureLayer(target) {
+      const slide = currentSlide(get());
+      if (!slide) return null;
+      const layer = makeLayer(slide, "window", target);
+      const engine = api();
+      const epoch = projectEpoch;
+      const current = () => epoch === projectEpoch && engine === api();
+      return enqueue(async () => {
+        if (!current()) return null;
+        const status = await engine.startGameCapture({ slideId: slide.id, layer, mode: "auto" }).catch(() => null);
+        if (!current() || !status) return null;
+        insertLocal(slide, layer);
+        return status;
       });
-      const layers: Record<NewLayerType, () => Layer> = {
-        widget: () => {
-          const { canvas_width, canvas_height } = get().project;
-          const width = Math.min(canvas_width * 0.85, canvas_height * 0.48);
-          return {
-            ...base, name: "ウィジェット", kind: defaultWidget(),
-            transform: defaultTransform({
-              x: (canvas_width - width) / 2, y: canvas_height * 0.1,
-              width, height: width * 0.36, z_index: z,
-            }),
-          };
-        },
-        screen: () => sourceLayer("画面キャプチャ", { kind: "screen", source_id: "screen-0" }),
-        window: () => sourceLayer(target?.name.trim() || "ウィンドウ", {
-          kind: "window", source_id: target?.sourceSpec ?? "", title: target?.name ?? "",
-        }),
-        image: () => sourceLayer("画像", { kind: "image", path: "" }),
-        media: () => sourceLayer("メディア", {
-          kind: "media", path: "", playing: true, looping: true, volume: 1, muted: false,
-        }),
-        browser: () => sourceLayer("ブラウザ", {
-          kind: "browser", url: "", width: 1280, height: 720, fps: 30, css: "",
-        }),
-        guest: () => {
-          const room_id = createRoomId();
-          const guest_name = "ゲスト " + (slide.layers.filter((l) => l.kind.kind === "guest").length + 1);
-          const invite_url = defaultInvite(room_id, guest_name, api().backend === "tauri");
-          return sourceLayer(guest_name, { kind: "guest", room_id, guest_name, invite_url, audio_enabled: true, muted: false });
-        },
-        camera: () => {
-          const device_id = target?.sourceSpec ?? "camera-0";
-          const name = target && device_id !== "camera-0" ? target.name : "カメラ";
-          const kind = { kind: "camera" as const, device_id };
-          if (device_id.startsWith("dshow:video=")) return sourceLayer(name, kind);
-          return {
-            ...base, name, kind,
-            transform: defaultTransform({
-              x: 1368, y: 762, width: 480, height: 270, corner_radius: 24, z_index: z,
-            }),
-          };
-        },
-        text: () => ({
-          ...base,
-          name: "テキスト",
-          kind: { kind: "text", text: "NEW TEXT", font_size: 64, color: "#ffffff" },
-          transform: defaultTransform({ x: 710, y: 500, width: 500, height: 90, z_index: z }),
-        }),
-        color_card: () => ({
-          ...base,
-          name: "カラーカード",
-          kind: { kind: "color_card", color: "#1f4e5f" },
-          transform: defaultTransform({ x: 640, y: 360, width: 640, height: 360, z_index: z }),
-        }),
-        privacy: () => ({
-          ...base,
-          group_id: PRIVACY_GROUP,
-          name: "プライバシー目隠し",
-          kind: { kind: "color_card", color: "#262d3a" },
-          // Magic Move のフェードで中身が透けないよう、全スライドの既存最大 z より前面に置く(i32 上限でクランプ)
-          transform: defaultTransform({
-            x: 1320,
-            y: 60,
-            width: 540,
-            height: 160,
-            z_index: Math.min(
-              I32_MAX,
-              Math.max(
-                PRIVACY_Z,
-                ...get().project.slides.flatMap((s) => s.layers.map((l) => l.transform.z_index + 1)),
-              ),
-            ),
-          }),
-        }),
-      };
-      return insertLayer(slide, layers[type]());
     },
 
     patchLayer(layerId, patch, onlySlideId, group) {

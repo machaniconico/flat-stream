@@ -120,6 +120,7 @@ fn native_host_capability_is_additive_and_probed() {
         let mut wire = serde_json::to_value(capabilities).unwrap();
         let fields = wire.as_object_mut().unwrap();
         assert_eq!(fields.remove("vstHostAvailable"), Some(json!(available)));
+        assert!(fields.remove("gameCaptureAvailable").unwrap().is_boolean());
         assert_eq!(fields.len(), 17);
         for key in [
             "availableEncoders",

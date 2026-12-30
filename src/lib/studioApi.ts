@@ -47,6 +47,7 @@ import type {
   SubtitleEntry,
   RendererPreference,
   RendererStatus,
+  GameCaptureCapability, GameCaptureStatus, GameCaptureStartRequest,
   SystemCapabilities,
   TextureShareCapability,
   VirtualCameraCapability,
@@ -182,6 +183,10 @@ export interface StudioApi {
   retryStreamReconnect(targetId?: string | null): Promise<OutputStatus>;
   exportDiagnosticBundle(): Promise<string>;
   selectRendererBackend?(preference: RendererPreference): Promise<RendererStatus>;
+  getGameCaptureCapability(): Promise<GameCaptureCapability>;
+  getGameCaptureStatus(): Promise<GameCaptureStatus>;
+  startGameCapture(request: GameCaptureStartRequest): Promise<GameCaptureStatus>;
+  stopGameCapture(): Promise<GameCaptureStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
   runPreflightCheck(streamUrl?: string): Promise<PreflightReport>;
   getOauthStatus?(): Promise<OAuthStatus>;
@@ -329,6 +334,10 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
     getAudioPluginStatus: () => invoke("get_audio_plugin_status"),
     restartAudioPluginHost: (sourceId, slotId) => invoke("restart_audio_plugin_host", { sourceId, slotId }),
+    getGameCaptureCapability: () => invoke("get_game_capture_capability"),
+    getGameCaptureStatus: () => invoke("get_game_capture_status"),
+    startGameCapture: (request) => invoke("start_game_capture", { request }),
+    stopGameCapture: () => invoke("stop_game_capture"),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
     runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),
     getOauthStatus: () => invoke("get_oauth_status"),

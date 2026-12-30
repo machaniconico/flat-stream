@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod game_windows;
 pub mod texture_share;
 pub mod native;
 pub mod native_linux;

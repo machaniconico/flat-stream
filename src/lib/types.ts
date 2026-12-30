@@ -671,7 +671,33 @@ export interface NativeAudioCapability {
   reason: string | null;
 }
 
+export type GameCaptureMode = "auto";
+export type GameCaptureState = "idle" | "starting" | "hook_active" |
+  "wgc_starting" | "wgc_fallback" | "unavailable";
+export type GameCaptureReason = "unsupported_platform" | "wgc_unavailable" |
+  "anti_cheat_guard" | "unsigned_hook" | "hook_timeout" | "hook_unavailable" |
+  "process_exited";
+export interface GameCaptureCapability {
+  available: boolean;
+  wgcAvailable: boolean;
+  hookAvailable: boolean;
+  defaultMode: GameCaptureMode;
+  reason: GameCaptureReason | null;
+}
+export interface GameCaptureStatus {
+  generation: number;
+  mode: GameCaptureMode;
+  state: GameCaptureState;
+  reason: GameCaptureReason | null;
+}
+export interface GameCaptureStartRequest {
+  slideId: string;
+  layer: Layer;
+  mode?: GameCaptureMode;
+}
+
 export interface SystemCapabilities {
+  gameCaptureAvailable: boolean;
   vstHostAvailable?: boolean;
   whipAvailable?: boolean;
   backgroundRemoval?: { backend: string; model: boolean };
