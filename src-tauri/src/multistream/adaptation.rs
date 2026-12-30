@@ -49,6 +49,7 @@ struct Replacement {
 }
 
 pub(super) struct Job {
+    first_missed: Instant,
     cancel: Arc<AtomicBool>,
     handle: JoinHandle<Option<Replacement>>,
 }
@@ -96,7 +97,15 @@ impl Job {
             sink.dropped = 0;
             return Err(std::io::Error::other("adjustment worker stopped"));
         }
-        Ok(Self { cancel, handle })
+        Ok(Self {
+            cancel,
+            handle,
+            first_missed: Instant::now()
+                + std::time::Duration::from_secs_f64(1.0 / f64::from(retry.config.fps)),
+        })
+    }
+    pub fn missed_frame(&self) -> bool {
+        Instant::now() >= self.first_missed
     }
     // The flag is false when the old encoder or a late orphan may still be running.
     pub fn reap(self) -> (Option<OutputStats>, bool) {
@@ -123,9 +132,14 @@ impl Target {
     }
     pub fn missed(&mut self, count: u64) {
         if self.sink.live() {
-            self.sink.dropped += count
+            self.sink.dropped = self.sink.dropped.saturating_add(count)
         } else if self.adjusting() {
-            self.sink.stats.dropped_frames += count
+            self.sink.stats.dropped_frames = self.sink.stats.dropped_frames.saturating_add(count);
+            self.sink.stats.render_dropped_frames = self
+                .sink
+                .stats
+                .render_dropped_frames
+                .map(|n| n.saturating_add(count))
         }
     }
     pub fn cancel(&self) {
@@ -190,7 +204,7 @@ impl Target {
         }
         let Some(result) = a.job.take().unwrap().handle.join().ok().flatten() else {
             self.sink.unconfirmed = true;
-            self.fail(STOP_FAILED.into());
+            self.terminal(STOP_FAILED.into(), Code::StopUnconfirmed);
             return;
         };
         if let Some(stats) = result.final_stats {
@@ -206,8 +220,7 @@ impl Target {
             Some(a.failure())
         };
         if let Some(encoder) = result.encoder {
-            add_counts(&mut self.previous, &self.sink.stats);
-            self.previous.elapsed_ms += self.sink.stats.elapsed_ms;
+            Self::accumulate(&mut self.previous, &self.sink.stats);
             self.sink.install(encoder);
             self.sink.error = warning;
             self.rebase();

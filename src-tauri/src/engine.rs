@@ -124,6 +124,8 @@ pub struct StudioEngine {
     pub(crate) chat: Mutex<ChatManager>,
     pub(crate) scene: Arc<Mutex<StudioState>>,
     pub(crate) updater: Mutex<Option<crate::updater::UpdateCheck>>,
+    pub(crate) manual_output: bool,
+    pub(crate) fail_retry_worker: std::sync::atomic::AtomicBool,
     pub(crate) worker: Mutex<Option<Worker>>,
 }
 
@@ -290,7 +292,7 @@ pub(crate) struct StudioState {
     program_transition: Option<Transition>,
     pending_swap: Option<String>,
     preview_media: HashMap<String, MediaInput>,
-    renderer: CompositorRenderer,
+    pub(crate) renderer: CompositorRenderer,
     capture_devices: CaptureDevices,
     media_sources: HashMap<String, MediaInput>,
     assets: stinger::Assets,
@@ -492,6 +494,8 @@ impl StudioEngine {
             scene,
             updater: Mutex::new(None),
             worker: Mutex::new(None),
+            manual_output: false,
+            fail_retry_worker: Default::default(),
         }
     }
 

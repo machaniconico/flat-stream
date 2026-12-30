@@ -1,3 +1,4 @@
+import { StreamHealthModal } from "./StreamHealthModal";
 import { useEffect, useState } from "react";
 import { effectiveRecordingConfig } from "../lib/codecs";
 import { formatClock } from "../lib/format";
@@ -9,13 +10,14 @@ export const DROP_RATE_WARN_PERCENT = 5;
 export const DROP_RATE_MIN_FRAMES = 100;
 
 export function StatusBar() {
+  const [healthOpen, setHealthOpen] = useState(false);
   const output = useStudio((s) => s.output);
   const renderer = useStudio((s) => s.capabilities?.renderer);
   const config: OutputConfig & { recording_override?: RecordingEncoderConfig } = useStudio((s) => s.project.output);
   const rec = output?.recording;
   const live = output?.streaming;
   const targets = output?.streamTargets ?? [];
-  const reconnecting = targets.filter((t) => t.reconnecting).length;
+  const reconnecting = targets.filter((t) => t.reconnecting).length + Number(!!output?.reconnecting);
   const errors = targets.filter((t) => t.last_error && !t.reconnecting && !t.live && !t.adjusting).length;
   const sinks = [rec, live].filter((sink) => sink?.live);
   const dropped = sinks.reduce((sum, sink) => sum + (sink?.dropped_frames ?? 0), 0);
@@ -41,6 +43,7 @@ export function StatusBar() {
     ? buildSparklinePoints(telemetry.map((sample) => sample.bitrateKbps), 56, 16)
     : "";
   return (
+    <>
     <footer aria-label="出力ステータス" className="num flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line bg-panel px-3 py-1.5 text-xs text-muted">
       {output?.virtualCameraLive && <span role="status" title={output.virtualCameraDevice ?? undefined}
         className="rounded border border-mon px-1.5 font-semibold text-mon">VCAM</span>}
@@ -75,6 +78,11 @@ export function StatusBar() {
         <polyline points={sparkline} fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" />
       </svg>}
       {warnDrops && <span role="status" className="whitespace-nowrap font-semibold text-warn">ドロップ率警告</span>}
+      <button type="button" aria-label="配信ヘルスを開く" aria-haspopup="dialog"
+        className="btn btn-quiet text-ink focus-visible:ring-2 focus-visible:ring-select"
+        onClick={() => setHealthOpen(true)}>配信ヘルス</button>
     </footer>
+    {healthOpen && <StreamHealthModal onClose={() => setHealthOpen(false)} />}
+    </>
   );
 }

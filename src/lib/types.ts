@@ -493,7 +493,19 @@ export interface StreamTargetRequest {
   id: string; platform: StreamPlatform; name: string; orientation: StreamOrientation; enabled: boolean;
   url_base?: string; stream_key?: string; url?: string; video_bitrate_kbps?: number;
 }
-export interface StreamTargetStatus {
+export type OutputErrorCode = "connection_failed" | "all_targets_failed" | "render_failed" | "encoder_failed" | "stop_unconfirmed" | "output_error";
+
+interface OutputMeasurements {
+  render_dropped_frames?: number | null;
+  encode_dropped_frames?: number | null;
+  network_dropped_frames?: number | null;
+  actual_fps?: number | null;
+  actual_bitrate_kbps?: number | null;
+}
+
+export interface StreamTargetStatus extends OutputMeasurements {
+  retry_available?: boolean;
+  last_error_code?: OutputErrorCode | null;
   effective_video_bitrate_kbps?: number;
   adjusting?: boolean;
   id: string; name: string; platform: StreamPlatform; orientation: StreamOrientation;
@@ -511,7 +523,7 @@ export interface RecordingFileResult {
   warning?: string;
 }
 
-export interface OutputStats {
+export interface OutputStats extends OutputMeasurements {
   recording_files?: RecordingFileResult[];
   warning?: string;
   video_frames: number;
@@ -549,6 +561,13 @@ export interface CaptureStatus {
 
 /** OutputStatus / SystemCapabilities は Rust 側で camelCase */
 export interface OutputStatus {
+  reconnecting?: boolean;
+  reconnectAttempts?: number;
+  nextRetryInMs?: number | null;
+  retryAvailable?: boolean;
+  singleStreamLive?: boolean;
+  streamingErrorCode?: OutputErrorCode | null;
+  recordingErrorCode?: OutputErrorCode | null;
   effectiveVideoBitrateKbps?: number;
   streamingAdjusting?: boolean;
   textureShareLive?: boolean;
@@ -562,6 +581,7 @@ export interface OutputStatus {
   streaming: OutputStats;
   streamTargets?: StreamTargetStatus[];
   recordingError: string | null;
+  recordingInterrupted?: boolean;
   streamingError: string | null;
   highlightSeconds: number;
   capture: CaptureStatus;

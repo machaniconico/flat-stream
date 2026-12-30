@@ -507,6 +507,19 @@ pub async fn stop_streaming(studio: Studio<'_>) -> StudioResult<OutputStats> {
 }
 
 #[tauri::command]
+pub async fn retry_stream_reconnect(
+    studio: Studio<'_>,
+    target_id: Option<String>,
+) -> StudioResult<OutputStatus> {
+    blocking(studio, move |engine| engine.retry_stream_reconnect(target_id)).await
+}
+
+#[tauri::command]
+pub async fn export_diagnostic_bundle(studio: Studio<'_>) -> StudioResult<String> {
+    blocking(studio, StudioEngine::export_diagnostic_bundle).await
+}
+
+#[tauri::command]
 pub fn get_output_stats(studio: Studio<'_>) -> OutputStatus {
     studio.get_output_stats()
 }

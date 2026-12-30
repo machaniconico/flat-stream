@@ -5,6 +5,8 @@ use flat_output::{
 };
 use std::sync::mpsc;
 
+const ROLLOVER_WARNING: &str = "録画の自動分割に失敗しました";
+
 #[doc(hidden)]
 pub trait RecordingProbe: Send + Sync + 'static {
     fn segment_elapsed(&self, _segment_index: u32, default: Duration) -> Duration {
@@ -140,7 +142,8 @@ impl Session {
                 FfmpegOutput::record_file(config.clone(), &base).map_err(err)?,
             )
         };
-        let mut stats = encoder.stats().clone();
+        let mut stats = encoder.stats();
+        stats.render_dropped_frames = Some(0);
         stats.recording_files.push(file_result(&path));
         let session = Self {
             base,
@@ -152,7 +155,11 @@ impl Session {
             size_limit: u64::from(settings.split_size_mb) * 1_000_000,
             remux: settings.record_format == RecordFormat::Mkv && settings.auto_remux_mp4,
             segment_start: Duration::ZERO,
-            previous: OutputStats::default(),
+            previous: OutputStats {
+                render_dropped_frames: Some(0),
+                encode_dropped_frames: Some(0),
+                ..Default::default()
+            },
             pending: None,
             finalizers: Vec::new(),
         };
@@ -210,7 +217,13 @@ impl Session {
         })
     }
 
-    fn handoff(&mut self, encoder: &mut FfmpegOutput, stats: &mut OutputStats, elapsed: Duration) {
+    fn handoff(
+        &mut self,
+        encoder: &mut FfmpegOutput,
+        stats: &mut OutputStats,
+        dropped: &mut u64,
+        elapsed: Duration,
+    ) {
         let Some(pending) = &self.pending else { return };
         let result = match pending.ready.try_recv() {
             Ok(result) => result,
@@ -222,7 +235,13 @@ impl Session {
             Ok(None) => (),
             Ok(Some(next)) => {
                 let old = std::mem::replace(encoder, next.encoder);
-                crate::multistream::add_counts(&mut self.previous, old.stats());
+                let mut completed = old.stats();
+                Sink::add_render_drops(&mut completed, std::mem::take(dropped));
+                crate::multistream::add_counts(&mut self.previous, &completed);
+                // A failed first write must still freeze the completed segment.
+                stats.dropped_frames = self.previous.dropped_frames;
+                stats.render_dropped_frames = self.previous.render_dropped_frames;
+                stats.encode_dropped_frames = self.previous.encode_dropped_frames;
                 self.finalizers.push(Finalizer {
                     target: old.recording_target().expect("recording file"),
                     worker: thread::spawn(move || old.finish().map(drop).map_err(err)),
@@ -232,13 +251,15 @@ impl Session {
                 self.segment_start = elapsed;
                 stats.recording_files.push(file_result(&self.path));
             }
-            Err(error) => stats.warning = Some(format!("録画の自動分割に失敗しました: {error}")),
+            Err(_) => stats.warning = Some(ROLLOVER_WARNING.into()),
         }
     }
 
-    fn update(&mut self, current: &OutputStats, stats: &mut OutputStats, elapsed: Duration) {
+    fn update(&mut self, mut current: OutputStats, stats: &mut OutputStats, elapsed: Duration) {
         let mut totals = self.previous.clone();
-        crate::multistream::add_counts(&mut totals, current);
+        // The sink adds the active segment's render drops at snapshot time.
+        current.render_dropped_frames = Some(0);
+        crate::multistream::add_counts(&mut totals, &current);
         totals.started_at_ms = stats.started_at_ms;
         totals.live = true;
         totals.recording_files = std::mem::take(&mut stats.recording_files);
@@ -265,7 +286,7 @@ impl Session {
         if time_hit || size_hit {
             match self.prepare() {
                 Ok(pending) => self.pending = Some(pending),
-                Err(e) => stats.warning = Some(format!("録画の自動分割に失敗しました: {e}")),
+                Err(_) => stats.warning = Some(ROLLOVER_WARNING.into()),
             }
         }
     }
@@ -288,8 +309,7 @@ impl Session {
                         target.remove_if_empty();
                     }
                 }
-                Ok(Err(e)) => stats.warning = Some(format!("録画の自動分割に失敗しました: {e}")),
-                Err(_) => stats.warning = Some("Recording preparation stopped".into()),
+                Ok(Err(_)) | Err(_) => stats.warning = Some(ROLLOVER_WARNING.into()),
             }
         }
         let mut result = Ok(());
@@ -316,19 +336,27 @@ impl Session {
 }
 
 impl Sink {
+    pub(super) fn check_rollover_warning(&mut self) {
+        if self.stats.warning.as_deref() == Some(ROLLOVER_WARNING) {
+            self.error_code = Some(Code::EncoderFailed);
+            self.error = Some(Code::EncoderFailed.message().into());
+        }
+    }
+
     pub(super) fn write(&mut self, frame: &Frame, audio: &[&[f32]]) {
         let Some(start) = self.started else { return };
         let elapsed = self.accumulated + start.elapsed();
         if let Some(encoder) = &mut self.encoder {
             if let Some(session) = &mut self.session {
-                session.handoff(encoder, &mut self.stats, elapsed);
+                session.handoff(encoder, &mut self.stats, &mut self.dropped, elapsed);
             }
             match encoder.write_realtime_tracks(frame, audio) {
                 Ok(()) => {
                     if let Some(session) = &mut self.session {
                         session.update(encoder.stats(), &mut self.stats, elapsed);
+                        self.check_rollover_warning();
                     } else {
-                        self.stats = encoder.stats().clone();
+                        self.stats = encoder.stats();
                     }
                 }
                 Err(error) => self.fail(err(error)),

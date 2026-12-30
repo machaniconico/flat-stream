@@ -1,3 +1,5 @@
+import { buildDiagnosticBundle, EXPORT_FAILURE, safeOutputMessage } from "./diagnostics";
+import { version } from "../../package.json";
 import { validStreamUrl } from "./streamUrl";
 export { validStreamUrl } from "./streamUrl";
 import { platformGuides } from "./platformGuides";
@@ -28,7 +30,7 @@ import type {
   ExportInfo,
   LiveSubtitleState,
   MeterReading,
-  OutputStats,
+  OutputStats, OutputStatus, SystemCapabilities,
   PreflightCheckItem,
   PreflightReport,
   Project,
@@ -394,7 +396,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   let lastTrigger: number | null = null;
   let nextMarker = 0;
   const arrivals: number[] = [];
-  type Target = Sink & { status: StreamTargetStatus; invalid: boolean; secrets: string[] };
+  let singleStreamUrl: string | null = null;
+  type Target = Sink & { url: string; status: StreamTargetStatus; invalid: boolean; secrets: string[] };
   let targets: Target[] = [];
   const streamLive = () => sinks.streaming.stats.live || targets.some((t) => t.stats.live);
   const capturing = () => replayBufferActive || sinks.recording.stats.live || streamLive();
@@ -454,6 +457,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     lastSceneSwitch = null;
     bufferedMs = 0;
     targets = [];
+    singleStreamUrl = null;
     sinks.recording = { stats: emptyStats(), startedAt: 0 };
     sinks.streaming = { stats: emptyStats(), startedAt: 0 };
     return clone(project);
@@ -500,7 +504,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     validateEncoder({ ...project.output, video_bitrate_kbps: rate });
     const parsed = new URL(raw);
     return {
-      startedAt: at, stats: { ...emptyStats(), live: true, started_at_ms: at },
+      url: raw, startedAt: at, stats: { ...emptyStats(), live: true, started_at_ms: at },
       secrets: [key, ...parsed.pathname.split("/").filter(Boolean).slice(1),
         ...parsed.searchParams.values()].filter(Boolean),
       invalid: parsed.hostname.toLowerCase().endsWith(".invalid"),
@@ -509,14 +513,21 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         endpoint: streamUrlBaseForStorage(url || base),
         video_bitrate_kbps: rate,
         ...(adaptive() && { effective_video_bitrate_kbps: rate }),
+        reconnecting: false, reconnect_attempts: 0, next_retry_in_ms: null, retry_available: false, last_error_code: null,
         live: true, frames_written: 0, dropped_frames: 0, elapsed_ms: 0, last_error: null,
       },
     };
   };
 
+  const message = (code: "connection_failed" | "all_targets_failed") =>
+    safeOutputMessage(code, [project.output.rtmp_url ?? "", ...targets.map(t => t.url)], targets.flatMap(t => t.secrets));
   const refreshTarget = (t: Target, stopping = false) => {
     const stats = snapshot(t, t.status.video_bitrate_kbps);
-    if (t.invalid && !stopping) t.status.last_error = "Connection failed";
+    if (t.invalid && !stopping) {
+      t.status.last_error = message("connection_failed");
+      t.status.last_error_code = "connection_failed";
+    }
+    t.status.retry_available = t.invalid && !stopping;
     stats.live = !stopping && !t.invalid && stats.live;
     t.stats = stats;
     t.status = {
@@ -527,10 +538,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     return { ...t.status };
   };
 
-  const aggregate = (stopping = false) => {
+  const aggregate = (stopping = false, rows = targets, commit = true) => {
     const sum = emptyStats();
-    sum.started_at_ms = Math.min(...targets.map((t) => t.startedAt));
-    for (const t of targets) {
+    sum.started_at_ms = Math.min(...rows.map((t) => t.startedAt));
+    for (const t of rows) {
       refreshTarget(t, stopping);
       sum.live ||= t.stats.live;
       sum.elapsed_ms = Math.max(sum.elapsed_ms, t.stats.elapsed_ms);
@@ -538,8 +549,10 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         sum[key] += t.stats[key];
       }
     }
-    project.output.stream_enabled = sum.live;
-    freezeBufferIfIdle();
+    if (commit) {
+      project.output.stream_enabled = sum.live;
+      freezeBufferIfIdle();
+    }
     return sum;
   };
 
@@ -689,6 +702,55 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         reject(error instanceof Error ? error.message : error);
       }
     });
+
+  const capabilities = (): SystemCapabilities => ({
+    backgroundRemoval: { backend: "builtin-heuristic", model: false },
+    availableEncoders: ["x264"],
+    encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
+    os: "browser",
+    renderer: { ...renderer },
+    nativeCapture: {
+      backend: null, available: false, screen: false, window: false, permission: "unknown",
+      reason: "デスクトップ版で利用できます。",
+    },
+    nativeAudio: {
+      backend: null, available: false, perApp: false, exclude: false, system: false,
+      reason: "デスクトップ版で利用できます。",
+    },
+    whisperCliAvailable: false,
+    ffmpegAvailable: false,
+    ffprobeAvailable: false,
+    recordingAvailable: true,
+    streamingAvailable: true,
+    videoSources: VIDEO_TARGETS.map((target) => target.sourceSpec),
+    audioBuses: ["monitor", "stream", "record"],
+    capture: captureStatus(),
+  });
+  const outputSnapshot = (commit: boolean): OutputStatus => {
+    const rows = commit ? targets : targets.map(t => ({ ...t, status: { ...t.status }, stats: { ...t.stats } }));
+    const streaming = rows.length ? aggregate(false, rows, commit) : snapshot(sinks.streaming);
+    if (commit) detectHighlight();
+    return {
+      ...(!rows.length && streaming.live && adaptive() && { effectiveVideoBitrateKbps: project.output.video_bitrate_kbps }),
+      ...(rows.length && { streamTargets: rows.map((t) => ({ ...t.status })) }),
+      textureShareLive: textureShareName !== null, textureShareName,
+      virtualCameraLive: virtualCameraDevice !== null,
+      virtualCameraDevice,
+      recordingPaused: pausedAt !== null,
+      replayBufferActive,
+      activeEncoder: project.output.encoder === "auto" && (streaming.live || sinks.recording.stats.live)
+        ? "x264" : project.output.encoder,
+      recording: snapshot(sinks.recording),
+      streaming,
+      recordingError: null, recordingErrorCode: null,
+      singleStreamLive: !rows.length && streaming.live, reconnecting: false, reconnectAttempts: 0,
+      nextRetryInMs: null, retryAvailable: false,
+      streamingErrorCode: rows.length && !streaming.live ? "all_targets_failed" : null,
+      streamingError: rows.length && !streaming.live ? message("all_targets_failed") : null,
+      highlightSeconds: highlightSeconds(),
+      capture: captureStatus(),
+    };
+  };
 
   const api: StudioApi = {
     backend: "browser",
@@ -1172,6 +1234,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       const resolved = enabled.map((t) => resolveTarget(t, at));
       if (!capturing()) outputSince = at;
       sinks.streaming = { stats: emptyStats(), startedAt: 0 };
+      singleStreamUrl = null;
       targets = resolved;
       project.output.stream_enabled = true;
       return targets.map((t) => ({ ...t.status }));
@@ -1197,66 +1260,49 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         const error = codecError(project.output, target);
         if (error) throw error;
         targets = [];
+        singleStreamUrl = target;
         return start("streaming");
       }),
     stopStreaming: () => call(() => {
+      singleStreamUrl = null;
       if (!targets.length) return stop("streaming");
       const stats = aggregate(true);
       targets = [];
       return stats;
     }),
-    getOutputStats: () =>
-      call(() => {
-        const streaming = targets.length ? aggregate() : snapshot(sinks.streaming);
-        detectHighlight();
-        return {
-          ...(!targets.length && streaming.live && adaptive() && { effectiveVideoBitrateKbps: project.output.video_bitrate_kbps }),
-          ...(targets.length && { streamTargets: targets.map((t) => ({ ...t.status })) }),
-          textureShareLive: textureShareName !== null, textureShareName,
-          virtualCameraLive: virtualCameraDevice !== null,
-          virtualCameraDevice,
-          recordingPaused: pausedAt !== null,
-          replayBufferActive,
-          activeEncoder: project.output.encoder === "auto" && (streaming.live || sinks.recording.stats.live)
-            ? "x264" : project.output.encoder,
-          recording: snapshot(sinks.recording),
-          streaming,
-          recordingError: null,
-          streamingError: targets.length && !streaming.live ? "All stream targets failed" : null,
-          highlightSeconds: highlightSeconds(),
-          capture: captureStatus(),
-        };
-      }),
+    getOutputStats: () => call(() => outputSnapshot(true)),
+    async retryStreamReconnect(targetId) {
+      if (targetId == null) {
+        if (targets.length) throw new Error("A stream target is required");
+      } else {
+        const t = targets.find(t => t.status.id === targetId);
+        if (!t) throw new Error("Unknown stream target");
+        if (t.invalid) {
+          t.status.reconnect_attempts = Math.min(0xffffffff, (t.status.reconnect_attempts ?? 0) + 1);
+          refreshTarget(t);
+        }
+      }
+      return outputSnapshot(false);
+    },
+    async exportDiagnosticBundle() {
+      try {
+        return buildDiagnosticBundle({
+          mode: "browser", os: "browser", appVersion: version, exportedAtMs: now(),
+          outputSettings: project.output, outputStatus: outputSnapshot(false), renderer,
+          capabilities: capabilities(), singleStreamUrl, streamTargetUrls: targets.map(t => t.url),
+          secretCandidates: targets.flatMap(t => t.secrets),
+        });
+      } catch {
+        throw new Error(EXPORT_FAILURE);
+      }
+    },
     selectRendererBackend: (preference) => call(() => {
       requireIdle();
       renderer.preference = preference;
       renderer.fallbackReason = preference === "software" ? null : demoFallback;
       return { ...renderer };
     }),
-    getSystemCapabilities: () =>
-      call(() => ({
-        backgroundRemoval: { backend: "builtin-heuristic", model: false },
-        availableEncoders: ["x264"],
-        encodersByCodec: { h264: ["x264"], h265: ["x264"], av1: ["x264"], vp9: ["x264"] },
-        os: "browser",
-        renderer: { ...renderer },
-        nativeCapture: {
-          backend: null, available: false, screen: false, window: false, permission: "unknown",
-          reason: "デスクトップ版で利用できます。",
-        },
-        nativeAudio: {
-          backend: null, available: false, perApp: false, exclude: false, system: false,
-          reason: "デスクトップ版で利用できます。",
-        },
-        whisperCliAvailable: false,
-        ffmpegAvailable: false,
-        ffprobeAvailable: false,
-        recordingAvailable: true,
-        streamingAvailable: true,
-        videoSources: VIDEO_TARGETS.map((target) => target.sourceSpec),
-        audioBuses: ["monitor", "stream", "record"],
-        capture: captureStatus(),
-      })),
+    getSystemCapabilities: () => call(capabilities),
     runPreflightCheck: (streamUrl) =>
       call<PreflightReport>(() => {
         const { rtmp_url, fps, video_bitrate_kbps } = project.output;

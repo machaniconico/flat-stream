@@ -851,9 +851,20 @@ pub(super) fn start(
             video: None,
             audio: Vec::new(),
             finished: false,
-            stats: OutputStats::new(),
+            stats: OutputStats {
+                encode_dropped_frames: Some(0),
+                ..OutputStats::new()
+            },
+            progress: None,
             file_id,
         };
+        output.progress = output
+            .session
+            .process
+            .child
+            .stdout
+            .take()
+            .map(super::progress::Reader::start);
         output.video = Some(InputWriter::spawn(video, false, control.clone())?);
         for pipe in pipes {
             #[cfg(test)]

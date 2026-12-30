@@ -193,3 +193,49 @@ it("serializes take overrides and leaves legacy IPC payloads unchanged", async (
     ["transition_to_program", { durationMs: 500, easing: "spring" }],
   ]);
 });
+
+it("stream health commands use exact retry arguments and zero argument export", async () => {
+  const handler = read("src-tauri/src/lib.rs").match(/tauri::generate_handler!\[([\s\S]*?)\]/)?.[1];
+  const commands = read("src-tauri/src/commands.rs");
+  for (const [command, expected] of [
+    ["retry_stream_reconnect", ["target_id"]],
+    ["export_diagnostic_bundle", []],
+  ] as const) {
+    expect(handler).toMatch(new RegExp(`\\bcommands::${command}\\b`));
+    const signature = commands.match(new RegExp(
+      `#\\[tauri::command\\]\\s*pub async fn ${command}\\(([\\s\\S]*?)\\)\\s*->`,
+    ))?.[1];
+    expect(signature).toBeDefined();
+    expect(signature).not.toMatch(/AppHandle/);
+    const names = signature!.split(",").map((part) => part.split(":")[0]!.trim()).filter(Boolean);
+    expect(names).toContain("studio");
+    expect(names.filter((name) => name !== "studio")).toEqual(expected);
+  }
+
+  const status = { reconnecting: true, nextRetryInMs: 0 };
+  const diagnostic = '{"schema_version":1}\n';
+  const invoke = vi.fn()
+    .mockResolvedValueOnce(status)
+    .mockResolvedValueOnce(status)
+    .mockResolvedValueOnce(status)
+    .mockResolvedValueOnce(diagnostic);
+  const api = createTauriApi(invoke);
+  expect(Object.keys(api)).toEqual(expect.arrayContaining(["retryStreamReconnect", "exportDiagnosticBundle"]));
+  expect(await api.retryStreamReconnect()).toBe(status);
+  expect(await api.retryStreamReconnect(null)).toBe(status);
+  expect(await api.retryStreamReconnect("t2")).toBe(status);
+  expect(await Reflect.apply(api.exportDiagnosticBundle, api, [1, 2, 3])).toBe(diagnostic);
+  expect(invoke.mock.calls).toEqual([
+    ["retry_stream_reconnect", { targetId: null }],
+    ["retry_stream_reconnect", { targetId: null }],
+    ["retry_stream_reconnect", { targetId: "t2" }],
+    ["export_diagnostic_bundle"],
+  ]);
+});
+
+it("keeps the rust core contract fixture byte identical", async () => {
+  const { createHash } = await import("node:crypto");
+  const bytes = readFileSync(`${process.cwd()}/src/test/fixtures/rust-core.json`);
+  expect(createHash("sha256").update(bytes).digest("hex"))
+    .toBe("67d323ecdfc581dded765cf729b3c9df0f3aeb2bab44e66502b2f0bcdb58468c");
+});

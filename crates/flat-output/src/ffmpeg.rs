@@ -35,11 +35,13 @@ type RecordingId = win_plan::FileIdentity;
 type RecordingId = (u64, u64);
 use crate::rtmp::{RtmpUrl, StreamUrl};
 use crate::stats::OutputStats;
+mod progress;
 use crate::OutputError;
 use flat_core::{
     AudioCodec, ColorMetadataMode, H264Profile, NvencMultipass, OutputConfig, RateControlMode,
     RecordFormat, VideoCodec, VideoEncoderKind,
 };
+pub use progress::FfmpegProgress;
 use VideoEncoderKind::*;
 
 use flat_render::Frame;
@@ -1282,6 +1284,7 @@ pub struct FfmpegOutput {
     stderr: Option<JoinHandle<String>>,
     finished: bool,
     stats: OutputStats,
+    progress: Option<progress::Reader>,
     /// Identity of the recording file, captured when the session starts so
     /// later renames of the recording path cannot hide it from clip exports.
     file_id: Option<RecordingId>,
@@ -1384,6 +1387,11 @@ impl FfmpegOutput {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        if !matches!(target, OutputTarget::File(_))
+            && config.extra_output_args.iter().any(|a| a == "-progress")
+        {
+            command.stdout(Stdio::piped());
+        }
         if reservation.is_some_and(|file| !file.target.unchanged()) {
             return Err(OutputError::InvalidConfig(
                 "Recording reservation changed".into(),
@@ -1464,9 +1472,14 @@ impl FfmpegOutput {
                 audio: Vec::new(),
                 stderr: None,
                 finished: false,
-                stats: OutputStats::new(),
+                stats: OutputStats {
+                    encode_dropped_frames: Some(0),
+                    ..OutputStats::new()
+                },
+                progress: None,
                 file_id,
             };
+            output.progress = output.child.stdout.take().map(progress::Reader::start);
             let stdin = output.child.stdin.take().expect("ffmpeg stdin is piped");
             let mut stderr = output.child.stderr.take().expect("ffmpeg stderr is piped");
             output.stderr = Some(
@@ -1522,7 +1535,10 @@ impl FfmpegOutput {
         )
     }
 
-    pub fn stream_url(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+    pub fn stream_url(mut config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+        config
+            .extra_output_args
+            .extend(["-stats_period", "0.5", "-progress", "pipe:1"].map(String::from));
         Self::new(config, OutputTarget::Stream(StreamUrl::parse(url)?))
     }
 
@@ -1531,7 +1547,10 @@ impl FfmpegOutput {
         Self::new(config, OutputTarget::File(path.as_ref().to_path_buf()))
     }
 
-    pub fn stream_rtmp(config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+    pub fn stream_rtmp(mut config: FfmpegConfig, url: &str) -> Result<Self, OutputError> {
+        config
+            .extra_output_args
+            .extend(["-stats_period", "0.5", "-progress", "pipe:1"].map(String::from));
         let parsed = RtmpUrl::parse(url)?;
         Self::new(config, OutputTarget::Rtmp(parsed))
     }
@@ -1549,10 +1568,13 @@ impl FfmpegOutput {
             if targets_recording(target, self.file_id, path))
     }
 
-    pub fn stats(&self) -> &OutputStats {
-        &self.stats
+    pub fn stats(&self) -> OutputStats {
+        let mut stats = self.stats.clone();
+        if let Some(reader) = &self.progress {
+            (stats.actual_fps, stats.actual_bitrate_kbps) = reader.rates();
+        }
+        stats
     }
-
     pub fn write_video_frame(&mut self, frame: &Frame) -> Result<(), OutputError> {
         if self.finished {
             return Err(OutputError::AlreadyFinished);
@@ -1614,6 +1636,9 @@ impl FfmpegOutput {
         frame: &Frame,
         audio: &[f32],
     ) -> Result<(), OutputError> {
+        if !matches!(self.target, OutputTarget::File(_)) {
+            return self.write_realtime_frame(frame, audio);
+        }
         self.validate_tracks(&[audio])?;
         self.write_video_frame(frame)?;
         self.write_tracks(&[audio])
@@ -1639,7 +1664,13 @@ impl FfmpegOutput {
         let video = self.video.as_ref().ok_or(OutputError::AlreadyFinished)?;
 
         self.validate_tracks(tracks)?;
-        if video.backlogged(frame.data.len(), MAX_VIDEO_BYTES)
+        // Bound low-resolution latency as well as total queue memory.
+        let limit = if matches!(self.target, OutputTarget::File(_)) {
+            MAX_VIDEO_BYTES
+        } else {
+            MAX_VIDEO_BYTES.min(frame.data.len().saturating_mul(60))
+        };
+        if video.backlogged(frame.data.len(), limit)
             || self.audio.iter().zip(tracks).any(|(writer, audio)| {
                 writer.backlogged(
                     std::mem::size_of_val(*audio),
@@ -1650,6 +1681,10 @@ impl FfmpegOutput {
             #[cfg(windows)]
             self.session.check()?;
             self.stats.record_drop();
+            self.stats.encode_dropped_frames = self
+                .stats
+                .encode_dropped_frames
+                .map(|n| n.saturating_add(1));
             return Ok(());
         }
         self.write_video_frame(frame)?;

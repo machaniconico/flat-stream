@@ -1,10 +1,21 @@
+use crate::diagnostics::{self, OutputErrorCode as Code};
+#[doc(hidden)]
+pub enum OutputTickFault {
+    Mix {
+        message: String,
+    },
+    Render {
+        width: u32,
+        height: u32,
+        message: String,
+    },
+}
 use crate::engine::{
     epoch_ms, err, lock, missing, CaptureStatus, StudioEngine, StudioResult, StudioState,
 };
 use crate::multistream::{
     adaptive, aggregate, spawn_stream, validate_ids, ReconnectClock, ReconnectPolicy, Resolved,
-    StreamResilience, StreamSpawner, StreamTargetRequest, StreamTargetStatus, SystemReconnectClock,
-    Target,
+    StreamResilience, StreamSpawner, StreamTargetRequest, StreamTargetStatus, Target,
 };
 use flat_audio::BusOutputs;
 use flat_capture::texture_share::{
@@ -153,6 +164,7 @@ pub use recording::RecordingProbe;
 
 #[derive(Default)]
 struct Sink {
+    interrupted: bool,
     session: Option<recording::Session>,
     manual_ticks: bool,
     encoder: Option<FfmpegOutput>,
@@ -163,6 +175,7 @@ struct Sink {
     started: Option<Instant>,
     accumulated: Duration,
     error: Option<String>,
+    error_code: Option<Code>,
     dropped: u64,
 }
 
@@ -188,6 +201,21 @@ pub(crate) struct OutputPipeline {
 #[serde(rename_all = "camelCase")]
 pub struct OutputStatus {
     #[serde(default)]
+    pub reconnecting: bool,
+    #[serde(default)]
+    pub reconnect_attempts: u32,
+    #[serde(default)]
+    pub next_retry_in_ms: Option<u64>,
+    #[serde(default)]
+    pub retry_available: bool,
+    #[serde(default)]
+    pub single_stream_live: bool,
+    #[serde(default)]
+    pub streaming_error_code: Option<Code>,
+    #[serde(default)]
+    pub recording_error_code: Option<Code>,
+
+    #[serde(default)]
     pub texture_share_live: bool,
     #[serde(default)]
     pub texture_share_name: Option<String>,
@@ -207,6 +235,8 @@ pub struct OutputStatus {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stream_targets: Vec<StreamTargetStatus>,
     pub recording_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recording_interrupted: bool,
     pub streaming_error: Option<String>,
     pub highlight_seconds: f32,
     pub capture: CaptureStatus,
@@ -750,7 +780,9 @@ impl StudioEngine {
         backend: Arc<dyn TextureShareBackend>,
         name: Option<String>,
     ) -> StudioResult<()> {
-        self.open_texture(name, |config| TextureShareOutput::start_with(backend, config))
+        self.open_texture(name, |config| {
+            TextureShareOutput::start_with(backend, config)
+        })
     }
 
     fn open_texture(
@@ -931,7 +963,15 @@ impl StudioEngine {
             &settings,
             config.clone(),
             probe,
-        )?;
+        )
+        .map_err(|raw| {
+            diagnostics::safe_error(
+                &raw,
+                Code::EncoderFailed,
+                &settings.rtmp_url.iter().cloned().collect::<Vec<_>>(),
+            )
+            .unwrap_or_default()
+        })?;
         sink.manual_ticks = manual_ticks;
         self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
@@ -951,11 +991,16 @@ impl StudioEngine {
     }
 
     pub fn start_streaming(&self, url: Option<String>) -> StudioResult<OutputStats> {
-        self.start_streaming_adaptive_with(
-            url,
-            Arc::new(spawn_stream),
-            Arc::new(SystemReconnectClock::new()),
-        )
+        self.start_streaming_resilient(url, Arc::new(spawn_stream), StreamResilience::default())
+    }
+    #[doc(hidden)]
+    pub fn start_streaming_resilient(
+        &self,
+        url: Option<String>,
+        spawn: Arc<StreamSpawner>,
+        resilience: StreamResilience,
+    ) -> StudioResult<OutputStats> {
+        self.start_single(url, &*spawn, Some((spawn.clone(), resilience)))
     }
     #[doc(hidden)]
     pub fn start_streaming_adaptive_with(
@@ -1075,16 +1120,16 @@ impl StudioEngine {
             .as_deref()
             .or(settings.rtmp_url.as_deref())
             .ok_or("A stream URL is required")?;
-        let url = StreamUrl::parse(url).map_err(err)?;
+        let url = StreamUrl::parse(url).map_err(|_| "Invalid stream URL")?;
         config.validate_stream(&url).map_err(err)?;
         if adaptive(&settings) && owned.is_none() {
             return Err("Dynamic bitrate requires start_streaming_adaptive_with".into());
         }
         let resolved = Resolved::single(&settings, config.clone(), url)?;
         self.reap_streams()?;
-        let target = Target::start(resolved, spawn, owned.filter(|_| adaptive(&settings)));
-        if let Some(error) = target.sink.error {
-            return Err(error);
+        let target = Target::start(resolved, spawn, owned);
+        if !target.sink.live() {
+            return Err(target.sink.error.unwrap_or_default());
         }
         self.start_output_privacy_monitor();
         let mut scene = lock(&self.scene);
@@ -1160,7 +1205,7 @@ impl StudioEngine {
         if adaptive(&settings) && retry.is_none() {
             return Err("Dynamic bitrate requires start_multi_stream_resilient".into());
         }
-        let retry = retry.filter(|(_, r)| adaptive(&settings) || r.policy.delay_ms(1).is_some());
+
         self.reap_streams()?;
         let targets: Vec<_> = resolved
             .into_iter()
@@ -1184,10 +1229,13 @@ impl StudioEngine {
         }
         scene.output.targets = targets;
         scene.sync_output_flags();
-        Ok(scene.output.targets.iter().map(Target::status).collect())
+        Ok(Self::output_snapshot(&mut scene).stream_targets)
     }
     // Called with worker and scene locked, so an idle worker cannot retire during restart.
     fn ensure_worker(&self, worker: &mut Option<Worker>) -> StudioResult<()> {
+        if self.manual_output {
+            return Ok(());
+        }
         if worker
             .as_ref()
             .is_none_or(|w| w.shutdown.load(Ordering::Acquire))
@@ -1271,8 +1319,7 @@ impl StudioEngine {
                 scene.output_tick();
             }
             let sink = &mut scene.output.recording;
-            sink.stats = sink.snapshot();
-            sink.stats.live = false;
+            sink.freeze();
             sink.manual_ticks = false;
             let stats = sink.stats.clone();
             let encoder = sink.encoder.take();
@@ -1290,13 +1337,16 @@ impl StudioEngine {
             let _ = cleanup.worker.join();
         }
         let Some(encoder) = encoder else {
-            joined?;
-            let scene = lock(&self.scene);
+            let mut scene = lock(&self.scene);
+            if let Err(error) = joined {
+                scene.output.recording.fail(error);
+            }
             let sink = &scene.output.recording;
-            return sink
-                .error
-                .clone()
-                .map_or_else(|| Ok(sink.stats.clone()), Err);
+            return if sink.error_code.is_some() {
+                Err(scene.recording_stop_error())
+            } else {
+                Ok(sink.stats.clone())
+            };
         };
         let result = if let Some(session) = session {
             session.finish(Some(encoder), &mut stats).map(|()| stats)
@@ -1305,8 +1355,13 @@ impl StudioEngine {
         };
         let mut scene = lock(&self.scene);
         let sink = &mut scene.output.recording;
+        let result = result.and_then(|stats| joined.map(|()| stats));
         match &result {
-            Ok(stats) => sink.stats = stats.clone(),
+            Ok(stats) => {
+                sink.stats = stats.clone();
+                sink.interrupted = false;
+                sink.check_rollover_warning();
+            }
             Err(error) => sink.fail(error.clone()),
         }
         let path = result
@@ -1314,11 +1369,93 @@ impl StudioEngine {
             .ok()
             .and_then(|stats| stats.recording_files.first());
         scene.record_event("STOPPED", path.map(|file| file.path.as_str()));
-        result.and_then(|stats| joined.map(|()| stats))
+        result.map_err(|_| scene.recording_stop_error())
     }
 
-    pub fn get_output_stats(&self) -> OutputStatus {
+    #[doc(hidden)]
+    pub fn new_with_manual_output_ticks_for_test() -> Self {
+        let mut engine = Self::new();
+        engine.manual_output = true;
+        engine
+    }
+    #[doc(hidden)]
+    pub fn fail_next_retry_worker_start_for_test(&self) {
+        self.fail_retry_worker.store(true, Ordering::Release);
+    }
+    #[doc(hidden)]
+    pub fn tick_output_health_for_test(&self, missed_slots: u64, fault: Option<OutputTickFault>) {
         let mut scene = lock(&self.scene);
+        scene.output.missed(missed_slots);
+        scene.tick_with_fault(fault);
+    }
+    pub fn retry_stream_reconnect(&self, target_id: Option<String>) -> StudioResult<OutputStatus> {
+        let mut worker = lock(&self.worker);
+        let mut scene = lock(&self.scene);
+        let output = &mut scene.output;
+        let target = match target_id {
+            Some(id) => output
+                .targets
+                .iter_mut()
+                .find(|t| !id.is_empty() && t.id() == id)
+                .ok_or("Unknown stream target")?,
+            None if output.targets.is_empty() => &mut output.streaming,
+            None => return Err("A stream target is required".into()),
+        };
+        if target.poll_cleanup_blocked()
+            || (target.eligible() && (output.unreaped || !output.retiring.is_empty()))
+        {
+            return Err(STOP_UNCONFIRMED.into());
+        }
+        if target.eligible() {
+            if (!target.active() && self.fail_retry_worker.swap(false, Ordering::AcqRel))
+                || self.ensure_worker(&mut worker).is_err()
+            {
+                return Err("Could not schedule stream retry".into());
+            }
+            target.request_retry();
+            scene.sync_output_flags();
+            if let Some(w) = worker.as_ref() {
+                w.thread.thread().unpark();
+            }
+        }
+        Ok(Self::output_snapshot(&mut scene))
+    }
+    pub fn get_output_stats(&self) -> OutputStatus {
+        Self::output_snapshot(&mut lock(&self.scene))
+    }
+    pub fn export_diagnostic_bundle(&self) -> StudioResult<String> {
+        let (settings, status, renderer, single, urls, secrets, at) = {
+            let mut scene = lock(&self.scene);
+            let status = Self::output_snapshot(&mut scene);
+            let output = &scene.output;
+            let url = |t: &Target| t.sink.secrets.first().cloned();
+            let urls: Vec<_> = output.targets.iter().map(url).collect();
+            (
+                scene.project.output.clone(),
+                status,
+                crate::RendererStatus::from(scene.renderer.info()),
+                url(&output.streaming),
+                urls,
+                output.secrets(),
+                epoch_ms(),
+            )
+        };
+        let caps = self.get_system_capabilities();
+        diagnostics::build_diagnostic_bundle(diagnostics::DiagnosticBundleInput {
+            mode: "desktop",
+            os: std::env::consts::OS,
+            app_version: Some(env!("CARGO_PKG_VERSION")),
+            exported_at_ms: at as f64,
+            output_settings: &settings,
+            output_status: &status,
+            capabilities: Some(&caps),
+            renderer: Some(Some(&renderer)),
+            single_stream_url: single.as_deref(),
+            stream_target_urls: &urls.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            secret_candidates: &secrets.iter().map(String::as_str).collect::<Vec<_>>(),
+        })
+    }
+    fn output_snapshot(scene: &mut StudioState) -> OutputStatus {
         let virtual_camera_device = scene
             .output
             .camera
@@ -1326,7 +1463,57 @@ impl StudioEngine {
             .and_then(|camera| camera.is_live().then(|| camera.device().to_owned()));
         let output = &scene.output;
         let texture_share_name = output.texture_name();
+        let mut streaming = output.streaming.snapshot();
+        let single = output.streaming.status_for(&streaming);
+        let snapshots: Vec<_> = output.targets.iter().map(Target::snapshot).collect();
+        let mut rows: Vec<_> = output
+            .targets
+            .iter()
+            .zip(&snapshots)
+            .map(|(t, s)| t.status_for(s))
+            .collect();
+        let mut secrets = output.secrets();
+        secrets.extend(scene.project.output.rtmp_url.clone());
+        let safe = |msg: &Option<String>| {
+            msg.as_deref()
+                .and_then(|m| diagnostics::safe_display(m, &secrets))
+        };
+        for row in &mut rows {
+            if row.last_error_code == Some(Code::StopUnconfirmed) {
+                row.last_error = Some(Code::StopUnconfirmed.message().into());
+            }
+            row.last_error = safe(&row.last_error);
+        }
+        let mut error = single.last_error;
+        let mut code = single.last_error_code;
+        if code == Some(Code::StopUnconfirmed) {
+            error = Some(Code::StopUnconfirmed.message().into());
+        }
+        if !rows.is_empty() {
+            streaming = crate::multistream::aggregate_snapshots(&snapshots);
+            let mut installed = rows.iter().filter(|r| r.live && !r.adjusting);
+            streaming.actual_fps = installed
+                .clone()
+                .try_fold(f64::INFINITY, |a, r| Some(a.min(r.actual_fps?)))
+                .filter(|n| n.is_finite());
+            streaming.actual_bitrate_kbps = installed
+                .clone()
+                .next()
+                .and_then(|_| installed.try_fold(0., |a, r| Some(a + r.actual_bitrate_kbps?)))
+                .filter(|n| n.is_finite());
+            if !output.stream_live() && rows.iter().any(|r| r.last_error_code.is_some()) {
+                code = Some(Code::AllTargetsFailed);
+                error = Some(Code::AllTargetsFailed.message().into());
+            }
+        }
         OutputStatus {
+            reconnecting: single.reconnecting,
+            reconnect_attempts: single.reconnect_attempts,
+            next_retry_in_ms: single.next_retry_in_ms,
+            retry_available: single.retry_available,
+            single_stream_live: single.live,
+            recording_error_code: output.recording.error_code,
+            streaming_error_code: code,
             texture_share_live: texture_share_name.is_some(),
             texture_share_name,
             virtual_camera_live: virtual_camera_device.is_some(),
@@ -1355,23 +1542,20 @@ impl StudioEngine {
                 })
                 .unwrap_or(scene.project.output.encoder),
             recording: output.recording.snapshot(),
-            recording_error: output.recording.error.clone(),
+            recording_error: safe(&output.recording.error),
+            recording_interrupted: output.recording.interrupted,
             streaming_adjusting: output.streaming.adjusting(),
-            effective_video_bitrate_kbps: output.streaming.effective_rate(),
-            stream_targets: output.targets.iter().map(Target::status).collect(),
-            streaming: if output.targets.is_empty() {
-                output.streaming.snapshot()
-            } else {
-                aggregate(&output.targets)
-            },
-            streaming_error: if output.targets.is_empty() {
-                output.streaming.sink.error.clone()
-            } else if !output.stream_live() && output.targets.iter().any(|t| t.sink.error.is_some())
-            {
-                Some("All stream targets failed".into())
-            } else {
-                None
-            },
+            // Pair measured FFmpeg throughput with its encoder reference. Without
+            // measurements a fixed-rate stream uses the UI's configured target.
+            effective_video_bitrate_kbps: single.effective_video_bitrate_kbps.or_else(|| {
+                (single.live
+                    && single.actual_bitrate_kbps.is_some()
+                    && single.video_bitrate_kbps > 0)
+                    .then_some(single.video_bitrate_kbps)
+            }),
+            stream_targets: rows,
+            streaming,
+            streaming_error: safe(&error),
             highlight_seconds: output
                 .highlight
                 .as_ref()
@@ -1620,6 +1804,22 @@ fn retire(mut target: Target) -> std::sync::mpsc::Receiver<(Target, bool)> {
 }
 
 impl OutputPipeline {
+    fn secrets(&self) -> Vec<String> {
+        self.targets
+            .iter()
+            .chain([&self.streaming])
+            .flat_map(|t| t.sink.secrets.clone())
+            .collect()
+    }
+    fn missed(&mut self, count: u64) {
+        if self.recording.encoder.is_some() && self.recording.started.is_some() {
+            self.recording.dropped = self.recording.dropped.saturating_add(count);
+        }
+        self.streaming.missed(count);
+        for t in &mut self.targets {
+            t.missed(count);
+        }
+    }
     pub(crate) fn reset_idle(&mut self) {
         let old = std::mem::take(self);
         self.recording.cleanup = old.recording.cleanup;
@@ -1771,12 +1971,30 @@ impl Sink {
             stats.elapsed_ms = (self.accumulated
                 + self.started.map_or(Duration::ZERO, |t| t.elapsed()))
             .as_millis() as u64;
-            stats.dropped_frames = stats.dropped_frames.saturating_add(self.dropped);
+            Self::add_render_drops(&mut stats, self.dropped);
         }
         stats
     }
 
+    fn add_render_drops(stats: &mut OutputStats, count: u64) {
+        stats.dropped_frames = stats.dropped_frames.saturating_add(count);
+        stats.render_dropped_frames = Some(
+            stats
+                .render_dropped_frames
+                .unwrap_or_default()
+                .saturating_add(count),
+        );
+    }
+
+    fn freeze(&mut self) {
+        self.stats = self.snapshot();
+        self.stats.live = false;
+        self.dropped = 0;
+    }
+
     fn fail(&mut self, error: String) {
+        self.interrupted = true;
+        self.freeze();
         if let Some(encoder) = self.encoder.take() {
             // The worker lock serializes restart/stop; neither joins under scene.
             #[cfg(all(test, windows))]
@@ -1795,13 +2013,23 @@ impl Sink {
             });
             self.cleanup = Some(recording::Cleanup { worker, targets });
         }
-        self.error = Some(error);
-        self.stats = self.snapshot();
-        self.stats.live = false;
+        self.error_code = Some(Code::EncoderFailed);
+        self.error = diagnostics::safe_error(&error, Code::EncoderFailed, &[]);
     }
 }
 
 impl StudioState {
+    fn recording_stop_error(&self) -> String {
+        let mut secrets = self.output.secrets();
+        secrets.extend(self.project.output.rtmp_url.clone());
+        self.output
+            .recording
+            .error
+            .as_deref()
+            .and_then(|msg| diagnostics::safe_display(msg, &secrets))
+            .unwrap_or_default()
+    }
+
     fn record_event(&self, state: &str, path: Option<&str>) {
         self.obs.hub.publish(
             64,
@@ -1838,6 +2066,9 @@ impl StudioState {
         ))
     }
     fn output_tick(&mut self) {
+        self.tick_with_fault(None)
+    }
+    fn tick_with_fault(&mut self, fault: Option<OutputTickFault>) {
         if !self.output.active() {
             return;
         }
@@ -1850,12 +2081,12 @@ impl StudioState {
         let samples = config.audio_sample_rate + self.output.audio_remainder;
         let frames = (samples / config.fps) as usize;
         self.output.audio_remainder = samples % config.fps;
-        if let Err(error) = self.deliver_frames(size, frames) {
+        if let Err(error) = self.deliver_frames(size, frames, fault) {
             self.output.camera = None;
-            self.fail_program(error.clone());
+            self.fail_program(error.clone(), Code::OutputError);
             for target in &mut self.output.targets {
                 if target.sink.live() || target.adjusting() {
-                    target.fail(error.clone());
+                    target.terminal(error.clone(), Code::OutputError);
                 }
             }
         }
@@ -1865,19 +2096,37 @@ impl StudioState {
         }
         self.sync_output_flags();
     }
-    fn fail_program(&mut self, error: String) {
+    fn fail_program(&mut self, error: String, code: Code) {
         if self.output.recording.encoder.is_some() {
-            self.output.recording.fail(error.clone());
+            let rec = &mut self.output.recording;
+            if code == Code::RenderFailed && rec.started.is_some() {
+                rec.dropped = rec.dropped.saturating_add(1);
+            }
+            rec.fail(error.clone());
+            rec.error_code = Some(code);
+            rec.error = diagnostics::safe_error(&error, code, &[]);
         }
-        if self.output.streaming.active() {
-            self.output.streaming.fail(error);
+        if self.output.streaming.sink.live() || self.output.streaming.adjusting() {
+            if code == Code::RenderFailed {
+                self.output.streaming.missed(1);
+            }
+            self.output.streaming.terminal(error, code);
         }
         self.output.replay = false;
     }
-    fn deliver_frames(&mut self, size: (u32, u32), frames: usize) -> StudioResult<()> {
+    fn deliver_frames(
+        &mut self,
+        size: (u32, u32),
+        frames: usize,
+        fault: Option<OutputTickFault>,
+    ) -> StudioResult<()> {
+        if let Some(OutputTickFault::Mix { message }) = fault {
+            return Err(message);
+        }
         let program = self.output.replay
             || self.output.recording.encoder.is_some()
-            || self.output.streaming.active();
+            || self.output.streaming.sink.live()
+            || self.output.streaming.adjusting();
         let capture = self.output.capturing();
         let audio = if capture {
             Some(self.mix_tracks(frames, self.project.output.record_audio_tracks)?)
@@ -1902,7 +2151,7 @@ impl StudioState {
         }
         let mut program_frame = None;
         for dims in sizes {
-            let result = if dims.0 >= dims.1 {
+            let result = if let Some(OutputTickFault::Render{message,..})=fault.as_ref().filter(|f|matches!(f,OutputTickFault::Render{width,height,..} if (*width,*height)==dims)){Err(message.clone())}else if dims.0 >= dims.1 {
                 self.render_program_dual(Some(dims), None)
                     .map(|pair| pair.0)
             } else {
@@ -1936,12 +2185,13 @@ impl StudioState {
                 Err(error) => {
                     for target in &mut self.output.targets {
                         if (target.sink.live() || target.adjusting()) && target.size() == dims {
+                            target.missed(1);
                             target.fail(error.clone());
                         }
                     }
                     if dims == size {
                         self.output.camera = None;
-                        self.fail_program(error);
+                        self.fail_program(error, Code::RenderFailed);
                     }
                 }
             }
@@ -1960,7 +2210,7 @@ impl StudioState {
                 }
             });
             if let Err(error) = self.output.send(frame, audio, &tracks) {
-                self.fail_program(error);
+                self.fail_program(error, Code::OutputError);
             }
             if let Some(db) = peak {
                 self.detect_highlight(db);
@@ -1996,14 +2246,7 @@ impl Worker {
                         }
                         let missed = (started.elapsed().as_nanos() / interval.as_nanos()) as u64;
                         let output = &mut scene.output;
-                        if output.recording.encoder.is_some() && output.recording.started.is_some()
-                        {
-                            output.recording.dropped += missed;
-                        }
-                        output.streaming.missed(missed);
-                        for target in &mut output.targets {
-                            target.missed(missed);
-                        }
+                        output.missed(missed);
                         if !output.active() {
                             stop.store(true, Ordering::Release);
                             break;
@@ -2230,7 +2473,9 @@ mod preflight_tests {
                     Auto => assert_eq!(profile, auto),
                     Game => assert_eq!(out.fps, 60),
                     Talk => assert_eq!(out.fps, 30),
-                    Presentation => assert!(matches!(profile.3, "balanced_stream" | "high_quality")),
+                    Presentation => {
+                        assert!(matches!(profile.3, "balanced_stream" | "high_quality"))
+                    }
                     Quality2k if tier == High => assert_eq!(profile, (2560, 60, 14000, "fast")),
                     Quality2k => assert_eq!(out.height, 1440),
                     Quality4k if tier == Ultra => {
@@ -3082,7 +3327,9 @@ mod tests {
         canvas.portrait.height = 256;
         let landscape_size = Some((canvas.landscape.width, canvas.landscape.height));
         let portrait_size = Some((canvas.portrait.width, canvas.portrait.height));
-        let dual = SoftwareRenderer::new().render_dual(&scene.project, 0).unwrap();
+        let dual = SoftwareRenderer::new()
+            .render_dual(&scene.project, 0)
+            .unwrap();
         let dimensions = |frame: &Frame| (frame.width, frame.height);
 
         let (landscape, portrait) = scene
@@ -3845,7 +4092,11 @@ mod unconfirmed_reap_tests {
         session.assert_starts_refused();
     }
 }
-#[path = "output/rate_control_acceptance.rs"] #[cfg(test)] mod rate_control_acceptance;
+#[cfg(test)]
+mod platform_rtmp_acceptance;
 #[path = "output/quality_tuning_acceptance.rs"]
-#[cfg(test)] mod quality_tuning_acceptance;
-#[cfg(test)] mod platform_rtmp_acceptance;
+#[cfg(test)]
+mod quality_tuning_acceptance;
+#[path = "output/rate_control_acceptance.rs"]
+#[cfg(test)]
+mod rate_control_acceptance;

@@ -175,6 +175,8 @@ export interface StudioApi {
   startStreaming(url: string | null): Promise<OutputStats>;
   stopStreaming(): Promise<OutputStats>;
   getOutputStats(): Promise<OutputStatus>;
+  retryStreamReconnect(targetId?: string | null): Promise<OutputStatus>;
+  exportDiagnosticBundle(): Promise<string>;
   selectRendererBackend?(preference: RendererPreference): Promise<RendererStatus>;
   getSystemCapabilities(): Promise<SystemCapabilities>;
   runPreflightCheck(streamUrl?: string): Promise<PreflightReport>;
@@ -317,6 +319,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     startStreaming: (url) => invoke("start_streaming", { url }),
     stopStreaming: () => invoke("stop_streaming"),
     getOutputStats: () => invoke("get_output_stats"),
+    retryStreamReconnect: (targetId) => invoke("retry_stream_reconnect", { targetId: targetId ?? null }),
+    exportDiagnosticBundle: () => invoke("export_diagnostic_bundle"),
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
     getSystemCapabilities: () => invoke("get_system_capabilities"),
     runPreflightCheck: (streamUrl) => invoke("run_preflight_check", { streamUrl: streamUrl ?? null }),

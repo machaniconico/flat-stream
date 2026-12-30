@@ -1,3 +1,4 @@
+import { isCurrentStreamOutput, resetStreamTelemetry, sampleStreamOutput, type StreamTelemetryState, type StreamOutputCursor } from "../lib/streamTelemetry";
 import { textureName } from "../lib/localSettings";
 import { definition, streamError } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
@@ -117,6 +118,8 @@ export interface StudioState {
   updatePrivacyGuard(patch: Partial<DirectorConfig["privacy_guard"]>): void;
   updateAutoHighlight(patch: Partial<DirectorConfig["auto_highlight"]>): void;
   output: OutputStatus | null;
+  streamTelemetry: StreamTelemetryState;
+  retryStreamReconnect(targetId?: string | null): Promise<void>;
   recordingPath: string | null;
   rendererPreference: RendererPreference;
   selectRendererBackend(preference: RendererPreference): Promise<void>;
@@ -277,6 +280,7 @@ let revision = 0;
 // プロジェクトの世代。切替(読込・プリセット適用)で進める。書き込みは積んだ時の世代を捕捉し、
 // 実行時・完了時に世代が変わっていたらエンジンへ送らず結果も「元に戻す」も捨てる(write / switchProject で一元判定)
 let projectEpoch = 0;
+let recordingStoppedManually = false;
 export const getProjectEpoch = () => projectEpoch;
 // レイヤーごとの最新の移動(commitRect)。同じ層への新しい移動が始まったら古いスナップ応答を捨てる
 let moveSeq = 0;
@@ -286,6 +290,8 @@ const latestMove = new Map<string, number>();
 let layerEditSeq = 0;
 // 状態取得の世代。操作の前後で進め、操作より古い応答で状態を巻き戻さない
 let outputSeq = 0;
+// ポーリングではキュー待ちの再接続を無効にしない
+let streamActionEpoch = 0;
 let updateSession = 0;
 let chatSeq = 0;
 let whisperSeq = 0;
@@ -327,6 +333,7 @@ const initialData = () => ({
   completedTopicIds: [] as string[],
   keystroke: null,
   output: null,
+  streamTelemetry: resetStreamTelemetry(),
   recordingPath: null,
   rendererPreference: "auto" as RendererPreference,
   capabilities: null,
@@ -443,6 +450,23 @@ export const needsLivePolling = (
 
 export const useStudio = create<StudioState>()((set, get) => {
   const api = () => get().api;
+  const beginStreamAction = () => {
+    streamActionEpoch++;
+    outputSeq++;
+    setPending("streaming", true);
+  };
+  const outputRequest = () => ({ projectEpoch, outputSeq: ++outputSeq });
+  function acceptOutput(cursor: StreamOutputCursor, output: OutputStatus) {
+    if (!isCurrentStreamOutput(cursor, { projectEpoch, outputSeq })) return false;
+    const state = get();
+    if (output.recording.live) recordingStoppedManually = false;
+    const streamSecrets = { ...state.streamSecrets };
+    for (const old of state.output?.streamTargets ?? []) {
+      if (!output.streamTargets?.some(t => t.id === old.id)) delete streamSecrets[old.id];
+    }
+    set({ output, streamSecrets, streamTelemetry: sampleStreamOutput(state.streamTelemetry, cursor, output, state.project.output) });
+    return true;
+  }
   let monitorSeq = 0;
   let monitorChange: Promise<void> | undefined;
   const monitorRequest = (request: (engine: StudioApi) => Promise<OsMonitorStatus>, poll = false): Promise<void> => {
@@ -565,6 +589,7 @@ export const useStudio = create<StudioState>()((set, get) => {
       try {
         const project = await task();
         projectEpoch++;
+        recordingStoppedManually = false;
         return project;
       } catch (error) {
         if (label === undefined) throw error;
@@ -801,11 +826,14 @@ export const useStudio = create<StudioState>()((set, get) => {
     clearClipFrames();
     revision++;
     projectEpoch++;
+    recordingStoppedManually = false;
     liveSubtitleMissed = false;
     liveSubtitleSkipped = false;
     subtitleBeforeClear = null;
     set((s) => ({
       project,
+      output: null,
+      streamTelemetry: resetStreamTelemetry({ projectEpoch, outputSeq: ++outputSeq }),
       streamSecrets: {},
       keystroke: null,
       currentSlideId: project.slides[0]?.id ?? "",
@@ -2154,11 +2182,13 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async toggleRecording() {
-      if (get().pending.recording) return;
+      // A superseding poll can leave the previous live snapshot visible after stop.
+      if (get().pending.recording || (recordingStoppedManually && get().output?.recording.live)) return;
       setPending("recording", true);
       try {
         if (get().output?.recording.live) {
           const stats = await enqueue(() => api().stopRecording());
+          recordingStoppedManually = true;
           const files = stats.recording_files ?? [];
           const paths = files.flatMap((file) => file.remux_path ? [file.path, file.remux_path] : [file.path]);
           const warnings = [...new Set([stats.warning, ...files.map((file) => file.warning)].filter(Boolean))];
@@ -2176,6 +2206,7 @@ export const useStudio = create<StudioState>()((set, get) => {
           const path = record_path === `recording.${extension}`
             ? `flat-stream-${stamp}.${extension}` : record_path;
           await enqueue(() => api().startRecording(path));
+          recordingStoppedManually = false;
           set({ recordingPath: path });
         }
       } catch (error) {
@@ -2234,7 +2265,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     async startMultiStream(requests, config) {
       if (get().pending.streaming) return "配信処理中です";
-      setPending("streaming", true);
+      beginStreamAction();
       try {
         await enqueue(async () => {
           await persistTargets(requests);
@@ -2255,7 +2286,7 @@ export const useStudio = create<StudioState>()((set, get) => {
 
     async stopStreamTarget(id) {
       if (get().pending.streaming) return "配信処理中です";
-      setPending("streaming", true);
+      beginStreamAction();
       try {
         const stopped = await enqueue(() => api().stopStreamTarget(id));
         get().setStreamSecret(id, "");
@@ -2269,7 +2300,7 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async startStreaming(url, config) {
-      setPending("streaming", true);
+      beginStreamAction();
       try {
         if (!isOnAir(get().output)) {
           // ストリームキーは保存対象の設定に入れない(JSON 書き出しで漏れるため)
@@ -2289,14 +2320,23 @@ export const useStudio = create<StudioState>()((set, get) => {
     },
 
     async stopStreaming() {
-      setPending("streaming", true);
+      beginStreamAction();
       try {
-        await enqueue(() => api().stopStreaming());
-        set({ streamSecrets: {} });
-      } catch (error) {
-        notify("error", `配信の停止: ${String(error)}`);
-      } finally {
+        const epoch = projectEpoch;
+        const streaming = await enqueue(() => api().stopStreaming());
+        if (epoch !== projectEpoch) return;
+        const cursor = outputRequest();
+        set(({ output }) => ({
+          streamSecrets: {}, streamTelemetry: resetStreamTelemetry(cursor),
+          output: output && { ...output, streaming: { ...streaming, live: false }, streamTargets: [],
+            singleStreamLive: false, reconnecting: false, reconnectAttempts: 0, nextRetryInMs: null,
+            retryAvailable: false, streamingAdjusting: false, effectiveVideoBitrateKbps: undefined,
+            streamingError: null, streamingErrorCode: null },
+        }));
         await get().pollOutput();
+      } catch {
+        notify("error", "配信を停止できませんでした");
+      } finally {
         setPending("streaming", false);
       }
     },
@@ -2353,28 +2393,36 @@ export const useStudio = create<StudioState>()((set, get) => {
       }
     },
 
+    async retryStreamReconnect(targetId) {
+      const epoch = projectEpoch;
+      const actionEpoch = streamActionEpoch;
+      await enqueue(async () => {
+        if (epoch !== projectEpoch || actionEpoch !== streamActionEpoch) return;
+        const cursor = outputRequest();
+        const output = await (targetId === undefined ? api().retryStreamReconnect() : api().retryStreamReconnect(targetId));
+        acceptOutput(cursor, output);
+      });
+    },
+
     async pollOutput() {
       try {
-        const epoch = projectEpoch;
-        const seq = ++outputSeq;
+        const cursor = outputRequest();
         const before = get().output;
         const output = await api().getOutputStats();
-        if (epoch !== projectEpoch || seq !== outputSeq) return;
-        const ended = before?.streamTargets?.filter((old) => !output.streamTargets?.some((t) => t.id === old.id));
-        if (ended?.length) {
-          const streamSecrets = { ...get().streamSecrets };
-          for (const { id } of ended) delete streamSecrets[id];
-          set({ output, streamSecrets });
-        } else {
-          set({ output });
-        }
+        if (!acceptOutput(cursor, output)) return;
         if (api().backend === "tauri" && isCapturing(output) &&
           get().project.privacy_guard?.enabled && !get().osMonitorStatus?.running) {
           // Native output startup can restart the monitor after a manual stop.
           void get().getOsMonitorStatus();
         }
-        if (output.recordingError && output.recordingError !== before?.recordingError) {
-          notify("error", `録画が中断しました: ${output.recordingError}`);
+        if (output.recordingError) {
+          const changed = output.recordingError !== before?.recordingError;
+          if (output.recording.live) {
+            if (changed) notify("info", output.recordingError);
+          } else if (output.recordingInterrupted === true &&
+            (!before?.recordingInterrupted || before.recording.live || changed)) {
+            notify("error", `録画が中断しました: ${output.recordingError}`);
+          }
         }
         for (const target of output.streamTargets ?? []) {
           if (target.last_error && target.last_error !== before?.streamTargets?.find((t) => t.id === target.id)?.last_error) {
@@ -2388,7 +2436,7 @@ export const useStudio = create<StudioState>()((set, get) => {
         }
         if (get().project.auto_highlight?.enabled && (isCapturing(output) || isCapturing(before))) {
           const { highlights } = await api().getProject();
-          if (epoch !== projectEpoch) return;
+          if (!isCurrentStreamOutput(cursor, { projectEpoch, outputSeq })) return;
           const current = get().project.highlights;
           if (appendNew(current, highlights) !== current) {
             patchProject((p) => ({ highlights: mergeOrdered(p.highlights, highlights) }));
@@ -2569,6 +2617,8 @@ export async function resetStudio(api: StudioApi) {
   latest.clear();
   latestMove.clear();
   updateSession++;
+  projectEpoch++;
+  recordingStoppedManually = false;
   useStudio.setState({ ...initialData(), api });
   await useStudio.getState().init();
 }

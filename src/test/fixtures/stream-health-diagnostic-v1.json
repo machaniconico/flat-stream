@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "exported_at_ms": 1700000000000,
+  "app": { "name": "Flat Stream", "version": "0.4.0", "mode": "desktop" },
+  "os": "linux",
+  "capabilities": {
+    "ffmpeg_available": false, "ffprobe_available": false, "recording_available": false,
+    "streaming_available": false, "available_encoders": [], "native_capture": false, "native_audio": false
+  },
+  "renderer": { "backend": "software", "gpu_error_count": 0 },
+  "active_encoder": "x264",
+  "output_settings": {
+    "width": 160, "height": 90, "fps": 30, "video_bitrate_kbps": 6000, "audio_bitrate_kbps": 128,
+    "video_codec": "h264", "audio_codec": "aac", "encoder": "x264", "rate_control": "cbr",
+    "record_format": "mp4", "dynamic_bitrate": true, "endpoint": "rtmp://[REDACTED]"
+  },
+  "output_status": {
+    "recording_paused": false, "replay_buffer_active": false, "texture_share_live": false,
+    "virtual_camera_live": false, "streaming_adjusting": false, "effective_video_bitrate_kbps": 5000,
+    "single_stream_live": false, "reconnecting": false, "reconnect_attempts": 0,
+    "next_retry_in_ms": null, "retry_available": false, "single_stream_endpoint": "srt://[REDACTED]",
+    "recording_error": { "code": "output_error", "message": "[REDACTED]" },
+    "streaming_error": { "code": "connection_failed", "message": "Connection failed" },
+    "recording": {
+      "video_frames": 0, "audio_blocks": 0, "video_bytes": 0, "audio_bytes": 0, "bytes_written": 0,
+      "dropped_frames": 0, "started_at_ms": 0, "elapsed_ms": 0, "live": false,
+      "render_dropped_frames": null, "encode_dropped_frames": null, "network_dropped_frames": null,
+      "actual_fps": null, "actual_bitrate_kbps": null
+    },
+    "streaming": {
+      "video_frames": 90, "audio_blocks": 90, "video_bytes": 100000, "audio_bytes": 5000, "bytes_written": 105000,
+      "dropped_frames": 10, "started_at_ms": 1699999999999, "elapsed_ms": 3000, "live": true,
+      "render_dropped_frames": 2, "encode_dropped_frames": 3, "network_dropped_frames": 1,
+      "actual_fps": 29.5, "actual_bitrate_kbps": 1600
+    }
+  },
+  "stream_targets": [
+    {
+      "target_index": 1, "platform": "custom", "orientation": "landscape", "endpoint": "rtmps://[REDACTED]",
+      "width": 160, "height": 90, "video_bitrate_kbps": 6000, "effective_video_bitrate_kbps": 5000,
+      "frames_written": 90, "dropped_frames": 10, "elapsed_ms": 3000, "adjusting": false, "live": true,
+      "reconnecting": false, "reconnect_attempts": 0, "next_retry_in_ms": null, "retry_available": false,
+      "last_error": { "code": "connection_failed", "message": "Connection failed" },
+      "render_dropped_frames": 2, "encode_dropped_frames": 3, "network_dropped_frames": 1,
+      "actual_fps": 29.5, "actual_bitrate_kbps": 1600
+    }
+  ]
+}

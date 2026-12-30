@@ -17,8 +17,19 @@ pub struct RecordingFileResult {
     pub warning: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OutputStats {
+    #[serde(default)]
+    pub render_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub encode_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub network_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub actual_fps: Option<f64>,
+    #[serde(default)]
+    pub actual_bitrate_kbps: Option<f64>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_files: Vec<RecordingFileResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,19 +55,19 @@ impl OutputStats {
     }
 
     pub fn record_video(&mut self, bytes: usize) {
-        self.video_frames += 1;
-        self.video_bytes += bytes as u64;
-        self.bytes_written += bytes as u64;
+        self.video_frames = self.video_frames.saturating_add(1);
+        self.video_bytes = self.video_bytes.saturating_add(bytes as u64);
+        self.bytes_written = self.bytes_written.saturating_add(bytes as u64);
     }
 
     pub fn record_audio(&mut self, bytes: usize) {
-        self.audio_blocks += 1;
-        self.audio_bytes += bytes as u64;
-        self.bytes_written += bytes as u64;
+        self.audio_blocks = self.audio_blocks.saturating_add(1);
+        self.audio_bytes = self.audio_bytes.saturating_add(bytes as u64);
+        self.bytes_written = self.bytes_written.saturating_add(bytes as u64);
     }
 
     pub fn record_drop(&mut self) {
-        self.dropped_frames += 1;
+        self.dropped_frames = self.dropped_frames.saturating_add(1);
     }
 
     pub fn finish(&mut self) {

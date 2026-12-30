@@ -13,6 +13,10 @@ pub mod multistream;
 pub use multistream::{StreamTargetRequest, StreamTargetStatus};
 mod output;
 #[doc(hidden)]
+pub mod diagnostics;
+#[doc(hidden)]
+pub use output::OutputTickFault;
+#[doc(hidden)]
 pub use output::RecordingProbe;
 pub mod updater;
 pub mod whisper;
@@ -189,6 +193,8 @@ pub fn run() {
             commands::start_streaming,
             commands::stop_streaming,
             commands::get_output_stats,
+            commands::retry_stream_reconnect,
+            commands::export_diagnostic_bundle,
             commands::get_system_capabilities,
             commands::diagnose_and_optimize_output,
             commands::run_preflight_check,

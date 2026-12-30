@@ -57,6 +57,7 @@ pub struct BitrateAdapter {
     last: Option<Sample>,
     last_down: Option<u64>,
     clean: u32,
+    startup_backlog: bool,
 }
 impl BitrateAdapter {
     pub fn new(target: u32, min: u32, policy: BitratePolicy) -> Result<Self, OutputError> {
@@ -83,6 +84,7 @@ impl BitrateAdapter {
             last: None,
             last_down: None,
             clean: 0,
+            startup_backlog: false,
         })
     }
     pub fn target_kbps(&self) -> u32 {
@@ -100,12 +102,19 @@ impl BitrateAdapter {
         }
         self.current = committed.clamp(self.min, self.target);
         self.clean = 0;
+        self.startup_backlog = false;
         self.baseline = Sample {
             time,
             written,
             dropped,
         };
         self.last = Some(self.baseline);
+    }
+    /// Count any startup backlog in the first window. A publisher already
+    /// losing frames at installation can react once the sample floor is met.
+    pub fn begin(&mut self, time: u64, initial_drops: u64) {
+        self.rebase(time, 0, 0, self.current);
+        self.startup_backlog = initial_drops > 0;
     }
     pub fn observe(&mut self, time: u64, written: u64, dropped: u64) -> BitrateAction {
         use BitrateAction::*;
@@ -123,9 +132,12 @@ impl BitrateAdapter {
         };
         self.last = Some(sample);
         let p = &self.policy;
-        if time - self.baseline.time < p.window_ms {
+        if time - self.baseline.time < p.window_ms
+            && !(self.startup_backlog && written.saturating_add(dropped) >= p.min_attempts)
+        {
             return Keep;
         }
+        self.startup_backlog = false;
         let base = std::mem::replace(&mut self.baseline, sample);
         let losses = u128::from(dropped - base.dropped);
         let attempts = u128::from(written - base.written) + losses;

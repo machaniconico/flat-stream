@@ -1,13 +1,13 @@
 mod adaptation;
-use adaptation::{Adaptation, LATCHED};
+use crate::diagnostics::OutputErrorCode as Code;
 use crate::{
     engine::{lock, StudioEngine, StudioResult},
     output::OutputPipeline,
 };
+use adaptation::{Adaptation, LATCHED};
 use flat_core::{
-    redact_stream_secrets, stream_url_base_for_storage, valid_stream_target_id, DualCanvasConfig,
-    OutputConfig, StreamOrientation, StreamPlatform, StreamTarget, VideoEncoderKind,
-    MAX_STREAM_TARGETS,
+    stream_url_base_for_storage, valid_stream_target_id, DualCanvasConfig, OutputConfig,
+    StreamOrientation, StreamPlatform, StreamTarget, VideoEncoderKind, MAX_STREAM_TARGETS,
 };
 use flat_output::{
     BitrateAction, BitrateAdapter, FfmpegConfig, FfmpegOutput, OutputError, OutputStats, StreamUrl,
@@ -146,6 +146,20 @@ pub struct StreamTargetRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StreamTargetStatus {
+    #[serde(default)]
+    pub render_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub encode_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub network_dropped_frames: Option<u64>,
+    #[serde(default)]
+    pub actual_fps: Option<f64>,
+    #[serde(default)]
+    pub actual_bitrate_kbps: Option<f64>,
+    #[serde(default)]
+    pub last_error_code: Option<Code>,
+    #[serde(default)]
+    pub retry_available: bool,
     pub id: String,
     pub name: String,
     pub platform: StreamPlatform,
@@ -187,7 +201,7 @@ impl StreamEncoder for FfmpegOutput {
         self.write_realtime_tracks(frame, audio)
     }
     fn stats(&self) -> OutputStats {
-        self.stats().clone()
+        self.stats()
     }
     fn encoder_kind(&self) -> Option<VideoEncoderKind> {
         Some(self.config().encoder)
@@ -412,7 +426,8 @@ impl StreamTargetRequest {
             .max_bitrate_kbps
             .map(|peak| peak.clamp(config.rate_control.minimum_peak(rate), 200_000));
         config.validate().map_err(|error| {
-            if !flat_core::canvas_size_supported(width, height) || width & 1 != 0 || height & 1 != 0 {
+            if !flat_core::canvas_size_supported(width, height) || width & 1 != 0 || height & 1 != 0
+            {
                 invalid()
             } else {
                 format!("Stream target '{id}': {error}")
@@ -448,18 +463,6 @@ impl StreamTargetRequest {
     }
 }
 
-// Never forward unstructured stderr. It may contain arbitrary fragments of the URL.
-fn diagnostic(error: OutputError) -> String {
-    match error {
-        OutputError::FfmpegFailed { .. } => "Stream encoder failed".into(),
-        OutputError::InvalidRtmpUrl(_) => "Invalid stream URL".into(),
-        OutputError::FfmpegNotFound(_) => "FFmpeg not found".into(),
-        OutputError::FfmpegSpawn { .. } => "Could not start FFmpeg".into(),
-        OutputError::Io { .. } => "Stream connection failed".into(),
-        OutputError::InvalidConfig(_) => "Invalid encoder configuration".into(),
-        other => other.to_string(),
-    }
-}
 const STOP_FAILED: &str = "配信エンコーダーを停止できませんでした。";
 
 // None means the old publisher may still be running. Some(Err) means it exited
@@ -489,10 +492,11 @@ pub(crate) struct StreamSink {
     pub encoder: Option<Box<dyn StreamEncoder>>,
     pub stats: OutputStats,
     pub error: Option<String>,
+    pub code: Option<Code>,
     pub dropped: u64,
     encoder_drops: u64,
     started: Option<Instant>,
-    secrets: Vec<String>,
+    pub(crate) secrets: Vec<String>,
     cleanup: Option<JoinHandle<Reaped>>,
     // Sticky: some publisher of this target was never confirmed stopped.
     unconfirmed: bool,
@@ -530,7 +534,7 @@ impl StreamSink {
         };
         match respawn(spawn, config, url) {
             Ok(enc) => sink.install(enc),
-            Err(error) => sink.fail(diagnostic(error)),
+            Err(error) => sink.fail(error.to_string()),
         }
         sink
     }
@@ -541,6 +545,7 @@ impl StreamSink {
         self.encoder = Some(enc);
         self.dropped = 0;
         self.error = None;
+        self.code = None;
     }
     pub fn contains_secret(&self, text: &str) -> bool {
         self.secrets.iter().any(|secret| text.contains(secret))
@@ -550,26 +555,37 @@ impl StreamSink {
         self.encoder.is_some()
     }
     pub fn snapshot(&self) -> OutputStats {
-        let mut s = self.stats.clone();
+        let mut s = self
+            .encoder
+            .as_ref()
+            .map_or_else(|| self.stats.clone(), |e| e.stats());
         if let Some(at) = self.started {
             s.elapsed_ms = at.elapsed().as_millis() as u64;
-            s.dropped_frames += self.dropped;
+            s.dropped_frames = s.dropped_frames.saturating_add(self.dropped);
+            s.render_dropped_frames = Some(
+                s.render_dropped_frames
+                    .unwrap_or(0)
+                    .saturating_add(self.dropped),
+            );
+            s.actual_fps = valid_rate(s.actual_fps);
+            s.actual_bitrate_kbps = valid_rate(s.actual_bitrate_kbps);
         }
         s
     }
     pub fn write(&mut self, frame: &Frame, audio: &[f32]) {
         if let Some(enc) = &mut self.encoder {
-            match enc.write(frame, &[audio]) {
+            match guarded(|| enc.write(frame, &[audio])) {
                 Ok(()) => self.stats = enc.stats(),
-                Err(e) => self.fail(diagnostic(e)),
+                Err(e) => self.fail(e.to_string()),
             }
         }
     }
     pub fn fail(&mut self, msg: String) {
-        self.error = Some(redact_stream_secrets(
-            &msg,
-            &self.secrets.iter().map(String::as_str).collect::<Vec<_>>(),
-        ));
+        self.fail_as(msg, Code::ConnectionFailed);
+    }
+    fn fail_as(&mut self, msg: String, code: Code) {
+        self.code = Some(code);
+        self.error = crate::diagnostics::safe_error(&msg, code, &self.secrets);
         self.freeze();
         if let Some(enc) = self.encoder.take() {
             // Let siblings advance while a failed encoder drains. Explicit stop
@@ -579,10 +595,12 @@ impl StreamSink {
     }
     fn freeze(&mut self) {
         if self.live() {
-            self.encoder_drops = self.stats.dropped_frames;
+            self.encoder_drops = self.encoder.as_ref().unwrap().stats().dropped_frames;
         }
         self.stats = self.snapshot();
         self.stats.live = false;
+        self.stats.actual_fps = None;
+        self.stats.actual_bitrate_kbps = None;
         self.started = None;
     }
     fn merge_final(&mut self, stats: OutputStats) {
@@ -593,7 +611,21 @@ impl StreamSink {
         frozen.audio_bytes = frozen.audio_bytes.max(stats.audio_bytes);
         frozen.bytes_written = frozen.bytes_written.max(stats.bytes_written);
         frozen.elapsed_ms = frozen.elapsed_ms.max(stats.elapsed_ms);
-        frozen.dropped_frames += stats.dropped_frames.saturating_sub(self.encoder_drops);
+        frozen.dropped_frames = frozen
+            .dropped_frames
+            .saturating_add(stats.dropped_frames.saturating_sub(self.encoder_drops));
+        frozen.render_dropped_frames = frozen.render_dropped_frames.max(
+            stats
+                .render_dropped_frames
+                .map(|n| n.saturating_add(self.dropped)),
+        );
+        frozen.encode_dropped_frames = frozen
+            .encode_dropped_frames
+            .max(stats.encode_dropped_frames);
+        frozen.network_dropped_frames = frozen
+            .network_dropped_frames
+            .max(stats.network_dropped_frames);
+        cap_counts(frozen);
     }
     // False when the old publisher could not be confirmed stopped.
     fn join_cleanup(&mut self) -> bool {
@@ -615,10 +647,10 @@ impl StreamSink {
         if let Some(enc) = self.encoder.take() {
             match reap(enc) {
                 Some(Ok(stats)) => self.merge_final(stats),
-                Some(Err(e)) => self.fail(diagnostic(e)),
+                Some(Err(e)) => self.fail(e.to_string()),
                 None => {
                     self.unconfirmed = true;
-                    self.fail(STOP_FAILED.into());
+                    self.fail_as(STOP_FAILED.into(), Code::StopUnconfirmed);
                 }
             }
         }
@@ -673,6 +705,7 @@ struct Retry {
     spawn: Arc<StreamSpawner>,
     resilience: StreamResilience,
     state: RetryState,
+    manual: bool,
 }
 
 impl Retry {
@@ -688,6 +721,9 @@ impl Retry {
 
     fn schedule(&mut self, attempts: &mut u32) {
         self.state = RetryState::Idle;
+        if self.manual {
+            return;
+        }
         let Some(next) = attempts.checked_add(1) else {
             return;
         };
@@ -717,7 +753,7 @@ pub(crate) struct Target {
     info: StreamTargetStatus,
     source_size: (u32, u32),
     retry: Option<Retry>,
-    previous: OutputStats,
+    previous: Option<OutputStats>,
 }
 
 impl Target {
@@ -728,22 +764,16 @@ impl Target {
     ) -> Self {
         let source_size = (r.config.width, r.config.height);
         let sink = StreamSink::start(&r.config, &r.url, r.key, spawn);
-        let retry = retry
-            .filter(|_| sink.live())
-            .map(|(spawn, resilience)| Retry {
-                config: r.config,
-                url: r.url,
-                spawn,
-                resilience,
-                state: RetryState::Idle,
-            });
+        let retry = retry.map(|(spawn, resilience)| Retry {
+            config: r.config,
+            url: r.url,
+            spawn,
+            resilience,
+            state: RetryState::Idle,
+            manual: false,
+        });
         let adaptation = r.adapter.zip(retry.as_ref()).map(|(mut adapter, retry)| {
-            adapter.rebase(
-                retry.resilience.clock.now_ms(),
-                sink.stats.video_frames,
-                sink.stats.dropped_frames,
-                retry.config.video_bitrate_kbps,
-            );
+            adapter.begin(retry.resilience.clock.now_ms(), sink.stats.dropped_frames);
             Adaptation {
                 adapter,
                 initial: retry.config.clone(),
@@ -751,17 +781,13 @@ impl Target {
                 job: None,
             }
         });
-        let previous = OutputStats {
-            started_at_ms: sink.stats.started_at_ms,
-            ..OutputStats::default()
-        };
         Self {
             sink,
             adaptation,
             info: r.status,
             source_size,
             retry,
-            previous,
+            previous: None,
         }
     }
     pub fn id(&self) -> &str {
@@ -779,7 +805,12 @@ impl Target {
     }
     pub fn write(&mut self, frame: &Frame, audio: &[f32]) {
         if !self.sink.live() {
-            if self.adjusting() {
+            if self
+                .adaptation
+                .as_ref()
+                .and_then(|a| a.job.as_ref())
+                .is_some_and(adaptation::Job::missed_frame)
+            {
                 self.sink.stats.record_drop();
             }
             return;
@@ -802,6 +833,9 @@ impl Target {
 
     // Render and mix failures are terminal even during probation.
     pub fn fail(&mut self, msg: String) {
+        self.terminal(msg, Code::RenderFailed)
+    }
+    pub fn terminal(&mut self, msg: String, code: Code) {
         if let Some(job) = self.take_job() {
             self.sink.cleanup = Some(thread::spawn(move || {
                 let (stats, reaped) = job.reap();
@@ -809,14 +843,57 @@ impl Target {
                 reaped.then(|| stats.ok_or(OutputError::TimedOut))
             }));
         }
-        self.sink.fail(msg);
+        self.sink.fail_as(msg, code);
+        if code == Code::StopUnconfirmed {
+            self.sink.error = crate::diagnostics::safe_display(STOP_FAILED, &self.sink.secrets);
+        }
         if let Some(retry) = &mut self.retry {
             retry.state = RetryState::Idle;
         }
         self.info.reconnect_attempts = 0;
     }
 
+    pub fn poll_cleanup_blocked(&mut self) -> bool {
+        if self.sink.cleanup.as_ref().is_some_and(|h| h.is_finished()) && !self.sink.join_cleanup()
+        {
+            self.terminal(STOP_FAILED.into(), Code::StopUnconfirmed);
+        }
+        self.sink.unconfirmed
+    }
+    pub fn eligible(&self) -> bool {
+        !self.sink.unconfirmed
+            && !self.sink.live()
+            && !self.adjusting()
+            && self.sink.code == Some(Code::ConnectionFailed)
+            && self.retry.as_ref().is_some_and(|r| {
+                matches!(r.state, RetryState::Idle) || r.remaining().is_some_and(|n| n > 0)
+            })
+    }
+    pub fn request_retry(&mut self) {
+        let retry = self.retry.as_mut().unwrap();
+        if matches!(retry.state, RetryState::Idle) {
+            retry.manual = true;
+            self.info.reconnect_attempts = self.info.reconnect_attempts.saturating_add(1);
+        }
+        retry.state = RetryState::Waiting(retry.resilience.clock.now_ms());
+        self.poll_retry();
+    }
+    fn accumulate(previous: &mut Option<OutputStats>, frozen: &OutputStats) {
+        // A failed initial launch has no generation to merge.
+        if frozen.render_dropped_frames.is_none() {
+            return;
+        }
+        if let Some(prev) = previous {
+            add_counts(prev, frozen);
+            prev.elapsed_ms = prev.elapsed_ms.saturating_add(frozen.elapsed_ms);
+        } else {
+            *previous = Some(frozen.clone());
+        }
+    }
     pub fn poll_retry(&mut self) {
+        if self.poll_cleanup_blocked() {
+            return;
+        }
         if self.adjusting() {
             self.poll_adjustment();
             return;
@@ -847,7 +924,7 @@ impl Target {
                 }
                 if !self.sink.join_cleanup() {
                     // Never run a second publisher beside one that may be alive.
-                    self.fail(STOP_FAILED.into());
+                    self.terminal(STOP_FAILED.into(), Code::StopUnconfirmed);
                     return;
                 }
                 let spawn = retry.spawn.clone();
@@ -859,10 +936,13 @@ impl Target {
                 {
                     Ok(handle) => retry.state = RetryState::Spawning(handle),
                     Err(source) => {
-                        self.sink.fail(diagnostic(OutputError::Io {
-                            stream: "reconnect",
-                            source,
-                        }));
+                        self.sink.fail(
+                            OutputError::Io {
+                                stream: "reconnect",
+                                source,
+                            }
+                            .to_string(),
+                        );
                         retry.schedule(attempts);
                     }
                 }
@@ -885,8 +965,7 @@ impl Target {
             Ok(enc) => {
                 // Commit the frozen generation only once, on successful handover.
                 let frozen = self.sink.snapshot();
-                add_counts(&mut self.previous, &frozen);
-                self.previous.elapsed_ms += frozen.elapsed_ms;
+                Self::accumulate(&mut self.previous, &frozen);
                 self.sink.install(enc);
                 if let Some(a) = &mut self.adaptation {
                     if a.latched() {
@@ -895,13 +974,14 @@ impl Target {
                         a.failures = 0;
                     }
                 }
+                retry.manual = false;
                 retry.state = RetryState::Probation {
                     since: retry.resilience.clock.now_ms(),
                     wrote: false,
                 };
             }
             Err(error) => {
-                self.sink.fail(diagnostic(error));
+                self.sink.fail(error.to_string());
                 retry.schedule(attempts);
             }
         }
@@ -938,20 +1018,26 @@ impl Target {
             };
         }
         self.adaptation = None;
+        self.info.reconnect_attempts = 0;
         self.sink.finish()
     }
 
     pub fn snapshot(&self) -> OutputStats {
         let mut stats = self.sink.snapshot();
-        add_counts(&mut stats, &self.previous);
-        stats.elapsed_ms += self.previous.elapsed_ms;
-        stats.started_at_ms = self.previous.started_at_ms;
+        if let Some(previous) = &self.previous {
+            add_counts(&mut stats, previous);
+            stats.elapsed_ms = stats.elapsed_ms.saturating_add(previous.elapsed_ms);
+            stats.started_at_ms = previous.started_at_ms;
+        }
+        cap_counts(&mut stats);
         stats.live = self.active();
         stats
     }
 
     pub fn status(&self) -> StreamTargetStatus {
-        let stats = self.snapshot();
+        self.status_for(&self.snapshot())
+    }
+    pub fn status_for(&self, stats: &OutputStats) -> StreamTargetStatus {
         let next_retry_in_ms = self.retry.as_ref().and_then(Retry::remaining);
         StreamTargetStatus {
             live: self.sink.live(),
@@ -961,6 +1047,13 @@ impl Target {
             dropped_frames: stats.dropped_frames,
             elapsed_ms: stats.elapsed_ms,
             last_error: self.sink.error.clone(),
+            last_error_code: self.sink.code,
+            retry_available: self.eligible(),
+            render_dropped_frames: stats.render_dropped_frames,
+            encode_dropped_frames: stats.encode_dropped_frames,
+            network_dropped_frames: stats.network_dropped_frames,
+            actual_fps: stats.actual_fps,
+            actual_bitrate_kbps: stats.actual_bitrate_kbps,
             reconnecting: next_retry_in_ms.is_some(),
             next_retry_in_ms,
             ..self.info.clone()
@@ -968,25 +1061,59 @@ impl Target {
     }
 }
 
-pub(crate) fn add_counts(sum: &mut OutputStats, s: &OutputStats) {
-    sum.video_frames += s.video_frames;
-    sum.dropped_frames += s.dropped_frames;
-    sum.audio_blocks += s.audio_blocks;
-    sum.video_bytes += s.video_bytes;
-    sum.audio_bytes += s.audio_bytes;
-    sum.bytes_written += s.bytes_written;
+fn valid_rate(rate: Option<f64>) -> Option<f64> {
+    rate.filter(|n| n.is_finite() && *n >= 0.)
 }
+fn cap_counts(s: &mut OutputStats) {
+    let mut left = s.dropped_frames;
+    for n in [
+        &mut s.render_dropped_frames,
+        &mut s.encode_dropped_frames,
+        &mut s.network_dropped_frames,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *n = (*n).min(left);
+        left -= *n;
+    }
+}
+pub(crate) fn add_counts(sum: &mut OutputStats, s: &OutputStats) {
+    sum.video_frames = sum.video_frames.saturating_add(s.video_frames);
+    sum.dropped_frames = sum.dropped_frames.saturating_add(s.dropped_frames);
+    sum.audio_blocks = sum.audio_blocks.saturating_add(s.audio_blocks);
+    sum.video_bytes = sum.video_bytes.saturating_add(s.video_bytes);
+    sum.audio_bytes = sum.audio_bytes.saturating_add(s.audio_bytes);
+    sum.bytes_written = sum.bytes_written.saturating_add(s.bytes_written);
+    sum.render_dropped_frames = sum
+        .render_dropped_frames
+        .zip(s.render_dropped_frames)
+        .map(|(a, b)| a.saturating_add(b));
+    sum.encode_dropped_frames = sum
+        .encode_dropped_frames
+        .zip(s.encode_dropped_frames)
+        .map(|(a, b)| a.saturating_add(b));
+    sum.network_dropped_frames = sum
+        .network_dropped_frames
+        .zip(s.network_dropped_frames)
+        .map(|(a, b)| a.saturating_add(b));
 
+    cap_counts(sum);
+}
 pub(crate) fn aggregate(targets: &[Target]) -> OutputStats {
-    let mut sum = OutputStats::default();
-    for (i, t) in targets.iter().enumerate() {
-        let s = t.snapshot();
+    let snapshots: Vec<_> = targets.iter().map(Target::snapshot).collect();
+    aggregate_snapshots(&snapshots)
+}
+pub(crate) fn aggregate_snapshots(snapshots: &[OutputStats]) -> OutputStats {
+    let Some(first) = snapshots.first() else {
+        return OutputStats::default();
+    };
+    let mut sum = first.clone();
+    for s in &snapshots[1..] {
         sum.live |= s.live;
-        if i == 0 || s.started_at_ms < sum.started_at_ms {
-            sum.started_at_ms = s.started_at_ms;
-        }
+        sum.started_at_ms = sum.started_at_ms.min(s.started_at_ms);
         sum.elapsed_ms = sum.elapsed_ms.max(s.elapsed_ms);
-        add_counts(&mut sum, &s);
+        add_counts(&mut sum, s);
     }
     sum
 }
