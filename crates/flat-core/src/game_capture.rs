@@ -1,7 +1,17 @@
 //! Versioned local capture protocol. No native handles are imported here.
 #![forbid(unsafe_code)]
+mod details;
+pub use details::*;
+mod manifest;
+mod rpc;
+mod tone;
+mod wire;
+pub use manifest::*;
+pub use rpc::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+pub use tone::*;
+pub use wire::*;
 use GameCaptureFrameError as FrameError;
 use GameCaptureHelperPhase as Phase;
 use GameCaptureHelperTarget as Target;
@@ -478,6 +488,10 @@ fn parse(line: &[u8]) -> Result<Value, Error> {
     {
         return Err(ParseError);
     }
+    parse_unique(raw, GAME_CAPTURE_RPC_MAX_DEPTH)
+}
+fn parse_unique(raw: &[u8], limit: usize) -> Result<Value, Error> {
+    use Error::*;
     let (mut quoted, mut escape, mut depth) = (false, false, 0usize);
     for &b in raw {
         match b {
@@ -487,7 +501,7 @@ fn parse(line: &[u8]) -> Result<Value, Error> {
             _ if quoted => (),
             b'{' | b'[' => {
                 depth += 1;
-                if depth > GAME_CAPTURE_RPC_MAX_DEPTH {
+                if depth > limit {
                     return Err(InvalidRequest);
                 }
             }
@@ -568,10 +582,11 @@ fn params(method: &str, p: &Value) -> Result<Call, Error> {
         _ => Err(MethodNotFound),
     }
 }
-fn request(
+fn envelope(
     line: &[u8],
     state: Option<(u32, Option<Phase>)>,
-) -> Result<GameCaptureRpcRequest, Fault> {
+    publish: &str,
+) -> Result<(u32, Value), Fault> {
     let v = parse(line)?;
     if !keys(&v, &["jsonrpc", "method", "id", "params"]) || v["jsonrpc"] != "2.0" {
         return Err(Error::InvalidRequest.into());
@@ -586,13 +601,24 @@ fn request(
         if id <= prior || (method == "Hello") != phase.is_none() {
             return Err(fault(Error::InvalidRequest));
         }
-        if matches!(
-            (method, phase),
-            ("AttachTarget", Some(Phase::Attached)) | ("PublishSyntheticFrame", Some(Phase::Ready))
-        ) {
+        if (method == "AttachTarget" && phase == Some(Phase::Attached))
+            || (method == publish && phase == Some(Phase::Ready))
+        {
             return Err(fault(Error::InvalidState));
         }
     }
+    Ok((id, v))
+}
+fn request(
+    line: &[u8],
+    state: Option<(u32, Option<Phase>)>,
+) -> Result<GameCaptureRpcRequest, Fault> {
+    let (id, v) = envelope(line, state, "PublishSyntheticFrame")?;
+    let method = v["method"].as_str().ok_or(Error::InvalidRequest)?;
+    let fault = |error| Fault {
+        id: Some(id),
+        error,
+    };
     Ok(GameCaptureRpcRequest {
         id,
         call: params(method, &v["params"]).map_err(fault)?,
@@ -643,9 +669,12 @@ pub fn encode_game_capture_request(r: &GameCaptureRpcRequest) -> Result<Vec<u8>,
         json!({"jsonrpc":"2.0","id":r.id,"method":method,"params":p}),
     ))
 }
-fn result_body(r: Reply) -> Result<Value, Error> {
+fn result_body(r: Reply, v2: bool) -> Result<Value, Error> {
     Ok(match r {
-        Reply::Hello { synthetic } => {
+        Reply::Hello { synthetic: true } if v2 => {
+            json!({"protocolVersion":2,"transport":"file_ring_v2","slotCount":GAME_CAPTURE_RING_SLOTS,"synthetic":true})
+        }
+        Reply::Hello { synthetic } if !v2 => {
             json!({"protocolVersion":GAME_CAPTURE_WIRE_VERSION,"transport":"file_ring_v1","slotCount":GAME_CAPTURE_RING_SLOTS,"synthetic":synthetic})
         }
         Reply::PublishSyntheticFrame { frame_seq } if frame_seq > 0 => {
@@ -658,15 +687,15 @@ fn result_body(r: Reply) -> Result<Value, Error> {
         _ => return Err(Error::Transport),
     })
 }
-fn result(call: &Call, b: &Value) -> Option<Reply> {
+fn result(call: Option<&Call>, b: &Value, v2: bool) -> Option<Reply> {
     let r = match call {
-        Call::Hello { .. } => Reply::Hello {
+        Some(Call::Hello { .. }) => Reply::Hello {
             synthetic: b["synthetic"].as_bool()?,
         },
-        Call::PublishSyntheticFrame { .. } => Reply::PublishSyntheticFrame {
+        None | Some(Call::PublishSyntheticFrame { .. }) => Reply::PublishSyntheticFrame {
             frame_seq: b["frameSeq"].as_u64()?,
         },
-        Call::Status => Reply::Status {
+        Some(Call::Status) => Reply::Status {
             phase: match b["phase"].as_str()? {
                 "ready" => Phase::Ready,
                 "attached" => Phase::Attached,
@@ -674,23 +703,26 @@ fn result(call: &Call, b: &Value) -> Option<Reply> {
             },
             frame_seq: b["frameSeq"].as_u64()?,
         },
-        Call::AttachTarget { .. } => Reply::AttachTarget,
-        Call::Shutdown => Reply::Shutdown,
-        Call::Detach => Reply::Detach,
+        Some(Call::AttachTarget { .. }) => Reply::AttachTarget,
+        Some(Call::Shutdown) => Reply::Shutdown,
+        Some(Call::Detach) => Reply::Detach,
     };
-    (result_body(r).ok()? == *b).then_some(r)
+    (result_body(r, v2).ok()? == *b).then_some(r)
 }
 fn allows_null(error: Error) -> bool {
     matches!(error, Error::ParseError | Error::InvalidRequest)
 }
 pub fn encode_game_capture_reply(r: &GameCaptureRpcReply) -> Result<Vec<u8>, Error> {
+    encode_reply(r, false)
+}
+fn encode_reply(r: &GameCaptureRpcReply, v2: bool) -> Result<Vec<u8>, Error> {
     if let Some(n) = r.id {
         id(&json!(n))?;
     } else if !r.result.is_err_and(allows_null) {
         return Err(Error::InvalidRequest);
     }
     Ok(record(match r.result {
-        Ok(body) => json!({"jsonrpc":"2.0","id":r.id,"result":result_body(body)?}),
+        Ok(body) => json!({"jsonrpc":"2.0","id":r.id,"result":result_body(body,v2)?}),
         Err(e) => {
             let (_, code, message) = ERRORS.iter().find(|x| x.0 == e).ok_or(Error::Transport)?;
             json!({"jsonrpc":"2.0","id":r.id,"error":{"code":code,"message":message}})
@@ -700,6 +732,14 @@ pub fn encode_game_capture_reply(r: &GameCaptureRpcReply) -> Result<Vec<u8>, Err
 pub fn decode_game_capture_reply(
     line: &[u8],
     request: &GameCaptureRpcRequest,
+) -> Result<GameCaptureRpcReply, Fault> {
+    decode_reply(line, request.id, Some(&request.call), false)
+}
+fn decode_reply(
+    line: &[u8],
+    request_id: u32,
+    call: Option<&Call>,
+    v2: bool,
 ) -> Result<GameCaptureRpcReply, Fault> {
     let v = parse(line)?;
     let success = keys(&v, &["jsonrpc", "id", "result"]);
@@ -715,11 +755,11 @@ pub fn decode_game_capture_reply(
         id,
         error: Error::Transport,
     };
-    if id.is_some_and(|n| n != request.id) {
+    if id.is_some_and(|n| n != request_id) {
         return Err(fault);
     }
     let result = if success {
-        Ok(result(&request.call, &v["result"]).ok_or(fault)?)
+        Ok(result(call, &v["result"], v2).ok_or(fault)?)
     } else {
         let b = &v["error"];
         let &(e, _, _) = ERRORS

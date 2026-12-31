@@ -94,6 +94,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_game_capture_capability,
             commands::get_game_capture_status,
+            commands::get_game_capture_details_v2,
             commands::start_game_capture,
             commands::stop_game_capture,
             commands::set_preview_surface_layout,

@@ -12,8 +12,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum Request {
+    V1(GameCaptureRpcRequest),
+    V2(GameCaptureRpcRequestV2),
+}
+impl Request {
+    fn encode(&self) -> Result<Vec<u8>, GameCaptureRpcError> {
+        match self {
+            Self::V1(r) => encode_game_capture_request(r),
+            Self::V2(r) => encode_game_capture_request_v2(r),
+        }
+    }
+    fn decode(&self, line: &[u8]) -> Result<GameCaptureRpcReply, GameCaptureRpcFault> {
+        match self {
+            Self::V1(r) => decode_game_capture_reply(line, r),
+            Self::V2(r) => decode_game_capture_reply_v2(line, r),
+        }
+    }
+}
 pub struct GameCaptureHelper {
-    requests: SyncSender<GameCaptureRpcRequest>,
+    v2: bool,
+    requests: SyncSender<Request>,
     replies: Receiver<GameCaptureRpcReply>,
     pending: bool,
     _cancel: SyncSender<()>,
@@ -24,7 +43,23 @@ impl GameCaptureHelper {
         executable: &Path,
         session: GameCaptureSessionDir,
     ) -> Result<Self, TextureShareError> {
-        let cmd = game_capture_helper_command(executable, &session, true)?;
+        Self::spawn(executable, session, false)
+    }
+    pub fn synthetic_v2(
+        executable: &Path,
+        session: GameCaptureSessionDir,
+    ) -> Result<Self, TextureShareError> {
+        Self::spawn(executable, session, true)
+    }
+    fn spawn(
+        executable: &Path,
+        session: GameCaptureSessionDir,
+        v2: bool,
+    ) -> Result<Self, TextureShareError> {
+        let mut cmd = game_capture_helper_command(executable, &session, true)?;
+        if v2 {
+            cmd.arg("--wire-v2");
+        }
         let (requests, input) = mpsc::sync_channel(1);
         let (output, replies) = mpsc::sync_channel(1);
         let (cancel, stop) = mpsc::sync_channel(1);
@@ -36,6 +71,7 @@ impl GameCaptureHelper {
             })
             .map_err(|_| TextureShareError::Backend("game capture worker".into()))?;
         Ok(Self {
+            v2,
             requests,
             replies,
             pending: false,
@@ -43,10 +79,19 @@ impl GameCaptureHelper {
         })
     }
     pub fn submit(&mut self, request: GameCaptureRpcRequest) -> Result<(), GameCaptureRpcError> {
-        if self.pending {
+        self.send(Request::V1(request))
+    }
+    pub fn submit_v2(
+        &mut self,
+        request: GameCaptureRpcRequestV2,
+    ) -> Result<(), GameCaptureRpcError> {
+        self.send(Request::V2(request))
+    }
+    fn send(&mut self, request: Request) -> Result<(), GameCaptureRpcError> {
+        if self.pending || self.v2 != matches!(request, Request::V2(_)) {
             return Err(GameCaptureRpcError::InvalidState);
         }
-        encode_game_capture_request(&request)?;
+        request.encode()?;
         self.requests
             .try_send(request)
             .map_err(|_| GameCaptureRpcError::Transport)?;
@@ -66,7 +111,7 @@ impl GameCaptureHelper {
 }
 fn supervise(
     mut cmd: Command,
-    input: Receiver<GameCaptureRpcRequest>,
+    input: Receiver<Request>,
     output: SyncSender<GameCaptureRpcReply>,
     stop: Receiver<()>,
 ) {
@@ -81,7 +126,7 @@ fn supervise(
             };
             let mut reader = BufReader::new(reader);
             while let Ok(request) = input.recv() {
-                let Ok(bytes) = encode_game_capture_request(&request) else {
+                let Ok(bytes) = request.encode() else {
                     break;
                 };
                 if writer
@@ -100,7 +145,7 @@ fn supervise(
                 {
                     break;
                 }
-                let Ok(reply) = decode_game_capture_reply(&line, &request) else {
+                let Ok(reply) = request.decode(&line) else {
                     break;
                 };
                 if output.try_send(reply).is_err() {

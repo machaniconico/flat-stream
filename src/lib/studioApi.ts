@@ -48,7 +48,7 @@ import type {
   SubtitleEntry,
   RendererPreference,
   RendererStatus,
-  GameCaptureCapability, GameCaptureStatus, GameCaptureStartRequest,
+  GameCaptureDetailsV2, GameCaptureCapability, GameCaptureStatus, GameCaptureStartRequest,
   SystemCapabilities,
   TextureShareCapability,
   VirtualCameraCapability,
@@ -192,6 +192,7 @@ export interface StudioApi {
   exportDiagnosticBundle(): Promise<string>;
   selectRendererBackend?(preference: RendererPreference): Promise<RendererStatus>;
   getGameCaptureCapability(): Promise<GameCaptureCapability>;
+  getGameCaptureDetailsV2?(): Promise<GameCaptureDetailsV2 | undefined>;
   getGameCaptureStatus(): Promise<GameCaptureStatus>;
   startGameCapture(request: GameCaptureStartRequest): Promise<GameCaptureStatus>;
   stopGameCapture(): Promise<GameCaptureStatus>;
@@ -216,6 +217,7 @@ export interface StudioApi {
 }
 
 export interface TauriStudioApi extends StudioApi {
+  getGameCaptureDetailsV2(): Promise<GameCaptureDetailsV2>;
   readonly backend: "tauri";
   getOutputStats(): Promise<OutputStatus & {
     textureShareLive: boolean;
@@ -350,6 +352,7 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     getAudioPluginStatus: () => invoke("get_audio_plugin_status"),
     restartAudioPluginHost: (sourceId, slotId) => invoke("restart_audio_plugin_host", { sourceId, slotId }),
     getGameCaptureCapability: () => invoke("get_game_capture_capability"),
+    getGameCaptureDetailsV2: () => invoke("get_game_capture_details_v2"),
     getGameCaptureStatus: () => invoke("get_game_capture_status"),
     startGameCapture: (request) => invoke("start_game_capture", { request }),
     stopGameCapture: () => invoke("stop_game_capture"),

@@ -287,7 +287,7 @@ mod tests {
         let mut extra = add("unassigned");
         assert_eq!(list().unwrap_err().0, 702);
         extra.transform.visible = !extra.transform.visible;
-        let edited = engine.update_layer("s", extra.clone()).unwrap();
+        let edited = engine.update_layer_and_get("s", extra.clone()).unwrap();
         assert_eq!(edited.transform.visible, extra.transform.visible);
         let get = dispatch(
             &engine,

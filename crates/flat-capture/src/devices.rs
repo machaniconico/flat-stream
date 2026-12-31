@@ -600,7 +600,7 @@ mod tests {
 }
 
 #[cfg(windows)]
-pub use crate::game_windows::GameWindowOwner;
+pub use crate::game_windows::{game_layer_registration, GameWindowOwner};
 
 #[cfg(windows)]
 pub(crate) fn game_window_pid(hwnd: u64) -> Option<u32> {

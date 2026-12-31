@@ -1,9 +1,14 @@
 //! A session owns one mailbox. Workers only hold weak references to it, so
 //! cancellation never waits for a driver and old generations cannot publish.
 #![forbid(unsafe_code)]
+mod probe;
 use super::{lock, StudioEngine, StudioResult};
 use flat_capture::{
     NativeCaptureBackend, NativeCaptureCapability, NativeCapturePolicy, NativeCaptureTarget,
+};
+use flat_core::game_capture::{
+    GameCaptureDetailsV2, GameCaptureFrameDetailsV2, GameCaptureV2FrameInfo, GameGraphicsApi,
+    VulkanLayerStatus, GAME_GRAPHICS_APIS,
 };
 use flat_core::{
     game_capture::{canonical_game_window, is_game_capture_protected_process},
@@ -11,6 +16,7 @@ use flat_core::{
     GameCaptureState as State, GameCaptureStatus, LayerKind, Project, Slide,
 };
 use flat_render::Frame;
+pub use probe::*;
 use std::{
     sync::{mpsc, Arc, Mutex, Weak},
     thread,
@@ -32,10 +38,19 @@ pub enum GameCaptureFixtureEvent {
 }
 pub trait GameCaptureFeed: Send {
     fn poll(&mut self) -> GameCaptureFixtureEvent;
+    fn poll_v2_frame_info(&mut self) -> Option<GameCaptureV2FrameInfo> {
+        None
+    }
 }
 #[allow(clippy::result_unit_err)]
 pub trait GameCaptureDriver: Send + Sync + 'static {
     fn capability(&self) -> GameCaptureCapability;
+    fn vulkan_layer_status(&self) -> VulkanLayerStatus {
+        VulkanLayerStatus::Unsupported
+    }
+    fn target_graphics_api(&self, _: &NativeCaptureTarget) -> Option<GameGraphicsApi> {
+        None
+    }
     fn evidence(&self, target: &flat_capture::NativeCaptureTarget) -> GameCaptureEvidence;
     fn target_matches(&self, target: &flat_capture::NativeCaptureTarget) -> bool;
     fn open_hook(
@@ -79,6 +94,7 @@ struct Binding {
     source: String,
 }
 struct Live {
+    details: Option<GameCaptureFrameDetailsV2>,
     status: GameCaptureStatus,
     frame: Option<Arc<Frame>>,
 }
@@ -177,6 +193,32 @@ impl StudioEngine {
             |d| d.capability(),
         )
     }
+    pub fn get_game_capture_details_v2(&self) -> GameCaptureDetailsV2 {
+        let available = self.get_game_capture_capability().available;
+        let vulkan_layer = self
+            .game_driver
+            .as_ref()
+            .map_or_else(probe::native_status, |d| d.vulkan_layer_status());
+        let scene = lock(&self.scene);
+        let (status, frame) = match &scene.game.bound {
+            Some((_, live)) => {
+                let snapshot = lock(live);
+                (snapshot.status.clone(), snapshot.details)
+            }
+            None => (scene.game.status(), None),
+        };
+        GameCaptureDetailsV2 {
+            schema_version: 2,
+            supported_graphics_apis: if available {
+                GAME_GRAPHICS_APIS.to_vec()
+            } else {
+                vec![]
+            },
+            vulkan_layer,
+            status,
+            frame,
+        }
+    }
     pub fn get_game_capture_status(&self) -> GameCaptureStatus {
         lock(&self.scene).game.status()
     }
@@ -240,6 +282,7 @@ impl StudioEngine {
             reason: None,
         };
         let live = Arc::new(Mutex::new(Live {
+            details: None,
             status: status.clone(),
             frame: None,
         }));
@@ -302,14 +345,20 @@ struct Worker {
     target: NativeCaptureTarget,
 }
 impl Worker {
-    fn publish(&self, state: State, reason: Option<Reason>, frame: Option<Frame>) -> bool {
+    fn publish(
+        &self,
+        state: State,
+        reason: Option<Reason>,
+        frame: Option<(Frame, Option<GameCaptureFrameDetailsV2>)>,
+    ) -> bool {
         let Some(live) = self.live.upgrade() else {
             return false;
         };
         let mut current = lock(&live);
         current.status.state = state;
         current.status.reason = reason;
-        current.frame = frame.map(Arc::new);
+        current.details = frame.as_ref().and_then(|(_, d)| *d);
+        current.frame = frame.map(|(f, _)| Arc::new(f));
         true
     }
     fn run(&self, hook_available: bool) {
@@ -318,6 +367,11 @@ impl Worker {
         }
         let start = Instant::now();
         let switch = gate(self.driver.evidence(&self.target), hook_available)
+            .or_else(|| {
+                (self.driver.target_graphics_api(&self.target) == Some(GameGraphicsApi::Vulkan)
+                    && self.driver.vulkan_layer_status() != VulkanLayerStatus::Ready)
+                    .then_some(Reason::HookUnavailable)
+            })
             .or_else(|| self.leg(None, start));
         let Some(reason) = switch else { return };
         if !self.publish(State::WgcStarting, Some(reason), None) {
@@ -361,6 +415,18 @@ impl Worker {
                 return Some(Reason::ProcessExited);
             }
             let event = feed.as_mut().map_or(Failed, |f| f.poll());
+            let info = if hook && matches!(event, Frame(_)) {
+                feed.as_mut().and_then(|f| f.poll_v2_frame_info())
+            } else {
+                None
+            };
+            let details = match info {
+                Some(i) => match GameCaptureFrameDetailsV2::from_info(i) {
+                    Some(f) => Some(f),
+                    None => return Some(Reason::HookUnavailable),
+                },
+                None => None,
+            };
             match event {
                 Exited if !hook => return Some(Reason::ProcessExited),
                 Failed | Exited => return Some(Reason::HookUnavailable),
@@ -386,7 +452,7 @@ impl Worker {
                         State::WgcFallback
                     },
                     switch,
-                    Some(f),
+                    Some((f, details)),
                 ) {
                     return None;
                 }

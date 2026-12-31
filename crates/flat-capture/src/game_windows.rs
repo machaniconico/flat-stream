@@ -157,3 +157,43 @@ impl GameWindowOwner {
         self.matches(target)
     }
 }
+
+// Probe a single app-managed registration in both hives. No enumeration of
+// third-party manifests or loading of a registered library.
+pub fn game_layer_registration(
+    manifest: &Path,
+    bits: u16,
+) -> Result<Option<Vec<u32>>, std::io::Error> {
+    let input = format!(
+        "{bits}\n{}",
+        manifest.to_str().ok_or(std::io::ErrorKind::InvalidInput)?
+    );
+    let output=utility(r#"
+$ErrorActionPreference='Stop'
+$bits,$name=$env:FLAT_CAPTURE_DATA -split "$([char]10)",2
+$loader=[IO.Path]::Combine([Environment]::SystemDirectory,'vulkan-1.dll')
+if (![IO.File]::Exists($loader)) { 'unsupported'; exit 0 }
+$v=[Diagnostics.FileVersionInfo]::GetVersionInfo($loader)
+if ([Version]::new($v.FileMajorPart,$v.FileMinorPart,$v.FileBuildPart) -lt [Version]'1.3.295') { 'unsupported'; exit 0 }
+$view=if ($bits -eq '64') {'Registry64'} else {'Registry32'}
+foreach ($hive in 'CurrentUser','LocalMachine') {
+  $base=[Microsoft.Win32.RegistryKey]::OpenBaseKey($hive,$view)
+  $key=$base.OpenSubKey('SOFTWARE\Khronos\Vulkan\ImplicitLayers',$false)
+  if ($key -and $key.GetValueNames() -contains $name) {
+    if ($key.GetValueKind($name) -ne 'DWord') {exit 1}
+    if ($key.GetValue($name) -eq 0) { '0' } else { '1' }
+  }
+}
+"#,OsStr::new(&input),Duration::from_secs(3)).ok_or(std::io::ErrorKind::Other)?;
+    if output.trim() == "unsupported" {
+        return Ok(None);
+    }
+    output
+        .lines()
+        .map(|line| {
+            line.parse()
+                .map_err(|_| std::io::ErrorKind::InvalidData.into())
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}

@@ -191,9 +191,6 @@ fn publish(
     pixel_format: GamePixelFormat,
     seq: u64,
 ) -> Result<(), Error> {
-    let i = index(seq);
-    let dest = dir.join(format!("slot-{i}.fsgc"));
-    let tmp = dir.join(format!("slot-{i}.tmp"));
     let stride = width.checked_mul(4).ok_or_else(invalid)?;
     let payload_len = u64::from(stride) * u64::from(height);
     let header = encode_game_capture_frame_header(&GameCaptureFrameHeader {
@@ -208,30 +205,65 @@ fn publish(
         payload_len,
     })
     .map_err(|_| invalid())?;
+    let format = pixel_format.into();
+    commit_frame(dir, &header, seq, stride, height, format)
+}
+fn commit_frame(
+    dir: &Path,
+    header: &[u8],
+    seq: u64,
+    stride: u32,
+    height: u32,
+    format: GamePixelFormatV2,
+) -> Result<(), Error> {
+    let payload_len = u64::from(stride) * u64::from(height);
+    let i = index(seq);
+    let dest = dir.join(format!("slot-{i}.fsgc"));
+    let tmp = dir.join(format!("slot-{i}.tmp"));
     let parent = session(dir)?;
     let mut file = local(options()?.create_new(true).write(true).open(&tmp))?;
     let commit = || -> Result<(), Error> {
         checked_file(&tmp, &file, &parent)?.ok_or_else(storage)?;
         #[cfg(windows)]
         acl(&tmp, "slot")?;
-        local(file.write_all(&header))?;
+        local(file.write_all(header))?;
         let mut row = vec![0; stride as usize];
         for y in 0..height {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
-                px.copy_from_slice(&[
-                    (seq as u8).wrapping_add(x as u8),
-                    0x40u8.wrapping_add(y as u8),
-                    0xc0,
-                    0xff,
-                ]);
-                if pixel_format == GamePixelFormat::Bgra8 {
-                    px.swap(0, 2)
+            for (x, px) in row
+                .chunks_exact_mut(format.bytes_per_pixel() as usize)
+                .enumerate()
+            {
+                match format {
+                    GamePixelFormatV2::Rgb10a2Unorm => {
+                        let code = [0u32, 497, 594, 769, 923, 1023][x % 6];
+                        px.copy_from_slice(
+                            &(code | (code << 10) | (code << 20) | (3 << 30)).to_le_bytes(),
+                        );
+                    }
+                    GamePixelFormatV2::Rgba16Float => {
+                        let half = [0u16, 0x3c00, 0x4113, 0x4a40, 0x5240, 0x57d0][x % 6];
+                        for (pair, value) in px.chunks_exact_mut(2).zip([half, half, half, 0x3c00])
+                        {
+                            pair.copy_from_slice(&value.to_le_bytes())
+                        }
+                    }
+                    _ => {
+                        px.copy_from_slice(&[
+                            (seq as u8).wrapping_add(x as u8),
+                            0x40u8.wrapping_add(y as u8),
+                            0xc0,
+                            0xff,
+                        ]);
+                        if format == GamePixelFormatV2::Bgra8 {
+                            px.swap(0, 2)
+                        }
+                    }
                 }
             }
             local(file.write_all(&row))?;
         }
         local(file.flush())?;
-        if checked_file(&tmp, &file, &parent)? != Some(payload_len + 56) {
+        if checked_file(&tmp, &file, &parent)? != Some(payload_len + header.len() as u64) {
             return Err(storage());
         }
         drop(file);
@@ -266,10 +298,22 @@ fn cpu_header(
 pub struct GameCaptureReceiver {
     dir: PathBuf,
     cursor: u64,
+    v2: bool,
+    info: Option<GameCaptureV2FrameInfo>,
 }
 struct Candidate {
     file: File,
-    h: GameCaptureFrameHeader,
+    h: CpuLayout,
+}
+
+#[derive(Clone, Copy)]
+struct CpuLayout {
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    frame_seq: u64,
+    pixel_format: GamePixelFormatV2,
+    info: Option<GameCaptureV2FrameInfo>,
 }
 impl Candidate {
     fn unpack(mut self) -> Result<Vec<u8>, Error> {
@@ -280,13 +324,39 @@ impl Candidate {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(size).map_err(|_| invalid())?;
         pixels.resize(size, 0);
+        if let Some(info) = self
+            .h
+            .info
+            .filter(|v| v.color_space != GameColorSpace::SdrSrgb)
+        {
+            let h = self.h;
+            let mut input = vec![0; h.stride_bytes as usize];
+            for row in pixels.chunks_exact_mut(tight) {
+                self.file.read_exact(&mut input).map_err(|_| invalid())?;
+                for (px, src) in row
+                    .chunks_exact_mut(4)
+                    .zip(input.chunks_exact(h.pixel_format.bytes_per_pixel() as usize))
+                {
+                    px.copy_from_slice(
+                        &tone_map_game_hdr_pixel(
+                            h.pixel_format,
+                            info.color_space,
+                            src,
+                            info.sdr_white_nits.ok_or_else(invalid)?,
+                        )
+                        .map_err(|_| invalid())?,
+                    );
+                }
+            }
+            return Ok(pixels);
+        }
         let mut padding = [0; 256];
         for row in pixels.chunks_exact_mut(tight) {
             self.file.read_exact(row).map_err(|_| invalid())?;
             self.file
                 .read_exact(&mut padding[..self.h.stride_bytes as usize - tight])
                 .map_err(|_| invalid())?;
-            if self.h.pixel_format == GamePixelFormat::Bgra8 {
+            if self.h.pixel_format == GamePixelFormatV2::Bgra8 {
                 for p in row.chunks_exact_mut(4) {
                     p.swap(0, 2)
                 }
@@ -301,16 +371,65 @@ impl GameCaptureReceiver {
         Ok(Self {
             dir: session_dir.into(),
             cursor: last_delivered,
+            v2: false,
+            info: None,
         })
+    }
+    pub fn open_v2(session_dir: &Path, last_delivered: u64) -> Result<Self, Error> {
+        Ok(Self {
+            v2: true,
+            ..Self::open(session_dir, last_delivered)?
+        })
+    }
+    pub fn last_v2_frame_info(&self) -> Option<GameCaptureV2FrameInfo> {
+        self.info
     }
     fn candidate(&self, i: usize) -> Result<Option<Candidate>, Error> {
         let path = self.dir.join(format!("slot-{i}.fsgc"));
         let Some((mut file, len)) = open_slot(&path, false)? else {
             return Ok(None);
         };
-        let mut bytes = [0; GAME_CAPTURE_FRAME_HEADER_BYTES];
-        file.read_exact(&mut bytes).map_err(|_| invalid())?;
-        let h = cpu_header(&bytes, len, i).map_err(|_| invalid())?;
+        let h = if self.v2 {
+            let mut bytes = [0; GAME_CAPTURE_FRAME_HEADER_BYTES_V2];
+            file.read_exact(&mut bytes).map_err(|_| invalid())?;
+            let h = decode_game_capture_frame_header_v2(&bytes, len)
+                .and_then(|h| {
+                    if h.flags != GAME_CAPTURE_FLAG_CPU_PAYLOAD {
+                        Err(GameCaptureFrameErrorV2::UnsupportedHandle)
+                    } else if index(h.frame_seq) != i {
+                        Err(GameCaptureFrameErrorV2::Sequence)
+                    } else {
+                        Ok(h)
+                    }
+                })
+                .map_err(|_| invalid())?;
+            CpuLayout {
+                width: h.width,
+                height: h.height,
+                frame_seq: h.frame_seq,
+                stride_bytes: h.stride_bytes,
+                pixel_format: h.pixel_format,
+                info: Some(GameCaptureV2FrameInfo {
+                    frame_seq: h.frame_seq,
+                    graphics_api: h.graphics_api,
+                    color_space: h.color_space,
+                    sdr_white_nits: (h.color_space != GameColorSpace::SdrSrgb)
+                        .then_some(h.sdr_white_nits),
+                }),
+            }
+        } else {
+            let mut bytes = [0; GAME_CAPTURE_FRAME_HEADER_BYTES];
+            file.read_exact(&mut bytes).map_err(|_| invalid())?;
+            let h = cpu_header(&bytes, len, i).map_err(|_| invalid())?;
+            CpuLayout {
+                width: h.width,
+                height: h.height,
+                frame_seq: h.frame_seq,
+                stride_bytes: h.stride_bytes,
+                pixel_format: h.pixel_format.into(),
+                info: None,
+            }
+        };
         if h.frame_seq <= self.cursor {
             return Ok(None);
         }
@@ -349,6 +468,7 @@ impl TextureReceiver for GameCaptureReceiver {
                             data: &data,
                         });
                         self.cursor = h.frame_seq;
+                        self.info = h.info;
                         return Ok(true);
                     }
                     Err(err) => errors[index(h.frame_seq)] = Some(err),
@@ -373,6 +493,7 @@ use GameCaptureRpcResult as Reply;
 struct Helper {
     dir: PathBuf,
     synthetic: bool,
+    v2: bool,
     phase: Option<Phase>,
     sequence: u64,
     latest: u64,
@@ -381,7 +502,13 @@ impl Helper {
     fn execute(&mut self, call: Call) -> Result<Reply, RpcError> {
         match call {
             Call::Hello { protocol_version } => {
-                if protocol_version != GAME_CAPTURE_WIRE_VERSION {
+                if protocol_version
+                    != if self.v2 {
+                        GAME_CAPTURE_WIRE_VERSION_V2
+                    } else {
+                        GAME_CAPTURE_WIRE_VERSION
+                    }
+                {
                     return Err(RpcError::UnsupportedVersion);
                 }
                 self.phase = Some(Phase::Ready);
@@ -429,6 +556,29 @@ impl Helper {
             Call::Shutdown => Ok(Reply::Shutdown),
         }
     }
+    fn execute_v2(&mut self, call: GameCaptureRpcCallV2) -> Result<Reply, RpcError> {
+        match call {
+            GameCaptureRpcCallV2::Common(call) => self.execute(call),
+            GameCaptureRpcCallV2::Publish(frame) => {
+                let frame_seq = self.sequence.checked_add(1).ok_or(RpcError::Transport)?;
+                let h = frame.header(frame_seq)?;
+                let bytes =
+                    encode_game_capture_frame_header_v2(&h).map_err(|_| RpcError::Transport)?;
+                commit_frame(
+                    &self.dir,
+                    &bytes,
+                    frame_seq,
+                    h.stride_bytes,
+                    h.height,
+                    h.pixel_format,
+                )
+                .map_err(|_| RpcError::Transport)?;
+                self.sequence = frame_seq;
+                self.latest = frame_seq;
+                Ok(Reply::PublishSyntheticFrame { frame_seq })
+            }
+        }
+    }
     fn serve(&mut self) -> io::Result<u8> {
         let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
@@ -444,10 +594,17 @@ impl Helper {
             {
                 return Ok(0);
             }
-            let reply = match decode_game_capture_helper_request(&line, prior, self.phase) {
-                Ok(r) => GameCaptureRpcReply {
-                    id: Some(r.id),
-                    result: self.execute(r.call),
+            let request = if self.v2 {
+                decode_game_capture_request_v2(&line, Some((prior, self.phase)))
+                    .map(|r| (r.id, self.execute_v2(r.call)))
+            } else {
+                decode_game_capture_helper_request(&line, prior, self.phase)
+                    .map(|r| (r.id, self.execute(r.call)))
+            };
+            let reply = match request {
+                Ok((id, result)) => GameCaptureRpcReply {
+                    id: Some(id),
+                    result,
                 },
                 Err(e) => GameCaptureRpcReply {
                     id: e.id,
@@ -455,7 +612,12 @@ impl Helper {
                 },
             };
             prior = reply.id.unwrap_or(prior);
-            let Ok(bytes) = encode_game_capture_reply(&reply) else {
+            let encode = if self.v2 {
+                encode_game_capture_reply_v2
+            } else {
+                encode_game_capture_reply
+            };
+            let Ok(bytes) = encode(&reply) else {
                 return Ok(1);
             };
             output.write_all(&bytes)?;
@@ -476,7 +638,8 @@ impl Helper {
 #[doc(hidden)]
 pub fn run_game_capture_helper() -> u8 {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if !(3..=4).contains(&args.len())
+    if !(3..=5).contains(&args.len())
+        || args.get(4).is_some_and(|x| x != "--wire-v2")
         || args[0] != "--stdio"
         || args[1] != "--session-dir"
         || args.get(3).is_some_and(|x| x != "--synthetic")
@@ -490,7 +653,8 @@ pub fn run_game_capture_helper() -> u8 {
     }
     Helper {
         dir,
-        synthetic: args.len() == 4,
+        synthetic: args.len() >= 4,
+        v2: args.len() == 5,
         phase: None,
         sequence: 0,
         latest: 0,

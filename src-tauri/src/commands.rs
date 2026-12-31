@@ -199,7 +199,7 @@ pub fn add_layer(studio: Studio<'_>, slide_id: String, layer: Layer) -> StudioRe
 
 #[tauri::command]
 pub fn update_layer(studio: Studio<'_>, slide_id: String, layer: Layer) -> StudioResult<Layer> {
-    studio.update_layer(&slide_id, layer)
+    studio.update_layer_and_get(&slide_id, layer)
 }
 
 #[tauri::command]
@@ -1125,6 +1125,13 @@ fn game_error(error: String) -> String {
 #[tauri::command]
 pub async fn get_game_capture_capability(studio: Studio<'_>) -> StudioResult<GameCaptureCapability> {
     blocking(studio, |engine| Ok(engine.get_game_capture_capability())).await.map_err(game_error)
+}
+
+use flat_core::game_capture::GameCaptureDetailsV2;
+
+#[tauri::command]
+pub async fn get_game_capture_details_v2(studio: Studio<'_>) -> StudioResult<GameCaptureDetailsV2> {
+    blocking(studio, |engine| Ok(engine.get_game_capture_details_v2())).await.map_err(game_error)
 }
 
 #[tauri::command]

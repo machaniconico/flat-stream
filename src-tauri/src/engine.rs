@@ -826,7 +826,11 @@ impl StudioEngine {
         Ok(layer)
     }
 
-    pub fn update_layer(&self, slide_id: &str, mut layer: Layer) -> StudioResult<Layer> {
+    pub fn update_layer(&self, slide_id: &str, layer: Layer) -> StudioResult<()> {
+        self.update_layer_and_get(slide_id, layer).map(drop)
+    }
+
+    pub fn update_layer_and_get(&self, slide_id: &str, mut layer: Layer) -> StudioResult<Layer> {
         let mut scene = lock(&self.scene);
         let existing = scene
             .slide_mut(slide_id)?

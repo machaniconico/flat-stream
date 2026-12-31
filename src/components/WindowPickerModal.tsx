@@ -1,6 +1,7 @@
 import { AppWindow } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import type { GameCaptureState, VideoCaptureTarget } from "../lib/types";
+import { isGameCaptureDetailsV2 } from "../lib/gameCaptureDetails";
+import type { GameCaptureDetailsV2, GameCaptureStatus, GameCaptureState, VideoCaptureTarget } from "../lib/types";
 import { useStudio } from "../store/studio";
 import { Modal } from "./ui";
 
@@ -13,6 +14,11 @@ const messages: Record<GameCaptureState, string> = {
   unavailable: "ゲームキャプチャを利用できません。",
 };
 
+const apiNames = { dx11: "DirectX 11", dx12: "DirectX 12", vulkan: "Vulkan" };
+const layerStates = {
+  ready: "準備済み", missing: "未登録", invalid: "設定を確認できません",
+  disabled: "無効", unsupported: "利用できません",
+};
 const eligible = (target: VideoCaptureTarget) => /^wgc:window:0x[1-9a-f][0-9a-f]{0,7}$/.test(target.sourceSpec);
 
 export function WindowPickerModal({ onClose }: { onClose: () => void }) {
@@ -24,7 +30,12 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
   const [available, setAvailable] = useState(false);
   const [choice, setChoice] = useState<boolean | null>(null);
   const auto = available && (choice ?? true);
-  const [game, setGame] = useState<GameCaptureState>("idle");
+  const [legacy, setGame] = useState<GameCaptureStatus | null>(null);
+  const game = legacy?.state ?? "idle";
+  const [details, setDetails] = useState<GameCaptureDetailsV2 | null>(null);
+  const [hook, setHook] = useState(false);
+  const descriptionId = useId();
+  const guidance = auto && hook && details?.supportedGraphicsApis.length ? details : null;
   const [failed, setFailed] = useState(false);
   const [pending, setPending] = useState<"add" | "stop" | null>(null);
   const adding = pending === "add";
@@ -49,7 +60,23 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
     let timer: ReturnType<typeof setTimeout>;
     setAvailable(false);
     setFailed(false);
-    setGame("idle");
+    setGame(null);
+    setHook(false);
+    setDetails(null);
+    let detailsTimer: ReturnType<typeof setTimeout>;
+    const pollDetails = async () => {
+      if (!api.getGameCaptureDetailsV2 || closed) return;
+      const token = revision.current;
+      if (!busy.current) {
+        try {
+          const value = await api.getGameCaptureDetailsV2();
+          if (!closed && token === revision.current) setDetails(isGameCaptureDetailsV2(value) ? value : null);
+        } catch {
+          if (!closed && token === revision.current) setDetails(null);
+        }
+      }
+      if (!closed) detailsTimer = setTimeout(pollDetails, 250);
+    };
     busy.current = false;
     setPending(null);
 
@@ -58,7 +85,7 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
       if (!busy.current) {
         try {
           const result = await api.getGameCaptureStatus();
-          if (!closed && token === revision.current) setGame(result.state);
+          if (!closed && token === revision.current) setGame(result);
         } catch {
           // Keep the last confirmed state until a fresh poll succeeds.
         }
@@ -69,13 +96,16 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
       void api.getGameCaptureCapability().then((cap) => {
         if (closed || !cap.available) return;
         setAvailable(true);
+        setHook(cap.hookAvailable === true);
         void poll();
+        void pollDetails();
       }).catch(() => {});
     }
     return () => {
       closed = true;
       revision.current++;
       clearTimeout(timer);
+      clearTimeout(detailsTimer);
     };
   }, [api]);
 
@@ -85,6 +115,7 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
     const token = ++revision.current;
     searchInput.current?.focus({ preventScroll: true });
     setPending(action);
+    setDetails(old => old && { ...old, frame: null });
     setFailed(false);
     try {
       if (action === "add" && (!auto || !target)) {
@@ -96,7 +127,7 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
         ? await api.stopGameCapture()
         : await useStudio.getState().addGameCaptureLayer(target!);
       if (token === revision.current) {
-        if (result) setGame(result.state);
+        if (result) setGame(result);
         else setFailed(true);
       }
     } catch {
@@ -126,6 +157,9 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
     list.current?.children[index]?.scrollIntoView?.({ block: "nearest" });
   };
 
+  const frame = !pending && guidance && legacy?.state === "hook_active"
+    && guidance.status.generation === legacy.generation && guidance.status.state === legacy.state
+    && guidance.status.reason === legacy.reason ? guidance.frame : null;
   const status = scanning
     ? "開いているウィンドウを検出中…"
     : windows.length === 0
@@ -208,15 +242,25 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
                 .map((label, index) => (
                   <label key={label} className="flex min-w-0 cursor-pointer items-center gap-2 pointer-coarse:min-h-11">
                     <input type="radio" name={listId} className="flex-none"
+                      aria-describedby={index === 1 && guidance ? descriptionId : undefined}
                       checked={auto === (index === 1)} onChange={() => setChoice(index === 1)} />
                     <span className="min-w-0 whitespace-normal">{label}</span>
                   </label>
                 ))}
             </fieldset>
+            {guidance && (
+              <div id={descriptionId} className="min-w-0 text-muted leading-relaxed [overflow-wrap:anywhere]">
+                <p>対応 API：DirectX 11 / DirectX 12 / Vulkan</p>
+                <p>HDR 映像は自動で SDR に変換されます。</p>
+                <p>Vulkan レイヤー：{layerStates[guidance.vulkanLayer]}</p>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span role="status" aria-label="ゲームキャプチャ状態" aria-live="polite" aria-atomic="true"
                 className={game === "wgc_fallback" ? "text-warn" : "text-muted"}>
                 {messages[game]}
+                {frame && <span className="block">取得 API：{apiNames[frame.graphicsApi]}</span>}
+                {frame?.toneMap === "hdr_to_sdr" && <span className="block">HDR → SDR 変換中</span>}
               </span>
               {game !== "idle" && (
                 <button type="button" className="btn btn-quiet pointer-coarse:min-h-11"
@@ -234,7 +278,7 @@ export function WindowPickerModal({ onClose }: { onClose: () => void }) {
             disabled={!!pending} onClick={() => void add()}>
             未指定のまま追加
           </button>
-          <div className="ml-auto flex gap-2">
+          <div className="ml-auto flex flex-wrap justify-end gap-2">
             <button type="button" className="btn pointer-coarse:min-h-11" onClick={onClose}>キャンセル</button>
             <button type="button" className="btn btn-primary pointer-coarse:min-h-11"
               disabled={!selected || !!pending || (auto && !eligible(selected))} onClick={() => selected && void add(selected)}>

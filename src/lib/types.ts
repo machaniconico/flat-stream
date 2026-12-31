@@ -718,11 +718,23 @@ export interface GameCaptureCapability {
   defaultMode: GameCaptureMode;
   reason: GameCaptureReason | null;
 }
-export interface GameCaptureStatus {
+// Legacy hosts may send an unrecognized reason. Never render the raw value.
+export interface GameCaptureStatus<Reason extends string = string> {
   generation: number;
   mode: GameCaptureMode;
   state: GameCaptureState;
-  reason: GameCaptureReason | null;
+  reason: Reason | null;
+}
+export type GameGraphicsApi = "dx11" | "dx12" | "vulkan";
+export interface GameCaptureDetailsV2 {
+  schemaVersion: 2;
+  supportedGraphicsApis: [] | ["dx11", "dx12", "vulkan"];
+  vulkanLayer: "ready" | "missing" | "invalid" | "disabled" | "unsupported";
+  status: GameCaptureStatus<GameCaptureReason>;
+  frame: null | ({ graphicsApi: GameGraphicsApi } & (
+    { colorSpace: "sdr_srgb"; toneMap: "none"; sdrWhiteNits: null } |
+    { colorSpace: "hdr10_pq" | "hdr_scrgb_linear"; toneMap: "hdr_to_sdr"; sdrWhiteNits: number }
+  ));
 }
 export interface GameCaptureStartRequest {
   slideId: string;
