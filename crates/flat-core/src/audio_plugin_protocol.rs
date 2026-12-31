@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Wire format shared by the mixer and the isolated mock plugin process.
 use crate::AudioPluginFormat;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,110 @@ use std::{
     io::{BufRead, Read},
     path::Path,
 };
+
+pub const MAX_AUDIO_PLUGIN_PARAMS: usize = 128;
+pub const MIN_AUDIO_PLUGIN_EDITOR_WIDTH: u32 = 160;
+pub const MAX_AUDIO_PLUGIN_EDITOR_WIDTH: u32 = 4096;
+pub const MIN_AUDIO_PLUGIN_EDITOR_HEIGHT: u32 = 120;
+pub const MAX_AUDIO_PLUGIN_EDITOR_HEIGHT: u32 = 2160;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioPluginParamDescriptor {
+    pub id: String,
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub default_value: f64,
+    pub value: f64,
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Copy, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum AudioPluginEditorMode {
+    Floating,
+    Embedded,
+}
+
+#[derive(Debug, Clone, PartialEq, Copy, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase", deny_unknown_fields)]
+pub enum AudioPluginEditorState {
+    Closed,
+    Floating { width: u32, height: u32 },
+    Embedded { width: u32, height: u32 },
+    Unsupported,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioPluginParamSnapshot {
+    pub param: AudioPluginParamDescriptor,
+    pub state_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    Ok,
+    Hello {
+        protocol_version: u16,
+    },
+    State {
+        state_b64: String,
+    },
+    Processed {
+        seq: u64,
+        frames: u32,
+    },
+    Params {
+        params: Vec<AudioPluginParamDescriptor>,
+    },
+    Editor {
+        editor: AudioPluginEditorState,
+    },
+}
+
+impl TryFrom<String> for AudioPluginEditorMode {
+    type Error = &'static str;
+    fn try_from(mode: String) -> Result<Self, Self::Error> {
+        match mode.as_str() {
+            "floating" => Ok(Self::Floating),
+            "embedded" => Ok(Self::Embedded),
+            _ => Err("Invalid audio plugin editor mode"),
+        }
+    }
+}
+impl AudioPluginParamDescriptor {
+    fn valid(&self) -> bool {
+        valid_id(&self.id, 64)
+            && !self.name.is_empty()
+            && self.name.len() <= 128
+            && self.unit.len() <= 32
+            && !self
+                .name
+                .chars()
+                .chain(self.unit.chars())
+                .any(char::is_control)
+            && self.min < self.max
+            && (self.max - self.min).is_finite()
+            && (self.min..=self.max).contains(&self.value)
+            && (self.min..=self.max).contains(&self.default_value)
+    }
+}
+impl AudioPluginEditorState {
+    fn valid_wire(self) -> bool {
+        match self {
+            Self::Unavailable => false,
+            Self::Floating { width, height } | Self::Embedded { width, height } => {
+                (MIN_AUDIO_PLUGIN_EDITOR_WIDTH..=MAX_AUDIO_PLUGIN_EDITOR_WIDTH).contains(&width)
+                    && (MIN_AUDIO_PLUGIN_EDITOR_HEIGHT..=MAX_AUDIO_PLUGIN_EDITOR_HEIGHT)
+                        .contains(&height)
+            }
+            _ => true,
+        }
+    }
+}
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const MAX_RPC_LINE_BYTES: usize = 270_336;
@@ -57,6 +162,7 @@ pub enum Fault {
     Ring,
     Input,
     Output,
+    EditorUnsupported,
 }
 use Fault::*;
 impl Fault {
@@ -73,12 +179,16 @@ impl Fault {
             Unloaded => (-32004, "PLUGIN_NOT_LOADED"),
             Ring => (-32005, "RING_INVALID"),
             Input => (-32006, "NON_FINITE_INPUT"),
+            EditorUnsupported => (-32008, "EDITOR_UNSUPPORTED"),
             Output => (-32007, "NON_FINITE_OUTPUT"),
         };
         json!({ "code":code,"message":message })
     }
     pub fn fatal(self) -> bool {
-        !matches!(self, Method | Params | Unavailable | Loaded | Unloaded)
+        !matches!(
+            self,
+            EditorUnsupported | Method | Params | Unavailable | Loaded | Unloaded
+        )
     }
 }
 
@@ -101,6 +211,12 @@ pub enum Call {
         param_id: String,
         value: f64,
     },
+    ListParams {},
+    OpenEditor {
+        mode: AudioPluginEditorMode,
+    },
+    CloseEditor {},
+    GetEditorState {},
     GetState {},
     SetState {
         state_b64: String,
@@ -216,7 +332,8 @@ pub fn decode_call(line: &[u8], expected: u64, capacity: Option<u32>) -> Result<
                 return Err(fail(Loaded));
             }
         }
-        "GetState" | "SetState" | "UnloadPlugin" | "SetParam" | "ProcessBlock" => {
+        "ListParams" | "GetEditorState" | "OpenEditor" | "CloseEditor" | "GetState"
+        | "SetState" | "UnloadPlugin" | "SetParam" | "ProcessBlock" => {
             if capacity.is_none() {
                 return Err(fail(Unloaded));
             }
@@ -247,9 +364,7 @@ pub fn decode_call(line: &[u8], expected: u64, capacity: Option<u32>) -> Result<
         {
             Err(fail(Params))
         }
-        Call::SetParam { param_id, value }
-            if param_id != "gain_db" || !(-60.0..=24.0).contains(value) =>
-        {
+        Call::SetParam { param_id, value } if !valid_id(param_id, 64) || !value.is_finite() => {
             Err(fail(Params))
         }
         Call::SetState { state_b64 } if !valid_state(state_b64) => Err(fail(Params)),
@@ -290,19 +405,96 @@ impl Call {
         v["id"] = json!(id);
         frame(v)
     }
-    fn result(&self, state: &str) -> Value {
-        match self {
-            Self::Hello { .. } => json!({"protocol_version":PROTOCOL_VERSION}),
-            Self::GetState {} => json!({"state_b64":state}),
-            Self::ProcessBlock { seq, frames } => json!({"seq":seq,"frames":frames}),
-            _ => json!({"ok":true}),
+
+    fn legacy(&self, state: &str) -> Result<Reply, Fault> {
+        Ok(match self {
+            Self::Hello { .. } => Reply::Hello {
+                protocol_version: PROTOCOL_VERSION,
+            },
+            Self::GetState {} => Reply::State {
+                state_b64: state.into(),
+            },
+            Self::ProcessBlock { seq, frames } => Reply::Processed {
+                seq: *seq,
+                frames: *frames,
+            },
+            Self::ListParams {}
+            | Self::OpenEditor { .. }
+            | Self::CloseEditor {}
+            | Self::GetEditorState {} => return Err(Internal),
+            _ => Reply::Ok,
+        })
+    }
+    fn checked_result(&self, reply: &Reply) -> Result<Value, Fault> {
+        use AudioPluginEditorMode as Mode;
+        use AudioPluginEditorState as Editor;
+        match (self, reply) {
+            (Self::ListParams {}, Reply::Params { params })
+                if params.len() <= MAX_AUDIO_PLUGIN_PARAMS
+                    && params.iter().all(AudioPluginParamDescriptor::valid)
+                    && params.windows(2).all(|p| p[0].id < p[1].id) =>
+            {
+                Ok(json!({"params":params}))
+            }
+            (_, Reply::Editor { editor })
+                if editor.valid_wire()
+                    && matches!(
+                        (self, editor),
+                        (Self::GetEditorState {}, _)
+                            | (Self::CloseEditor {}, Editor::Closed)
+                            | (
+                                Self::OpenEditor {
+                                    mode: Mode::Floating
+                                },
+                                Editor::Floating { .. }
+                            )
+                            | (
+                                Self::OpenEditor {
+                                    mode: Mode::Embedded
+                                },
+                                Editor::Embedded { .. }
+                            )
+                    ) =>
+            {
+                Ok(json!({"editor":editor}))
+            }
+            (Self::GetState {}, Reply::State { state_b64 }) if valid_state(state_b64) => {
+                Ok(json!({"state_b64":state_b64}))
+            }
+            (_, Reply::Hello { protocol_version }) if self.legacy("")? == *reply => {
+                Ok(json!({"protocol_version":protocol_version}))
+            }
+            (_, Reply::Processed { seq, frames }) if self.legacy("")? == *reply => {
+                Ok(json!({"seq":seq,"frames":frames}))
+            }
+            (_, Reply::Ok) if self.legacy("")? == *reply => Ok(json!({"ok":true})),
+            _ => Err(Internal),
         }
     }
+    pub fn reply_with(&self, id: u64, reply: &Reply) -> Result<Vec<u8>, Fault> {
+        if !(1..=MAX_SEQ).contains(&id) {
+            return Err(Request);
+        }
+        let result = self.checked_result(reply)?;
+        frame(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
     pub fn reply(&self, id: u64, state: &str) -> Result<Vec<u8>, Fault> {
-        frame(json!({"jsonrpc":"2.0","id":id,"result":self.result(state)}))
+        self.reply_with(id, &self.legacy(state)?)
     }
     pub fn validate_reply(&self, id: u64, line: &[u8]) -> Result<(), Fault> {
-        let v = envelope(line, id, 3).map_err(|(_, f)| f)?;
+        self.decode_reply(id, line).map(drop)
+    }
+    pub fn decode_reply(&self, id: u64, line: &[u8]) -> Result<Reply, Fault> {
+        if line.len() > MAX_RPC_LINE_BYTES {
+            return Err(Request);
+        }
+        let v = envelope(line, id, 3).map_err(|(_, fault)| match self {
+            Self::ListParams {}
+            | Self::GetEditorState {}
+            | Self::OpenEditor { .. }
+            | Self::CloseEditor {} => Request,
+            _ => fault,
+        })?;
         if let Some(error) = v.get("error") {
             return Err([
                 Parse,
@@ -317,16 +509,45 @@ impl Call {
                 Ring,
                 Input,
                 Output,
+                EditorUnsupported,
             ]
             .into_iter()
-            .find(|f| f.pair() == *error)
+            .find(|f| {
+                f.pair() == *error
+                    && (*f != EditorUnsupported
+                        || matches!(self, Self::OpenEditor { .. } | Self::CloseEditor {}))
+            })
             .unwrap_or(Request));
         }
-        let state = v["result"]["state_b64"].as_str().unwrap_or_default();
-        if !valid_state(state) || v["result"] != self.result(state) {
+
+        let result = &v["result"];
+        let reply = match self {
+            Self::ListParams {} => {
+                let rows = result["params"].as_array().ok_or(Request)?;
+                if result.as_object().is_none_or(|o| o.len() != 1)
+                    || rows.len() > MAX_AUDIO_PLUGIN_PARAMS
+                    || !rows.iter().all(Value::is_object)
+                {
+                    return Err(Request);
+                }
+                let params: Vec<AudioPluginParamDescriptor> =
+                    serde_json::from_value(result["params"].clone()).map_err(|_| Request)?;
+                let reply = Reply::Params { params };
+                self.checked_result(&reply).map_err(|_| Request)?;
+                return Ok(reply);
+            }
+            Self::OpenEditor { .. } | Self::CloseEditor {} | Self::GetEditorState {} => {
+                Reply::Editor {
+                    editor: serde_json::from_value(result["editor"].clone())
+                        .map_err(|_| Request)?,
+                }
+            }
+            _ => self.legacy(result["state_b64"].as_str().unwrap_or_default())?,
+        };
+        if self.checked_result(&reply).map_err(|_| Request)? != *result {
             return Err(Request);
         }
-        Ok(())
+        Ok(reply)
     }
 }
 pub fn error_reply(id: Option<u64>, f: Fault) -> Result<Vec<u8>, Fault> {

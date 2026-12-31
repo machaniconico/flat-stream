@@ -156,6 +156,27 @@ export type DspPreset = "off" | "talk" | "game" | "music";
 export type BusName = "monitor" | "stream" | "record";
 export type BusRouting = Record<BusName, boolean>;
 
+export interface AudioPluginParamDescriptor {
+  id: string;
+  name: string;
+  min: number;
+  max: number;
+  default_value: number;
+  value: number;
+  unit: string;
+}
+export type AudioPluginEditorMode = "floating" | "embedded";
+export type AudioPluginEditorState =
+  | { state: "closed" }
+  | { state: "floating"; width: number; height: number }
+  | { state: "embedded"; width: number; height: number }
+  | { state: "unsupported" }
+  | { state: "unavailable" };
+export interface AudioPluginParamSnapshot {
+  param: AudioPluginParamDescriptor;
+  state_b64: string;
+}
+
 export type AudioPluginFormat = "vst3" | "clap" | "vst2";
 
 export interface DiscoveredAudioPlugin {

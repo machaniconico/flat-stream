@@ -551,3 +551,18 @@ body.native-preview,
   max-width: 100%;
   flex-wrap: wrap;
 }
+
+.plugin-editor button {
+  max-width: 100%;
+  white-space: normal;
+}
+.plugin-editor button[aria-disabled="true"] {
+  cursor: default;
+  opacity: 0.6;
+}
+@media (pointer: coarse) {
+  .plugin-editor :is(button, select, input) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

@@ -39,6 +39,7 @@ pub use output::{
 use std::sync::Arc;
 
 pub fn run() {
+    #![forbid(unsafe_code)]
     // Start the shared font index before the first preview asks for a text layer.
     std::thread::spawn(flat_render::list_system_font_families);
     let studio = Arc::new(engine::StudioEngine::new());
@@ -220,6 +221,11 @@ pub fn run() {
             commands::get_system_capabilities,
             commands::get_discovered_audio_plugins,
             commands::scan_audio_plugins,
+            commands::get_audio_plugin_params,
+            commands::set_audio_plugin_param,
+            commands::open_audio_plugin_editor,
+            commands::close_audio_plugin_editor,
+            commands::get_audio_plugin_editor_state,
             commands::get_audio_plugin_status,
             commands::restart_audio_plugin_host,
             commands::diagnose_and_optimize_output,

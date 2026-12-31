@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::dsp::{
     db_to_linear, linear_to_db, release_coeff, soft_limit_sample, DspChain, Meter, MeterReading,
     StreamLoudness, SILENCE_DB,
@@ -178,6 +179,20 @@ impl AudioMixer {
     pub fn restart_audio_plugin_host(&self, source_id: &str, slot_id: &str)
         -> Result<crate::AudioPluginHostStatus, AudioError> {
         self.host.restart(source_id, slot_id)
+    }
+
+    pub fn audio_plugin_controls(&self, source_id: &str, slot_id: &str)
+        -> Result<crate::AudioPluginControls, crate::AudioPluginControlError> {
+        self.host.controls(source_id, slot_id)
+    }
+
+    pub fn audio_plugin_controls_are_current(&self, controls: &crate::AudioPluginControls) -> bool {
+        self.host.current(controls)
+    }
+
+    pub fn commit_audio_plugin_param(&mut self, edit: crate::AudioPluginParamEdit)
+        -> Result<crate::AudioPluginParamSnapshot, crate::AudioPluginControlError> {
+        self.host.commit(&mut self.sources, edit)
     }
 
     pub fn reconcile_plugins(&mut self) {

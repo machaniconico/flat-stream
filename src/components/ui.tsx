@@ -88,6 +88,8 @@ export function Disclosure({
   notice,
   defaultOpen = false,
   unmountOnClose = false,
+  accessibleName,
+  triggerRef,
 }: {
   title: string;
   status: ReactNode;
@@ -96,6 +98,8 @@ export function Disclosure({
   notice?: ReactNode;
   defaultOpen?: boolean;
   unmountOnClose?: boolean;
+  accessibleName?: string;
+  triggerRef?: React.RefObject<HTMLButtonElement | null>;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const id = useId();
@@ -104,9 +108,17 @@ export function Disclosure({
       <div className="flex items-center gap-2 pr-2">
         <button
           type="button"
+          id={accessibleName ? `${id}-trigger` : undefined}
+          ref={triggerRef}
+          aria-label={accessibleName}
           aria-expanded={open}
           aria-controls={id}
-          onClick={() => setOpen(!open)}
+          onClick={(event) => {
+            if (accessibleName && open && document.getElementById(id)?.contains(document.activeElement)) {
+              event.currentTarget.focus();
+            }
+            setOpen(!open);
+          }}
           className="flex min-h-[30px] flex-none items-center gap-1 rounded-md pr-2 pl-1.5 font-medium hover:bg-raised"
         >
           <ChevronRight
@@ -119,7 +131,8 @@ export function Disclosure({
         <div className="flex min-w-0 flex-1 justify-end">{status}</div>
       </div>
       {notice}
-      <div id={id} hidden={!open} className="border-t border-line p-2">
+      <div id={id} role={accessibleName ? "region" : undefined}
+        aria-labelledby={accessibleName ? `${id}-trigger` : undefined} hidden={!open} className="border-t border-line p-2">
         {(open || !unmountOnClose) && children}
       </div>
     </div>

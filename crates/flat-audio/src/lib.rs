@@ -38,3 +38,14 @@ pub use vst_scan::{
     MAX_AUDIO_PLUGIN_SCAN_DEPTH, MAX_AUDIO_PLUGIN_SCAN_ENTRIES, MAX_AUDIO_PLUGIN_SCAN_ROOTS,
     MAX_DISCOVERED_AUDIO_PLUGINS,
 };
+
+mod plugin_controls {
+    #![forbid(unsafe_code)]
+    pub use crate::vst_host::{AudioPluginControls, AudioPluginControlError, AudioPluginParamEdit};
+    pub use flat_core::audio_plugin_protocol::{
+        AudioPluginEditorMode, AudioPluginEditorState, AudioPluginParamDescriptor, AudioPluginParamSnapshot,
+    };
+}
+#[expect(clippy::useless_attribute, reason = "keep the root re-export explicitly inside the safe boundary")]
+#[forbid(unsafe_code)]
+pub use plugin_controls::*;

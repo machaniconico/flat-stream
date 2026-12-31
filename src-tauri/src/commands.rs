@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use crate::{
     companion::{CompanionAccess, CompanionConfig, CompanionManager, CompanionStatus},
     chat::{ChatConnectConfig, ChatStatus},
@@ -15,6 +16,8 @@ use crate::{
     whisper::{WhisperConfig, WhisperStatus},
     RendererStatus, StreamTargetRequest, StreamTargetStatus,
 };
+use flat_audio::{AudioPluginControlError, AudioPluginEditorState,
+    AudioPluginParamDescriptor, AudioPluginParamSnapshot};
 use flat_audio::AudioCaptureTarget;
 use flat_capture::VideoCaptureTarget;
 use flat_core::{
@@ -283,6 +286,48 @@ pub async fn scan_audio_plugins(
             "Audio plugin scan already in progress" => error,
             _ => "Audio plugin discovery failed".into(),
         })
+}
+
+async fn plugin_control<T: Send + 'static>(
+    studio: Studio<'_>,
+    call: impl FnOnce(&StudioEngine) -> StudioResult<T> + Send + 'static,
+) -> StudioResult<T> {
+    let engine = Arc::clone(studio.inner());
+    spawn_blocking(move || call(&engine)).await.map_err(|_| err(AudioPluginControlError::Failed))?
+}
+
+#[tauri::command]
+pub async fn get_audio_plugin_params(studio: Studio<'_>, source_id: String, slot_id: String)
+    -> StudioResult<Vec<AudioPluginParamDescriptor>> {
+    plugin_control(studio, move |engine| engine.get_audio_plugin_params(&source_id, &slot_id)).await
+}
+
+#[tauri::command]
+pub async fn set_audio_plugin_param(
+    studio: Studio<'_>, source_id: String, slot_id: String, param_id: String, value: serde_json::Value,
+) -> StudioResult<AudioPluginParamSnapshot> {
+    let value = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| err(AudioPluginControlError::InvalidParam))?;
+    plugin_control(studio, move |engine| engine.set_audio_plugin_param(&source_id, &slot_id, &param_id, value)).await
+}
+
+#[tauri::command]
+pub async fn open_audio_plugin_editor(
+    studio: Studio<'_>, source_id: String, slot_id: String, mode: serde_json::Value,
+) -> StudioResult<AudioPluginEditorState> {
+    let mode = serde_json::from_value(mode).map_err(|_| err(AudioPluginControlError::InvalidMode))?;
+    plugin_control(studio, move |engine| engine.open_audio_plugin_editor(&source_id, &slot_id, mode)).await
+}
+
+#[tauri::command]
+pub async fn close_audio_plugin_editor(studio: Studio<'_>, source_id: String, slot_id: String)
+    -> StudioResult<AudioPluginEditorState> {
+    plugin_control(studio, move |engine| engine.close_audio_plugin_editor(&source_id, &slot_id)).await
+}
+
+#[tauri::command]
+pub async fn get_audio_plugin_editor_state(studio: Studio<'_>, source_id: String, slot_id: String)
+    -> StudioResult<AudioPluginEditorState> {
+    plugin_control(studio, move |engine| engine.get_audio_plugin_editor_state(&source_id, &slot_id)).await
 }
 
 #[tauri::command]

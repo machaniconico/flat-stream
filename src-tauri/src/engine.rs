@@ -1,3 +1,7 @@
+#![forbid(unsafe_code)]
+use flat_audio::{AudioPluginControlError, AudioPluginEditorMode, AudioPluginEditorState,
+    AudioPluginParamDescriptor, AudioPluginParamSnapshot};
+use flat_audio::AudioPluginControls;
 use crate::chat::{ChatConnectConfig, ChatManager, ChatStatus};
 use crate::os_hooks::{OsAutomationEvaluator, OsMonitorManager};
 use crate::output::{OutputPipeline, Worker};
@@ -461,6 +465,66 @@ impl StudioEngine {
     pub(crate) fn plugin_host_available(&self) -> bool {
         let probe = lock(&self.scene).mixer.host_probe();
         probe.available()
+    }
+
+    fn plugin_control<T, U>(
+        &self, source_id: &str, slot_id: &str,
+        request: impl FnOnce(&AudioPluginControls) -> Result<T, AudioPluginControlError>,
+        finish: impl FnOnce(&mut StudioState, T) -> Result<U, AudioPluginControlError>,
+    ) -> StudioResult<U> {
+        let (epoch, controls) = {
+            let scene = lock(&self.scene);
+            if !scene.project.audio_sources.iter().any(|source|
+                source.id == source_id && source.plugin_chain.iter().any(|slot| slot.id == slot_id)
+            ) {
+                return Err(err(AudioPluginControlError::SlotMissing));
+            }
+            let controls = scene.mixer.audio_plugin_controls(source_id, slot_id).map_err(err)?;
+            (scene.project_epoch, controls)
+        };
+        let result = request(&controls);
+        let mut scene = lock(&self.scene);
+        let current = scene.mixer.audio_plugin_controls_are_current(&controls);
+        // A failed transaction can itself have revoked the peer.
+        if epoch != scene.project_epoch || (!current && !matches!(result, Err(AudioPluginControlError::Failed))) {
+            return Err(err(AudioPluginControlError::Unavailable));
+        }
+        finish(&mut scene, result.map_err(err)?).map_err(err)
+    }
+
+    pub fn get_audio_plugin_params(&self, source_id: &str, slot_id: &str)
+        -> StudioResult<Vec<AudioPluginParamDescriptor>> {
+        self.plugin_control(source_id, slot_id, AudioPluginControls::get_audio_plugin_params, |_, rows| Ok(rows))
+    }
+
+    pub fn set_audio_plugin_param(&self, source_id: &str, slot_id: &str, param_id: &str, value: f64)
+        -> StudioResult<AudioPluginParamSnapshot> {
+        self.plugin_control(source_id, slot_id, |c| c.prepare_audio_plugin_param(param_id, value), |scene, edit| {
+            let slot = scene.project.audio_sources.iter_mut().find(|s| s.id == source_id)
+                .and_then(|s| s.plugin_chain.iter_mut().find(|slot| slot.id == slot_id))
+                .ok_or(AudioPluginControlError::Unavailable)?;
+            let snapshot = scene.mixer.commit_audio_plugin_param(edit)?;
+            slot.state_b64 = Some(snapshot.state_b64.clone());
+            Ok(snapshot)
+        })
+    }
+
+    pub fn open_audio_plugin_editor(&self, source_id: &str, slot_id: &str, mode: AudioPluginEditorMode)
+        -> StudioResult<AudioPluginEditorState> {
+        self.plugin_control(source_id, slot_id, |c| c.open_audio_plugin_editor(mode), |_, state| Ok(state))
+    }
+
+    pub fn close_audio_plugin_editor(&self, source_id: &str, slot_id: &str)
+        -> StudioResult<AudioPluginEditorState> {
+        self.plugin_control(source_id, slot_id, AudioPluginControls::close_audio_plugin_editor, |_, state| Ok(state))
+    }
+
+    pub fn get_audio_plugin_editor_state(&self, source_id: &str, slot_id: &str)
+        -> StudioResult<AudioPluginEditorState> {
+        match self.plugin_control(source_id, slot_id, AudioPluginControls::get_audio_plugin_editor_state, |_, state| Ok(state)) {
+            Err(e) if e == AudioPluginControlError::Unavailable.to_string() => Ok(AudioPluginEditorState::Unavailable),
+            result => result,
+        }
     }
 
     pub fn get_audio_plugin_status(&self) -> flat_audio::AudioPluginHostStatus {

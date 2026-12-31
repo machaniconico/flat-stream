@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CONTROL: Duration = Duration::from_millis(250);
+pub(super) const CONTROL: Duration = Duration::from_millis(250);
 fn classify(f: Fault) -> Failure {
     match f {
         Fault::Input | Fault::Ring => Failure::Ring,
@@ -78,6 +78,16 @@ impl Peer {
         })
     }
     fn rpc(&mut self, call: Call, deadline: Instant) -> Result<(), Failure> {
+        self.exchange(&call, deadline)?.map(drop).map_err(classify)
+    }
+    pub(super) fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+    pub(super) fn exchange(
+        &mut self,
+        call: &Call,
+        deadline: Instant,
+    ) -> Result<Result<Reply, Fault>, Failure> {
         self.id += 1;
         let bytes = call.encode(self.id).map_err(classify)?;
         if Instant::now() >= deadline {
@@ -94,11 +104,11 @@ impl Peer {
                 mpsc::RecvTimeoutError::Timeout => Failure::Timeout,
                 _ => Failure::Crashed,
             })??;
-        call.validate_reply(self.id, &line).map_err(classify)?;
+        let reply = call.decode_reply(self.id, &line);
         if Instant::now() >= deadline {
             return Err(Failure::Timeout);
         }
-        Ok(())
+        Ok(reply)
     }
     fn hello(&mut self, end: Instant) -> Result<(), Failure> {
         self.rpc(

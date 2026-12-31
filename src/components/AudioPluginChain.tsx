@@ -1,3 +1,4 @@
+import { AudioPluginEditor } from "./AudioPluginEditor";
 import { ArrowDown, ArrowUp, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { AudioPluginCatalog, AudioSourceConfig, DiscoveredAudioPlugin } from "../lib/types";
@@ -210,6 +211,7 @@ export const PluginChain = memo(function PluginChain({ source, discovery }: { so
                     <Trash2 size={14} aria-hidden="true" />
                   </button>
                 </div>
+                <AudioPluginEditor sourceId={source.id} slot={slot} label={label} />
               </li>
             );
           })}

@@ -22,10 +22,60 @@ const WAIT: Duration = Duration::from_secs(5);
 const FIXTURE: &[u8] = include_bytes!("../../src/test/fixtures/rust-core.json");
 
 fn host_binary() -> PathBuf {
-    let executable = PathBuf::from(
-        std::env::var_os("FLAT_STREAM_S7_VST_HOST")
-            .expect("set FLAT_STREAM_S7_VST_HOST to the built flat_vst_host executable"),
-    );
+    static HOST: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let executable = if let Some(path) = std::env::var_os("FLAT_STREAM_S7_VST_HOST") {
+        PathBuf::from(path)
+    } else {
+        HOST.get_or_init(|| {
+            // Always ask Cargo: it rebuilds stale hosts and reports the real output path.
+            let test_binary = std::env::current_exe().expect("locate the test executable");
+            let profile = test_binary
+                .ancestors()
+                .nth(2)
+                .and_then(|dir| dir.file_name())
+                .and_then(|name| name.to_str());
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let mut command = std::process::Command::new(cargo);
+            command
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+                .args([
+                    "build",
+                    "--locked",
+                    "-p",
+                    "flat-audio",
+                    "--bin",
+                    "flat_vst_host",
+                    "--message-format=json-render-diagnostics",
+                ]);
+            match profile {
+                Some("debug") => {}
+                Some("release") => {
+                    command.arg("--release");
+                }
+                Some(other) => {
+                    command.args(["--profile", other]);
+                }
+                None => panic!("unsupported Cargo profile directory: {test_binary:?}"),
+            }
+            let output = command.output().expect("run Cargo to build flat_vst_host");
+            assert!(
+                output.status.success(),
+                "building flat_vst_host failed: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|message| {
+                    message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "flat_vst_host"
+                })
+                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+                .expect("Cargo reported no flat_vst_host executable")
+        })
+        .clone()
+    };
     assert!(
         executable.is_absolute() && executable.is_file(),
         "{executable:?}"

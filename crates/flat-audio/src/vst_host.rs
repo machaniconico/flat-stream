@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+mod controls;
+pub use controls::{AudioPluginControlError, AudioPluginControls, AudioPluginParamEdit};
 mod ring;
 mod sidecar;
 mod transport;
@@ -169,10 +172,13 @@ impl HostProbe {
     }
 }
 
-struct Job {
-    end: Instant,
-    pcm: Vec<f32>,
-    reply: SyncSender<Result<Vec<f32>, Failure>>,
+enum Job {
+    Control(controls::Request),
+    Pcm {
+        end: Instant,
+        pcm: Vec<f32>,
+        reply: SyncSender<Result<Vec<f32>, Failure>>,
+    },
 }
 #[derive(Debug)]
 struct Runtime {
@@ -181,6 +187,13 @@ struct Runtime {
     quarantined: bool,
     closed: bool,
     commits: u8,
+    generation: u64,
+    baseline: Option<String>,
+    busy: bool,
+    // Only the staged edit owns a second token reference. Its destruction
+    // signals cancellation without locking a possibly replaced PCM lane.
+    staged: Option<(Arc<()>, Instant)>,
+    editor: Option<crate::AudioPluginEditorState>,
     // Dropping this unique sender revokes the generation. A later generation
     // receives a new channel and can never consume a stale job or reply.
     sender: Option<SyncSender<Job>>,
@@ -204,8 +217,14 @@ impl Runtime {
         });
         row
     }
-    fn fail(&mut self, f: Failure, options: &AudioPluginHostOptions) {
+    fn revoke(&mut self) {
         self.sender = None;
+        self.busy = false;
+        self.staged = None;
+        self.editor = None;
+    }
+    fn fail(&mut self, f: Failure, options: &AudioPluginHostOptions) {
+        self.revoke();
         self.commits = 0;
         self.row.state = if f == Failure::Timeout {
             State::BypassedTimeout
@@ -229,7 +248,7 @@ impl Runtime {
     fn restart(&mut self) -> Result<(), AudioError> {
         let row = self.snapshot();
         if row.can_restart {
-            self.sender = None;
+            self.revoke();
             self.commits = 0;
             self.due = None;
             if row.state == State::Active {
@@ -257,7 +276,7 @@ impl Drop for Lane {
     fn drop(&mut self) {
         let mut r = self.shared.0.lock().unwrap();
         r.closed = true;
-        r.sender = None;
+        r.revoke();
         self.shared.1.notify_one();
     }
 }
@@ -295,6 +314,11 @@ impl Lane {
                 quarantined: false,
                 closed: false,
                 commits: 0,
+                generation: 0,
+                baseline: slot.state_b64.clone(),
+                busy: false,
+                staged: None,
+                editor: None,
                 sender: None,
             }),
             Condvar::new(),
@@ -318,6 +342,9 @@ impl Lane {
         options: &AudioPluginHostOptions,
     ) {
         let mut r = self.shared.0.lock().unwrap();
+        if r.busy {
+            return;
+        }
         let Some(sender) = &r.sender else { return };
         let end = *budget.get_or_insert_with(|| Instant::now() + options.block_timeout);
         if Instant::now() >= end {
@@ -330,7 +357,7 @@ impl Lane {
         }
         let (reply, rx) = mpsc::sync_channel(1);
         let result = sender
-            .try_send(Job {
+            .try_send(Job::Pcm {
                 end,
                 pcm: block.to_vec(),
                 reply,
@@ -362,18 +389,48 @@ impl Lane {
     }
 }
 
-fn run(peer: &mut Peer, rx: Receiver<Job>) -> bool {
-    for job in rx {
-        let result = peer.process(&job.pcm, job.end);
-        let failed = result.is_err();
-        if job.reply.send(result).is_err() || failed {
-            return false;
+fn run(
+    peer: &mut Peer,
+    rx: Receiver<Job>,
+    lock: &Mutex<Runtime>,
+    options: &AudioPluginHostOptions,
+) -> bool {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Job::Pcm { pcm, end, reply }) => {
+                let result = peer.process(&pcm, end);
+                let failed = result.is_err();
+                if reply.send(result).is_err() || failed {
+                    return false;
+                }
+            }
+            Ok(Job::Control(request)) => request.execute(peer),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // PCM holds this mutex until we answer its job. Never block here.
+                let exited = peer.exited();
+                if let Ok(mut r) = lock.try_lock() {
+                    if r.sender.is_some() {
+                        if exited {
+                            r.fail(Failure::Crashed, options);
+                            return false;
+                        }
+                        // An abandoned edit is not a plugin failure. The lane
+                        // stays busy, hence dry, until `supervise` revokes it
+                        // and restarts from the committed baseline.
+                        if r.staged.as_ref().is_some_and(|(token, end)| {
+                            Arc::strong_count(token) == 1 || Instant::now() >= *end
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         if peer.exhausted() {
-            break;
+            return true;
         }
     }
-    true
 }
 
 fn supervise(
@@ -441,8 +498,10 @@ fn supervise(
             }
             _ => {}
         }
+        let mut config = slot.clone();
+        config.state_b64.clone_from(&r.baseline);
         drop(r);
-        let mut peer = match Peer::start(options, slot, header, quarantine) {
+        let mut peer = match Peer::start(options, &config, header, quarantine) {
             Ok(peer) => peer,
             Err(e) => {
                 lock.lock().unwrap().fail(e, options);
@@ -456,15 +515,21 @@ fn supervise(
             peer.retire(true, quarantine);
             break;
         }
+        r.generation += 1;
         r.sender = Some(tx);
         drop(r);
-        let graceful = run(&mut peer, rx);
+        let graceful = run(&mut peer, rx, lock, options);
         // Synchronize with the mixer's commit/failure decision before retirement.
         let mut r = lock.lock().unwrap();
-        if r.sender.take().is_some() {
+        // A live sender means this generation never failed; `row.failure` may
+        // still describe an earlier one until the first processed block.
+        let live = r.sender.is_some();
+        if live {
+            r.revoke();
             r.row.state = State::Starting;
             r.commits = 0
         }
+        let graceful = graceful && (live || r.row.failure.is_none());
         drop(r);
         peer.retire(graceful, quarantine);
     }
@@ -575,6 +640,184 @@ impl Host {
         for block in pcm[..end].chunks_mut(8192 * channels) {
             for lane in self.lanes.iter().filter(|l| l.source == id && l.admitted) {
                 lane.process(block, budget, &self.probe.options)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AudioMixer;
+    use flat_core::{AudioPluginFormat, AudioSourceConfig};
+
+    /// Decodes the "executable" string of one compact Cargo JSON message; `None` if null or malformed.
+    fn executable_path(line: &str) -> Option<PathBuf> {
+        // Quotes inside JSON strings are escaped, so this can only match a real key.
+        let (_, value) = line.split_once(r#""executable":""#)?;
+        let mut chars = value.chars();
+        // UTF-16 units let \uXXXX surrogate pairs recombine.
+        let mut units = Vec::new();
+        loop {
+            let decoded = match chars.next()? {
+                '"' => return String::from_utf16(&units).ok().map(PathBuf::from),
+                '\\' => match chars.next()? {
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => {
+                        let unit = (0..4)
+                            .try_fold(0, |unit, _| Some(unit * 16 + chars.next()?.to_digit(16)?))?;
+                        units.push(u16::try_from(unit).ok()?);
+                        continue;
+                    }
+                    literal @ ('"' | '\\' | '/') => literal,
+                    _ => return None,
+                },
+                literal => literal,
+            };
+            units.extend_from_slice(decoded.encode_utf16(&mut [0; 2]));
+        }
+    }
+
+    /// Unit tests get no CARGO_BIN_EXE_*, so build the sidecar once through Cargo.
+    fn host_binary() -> PathBuf {
+        static HOST: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let executable = HOST
+            .get_or_init(|| {
+                // Always ask Cargo: it rebuilds stale hosts and reports the real output path.
+                let test_binary = std::env::current_exe().expect("locate the test executable");
+                let profile = test_binary
+                    .ancestors()
+                    .nth(2)
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|name| name.to_str());
+                let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+                let mut command = std::process::Command::new(cargo);
+                command.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+                    "build",
+                    "--locked",
+                    "-p",
+                    "flat-audio",
+                    "--bin",
+                    "flat_vst_host",
+                    "--message-format=json-render-diagnostics",
+                ]);
+                match profile {
+                    Some("debug") => {}
+                    Some("release") => {
+                        command.arg("--release");
+                    }
+                    Some(other) => {
+                        command.args(["--profile", other]);
+                    }
+                    None => panic!("unsupported Cargo profile directory: {test_binary:?}"),
+                }
+                let output = command.output().expect("run Cargo to build flat_vst_host");
+                assert!(
+                    output.status.success(),
+                    "building flat_vst_host failed: {}\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| {
+                        line.contains(r#""reason":"compiler-artifact""#)
+                            && line.contains(r#""name":"flat_vst_host""#)
+                    })
+                    .find_map(executable_path)
+                    .expect("Cargo reported no flat_vst_host executable")
+            })
+            .clone();
+        assert!(
+            executable.is_absolute() && executable.is_file(),
+            "{executable:?}"
+        );
+        executable
+    }
+
+    pub(super) fn host_mixer() -> AudioMixer {
+        AudioMixer::with_plugin_host(
+            48_000,
+            2,
+            AudioPluginHostOptions {
+                executable: Some(host_binary()),
+                block_timeout: Duration::from_millis(100),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Adds a source named after `plugin` with that plugin in slot `fx`.
+    pub(super) fn add_plugin(mixer: &mut AudioMixer, plugin: &str) {
+        mixer
+            .add_source(AudioSourceConfig {
+                plugin_chain: vec![AudioPluginSlot {
+                    id: "fx".into(),
+                    plugin_id: plugin.into(),
+                    name: "fx".into(),
+                    format: AudioPluginFormat::Vst3,
+                    enabled: true,
+                    bypass_on_error: true,
+                    state_b64: None,
+                }],
+                ..AudioSourceConfig::new(plugin, plugin)
+            })
+            .unwrap();
+    }
+
+    pub(super) fn ready(mixer: &AudioMixer, source: &str) -> AudioPluginControls {
+        let start = Instant::now();
+        loop {
+            if let Ok(controls) = mixer.audio_plugin_controls(source, "fx") {
+                if mixer.audio_plugin_controls_are_current(&controls) {
+                    return controls;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "host not ready");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn abandoned_edit_restarts_cleanly_without_recording_a_failure() {
+        let mut mixer = host_mixer();
+        add_plugin(&mut mixer, "mock.gain");
+        let edit = ready(&mixer, "mock.gain")
+            .prepare_audio_plugin_param("gain_db", -12.)
+            .unwrap();
+        let committed = mixer.commit_audio_plugin_param(edit).unwrap();
+
+        // More rollbacks than automatic restarts: none may use up an attempt.
+        for expire in [false, true, false, false, false] {
+            let controls = ready(&mixer, "mock.gain");
+            let edit = controls.prepare_audio_plugin_param("gain_db", 6.).unwrap();
+            let held = expire.then_some(edit);
+            let healthy = || {
+                let row = mixer.audio_plugin_status().slots.remove(0);
+                assert_eq!(row.state, State::Starting);
+                assert_eq!(row.failure, None);
+                assert_eq!(row.recovery, Recovery::Idle);
+                assert_eq!(row.auto_restart_attempts, 0);
+                assert_eq!(row.retry_in_ms, None);
+            };
+            let start = Instant::now();
+            while mixer.audio_plugin_controls_are_current(&controls) {
+                healthy();
+                assert!(start.elapsed() < Duration::from_secs(5), "not rolled back");
+                thread::sleep(Duration::from_millis(1));
+            }
+            healthy();
+            let recovered = ready(&mixer, "mock.gain");
+            healthy();
+            let params = recovered.get_audio_plugin_params().unwrap();
+            assert_eq!(params, vec![committed.param.clone()]);
+            if let Some(edit) = held {
+                assert!(mixer.commit_audio_plugin_param(edit).is_err());
             }
         }
     }

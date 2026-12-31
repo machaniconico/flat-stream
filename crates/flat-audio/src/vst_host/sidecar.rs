@@ -13,10 +13,108 @@ pub(super) fn supported(id: &str) -> bool {
             | "mock.stateful"
     )
 }
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn parameter(plugin: &str) -> Option<(&'static [u8; 4], AudioPluginParamDescriptor)> {
+    let (tag, id, name, min, max, default_value, unit) = match plugin {
+        "mock.gain" => (b"FS3G", "gain_db", "Gain", -24., 24., 0., "dB"),
+        "mock.stateful" => (b"FS3M", "mix", "Mix", 0., 1., 1., ""),
+        _ => return None,
+    };
+    Some((
+        tag,
+        AudioPluginParamDescriptor {
+            id: id.into(),
+            name: name.into(),
+            min,
+            max,
+            default_value,
+            value: default_value,
+            unit: unit.into(),
+        },
+    ))
+}
+
+pub(super) fn canonical(plugin: &str, id: &str, value: f64) -> Option<String> {
+    let (tag, param) = parameter(plugin)?;
+    if param.id != id || !(param.min..=param.max).contains(&value) {
+        return None;
+    }
+    let bits =
+        (u128::from(u32::from_be_bytes(*tag)) << 64) | u128::from(normalize(value).to_bits());
+    Some(
+        (0..16)
+            .rev()
+            .map(|i| ALPHABET[((bits >> (6 * i)) & 63) as usize] as char)
+            .collect(),
+    )
+}
+fn normalize(value: f64) -> f64 {
+    if value == 0. {
+        0.
+    } else {
+        value
+    }
+}
+
+/// Inverse of `canonical`: `None` unless `state` is byte-for-byte its output
+/// for this plugin's own parameter `id`.
+pub(super) fn decode(plugin: &str, id: &str, state: &str) -> Option<f64> {
+    if state.len() != 16 {
+        return None;
+    }
+    let mut bits = 0u128;
+    for b in state.bytes() {
+        bits = (bits << 6) | ALPHABET.iter().position(|v| *v == b)? as u128;
+    }
+    let value = f64::from_bits(bits as u64);
+    // Encoding again checks the id, tag, range and +0.0 normalization.
+    (canonical(plugin, id, value)? == state).then_some(value)
+}
+
+fn restore(plugin: &str, state: &str) -> Result<Option<AudioPluginParamDescriptor>, Fault> {
+    let Some((_, mut param)) = parameter(plugin) else {
+        return state.is_empty().then_some(None).ok_or(Fault::Params);
+    };
+    if state.is_empty() {
+        return Ok(Some(param));
+    }
+    if let Some(value) = decode(plugin, &param.id, state) {
+        param.value = value;
+        return Ok(Some(param));
+    }
+    (plugin == "mock.stateful")
+        .then_some(Some(param))
+        .ok_or(Fault::Params)
+}
+
+// Native attachment and window ownership stay behind this instance boundary.
+struct Editor(AudioPluginEditorState);
+impl Editor {
+    fn change(&mut self, mode: Option<AudioPluginEditorMode>) -> Result<Reply, Fault> {
+        use AudioPluginEditorState::*;
+        if self.0 == Unsupported {
+            return Err(Fault::EditorUnsupported);
+        }
+        self.0 = match mode {
+            None => Closed,
+            Some(AudioPluginEditorMode::Floating) => Floating {
+                width: 640,
+                height: 480,
+            },
+            Some(AudioPluginEditorMode::Embedded) => Embedded {
+                width: 480,
+                height: 320,
+            },
+        };
+        Ok(Reply::Editor { editor: self.0 })
+    }
+}
 struct Instance {
     ring: ShmPcmRing,
     plugin: String,
-    gain: f32,
+    param: Option<AudioPluginParamDescriptor>,
+    editor: Editor,
     state: String,
 }
 impl Instance {
@@ -28,7 +126,10 @@ impl Instance {
         let mut pcm = self.ring.receive(h.at(seq, 1)?, frames)?;
         match self.plugin.as_str() {
             "mock.invert" => pcm.iter_mut().for_each(|v| *v = -*v),
-            "mock.gain" if self.gain != 1. => pcm.iter_mut().for_each(|v| *v *= self.gain),
+            "mock.gain" => {
+                let gain = crate::db_to_linear(self.param.as_ref().unwrap().value as f32);
+                pcm.iter_mut().for_each(|v| *v *= gain)
+            }
             "mock.delay_hang" => std::thread::sleep(std::time::Duration::from_secs(2)),
             "mock.crash" => std::process::exit(73),
             _ => {}
@@ -46,7 +147,7 @@ impl Instance {
     }
 }
 
-fn dispatch(instance: &mut Option<Instance>, call: &Call) -> Result<(), Fault> {
+fn dispatch(instance: &mut Option<Instance>, call: &Call) -> Result<Option<Reply>, Fault> {
     use Call::*;
     match call {
         LoadPlugin {
@@ -64,7 +165,12 @@ fn dispatch(instance: &mut Option<Instance>, call: &Call) -> Result<(), Fault> {
             *instance = Some(Instance {
                 ring: ShmPcmRing::open(shm_path, h)?,
                 plugin: plugin_id.clone(),
-                gain: 1.,
+                param: restore(plugin_id, "")?,
+                editor: Editor(if parameter(plugin_id).is_some() {
+                    AudioPluginEditorState::Closed
+                } else {
+                    AudioPluginEditorState::Unsupported
+                }),
                 state: String::new(),
             })
         }
@@ -73,12 +179,25 @@ fn dispatch(instance: &mut Option<Instance>, call: &Call) -> Result<(), Fault> {
         _ => {
             let plugin = instance.as_mut().ok_or(Fault::Unloaded)?;
             match call {
-                SetParam { value, .. } if plugin.plugin == "mock.gain" => {
-                    plugin.gain = crate::db_to_linear(*value as f32)
+                ListParams {} => {
+                    return Ok(Some(Reply::Params {
+                        params: plugin.param.clone().into_iter().collect(),
+                    }))
                 }
-                SetState { state_b64 }
-                    if plugin.plugin == "mock.stateful" || state_b64.is_empty() =>
-                {
+                GetEditorState {} => {
+                    return Ok(Some(Reply::Editor {
+                        editor: plugin.editor.0,
+                    }))
+                }
+                OpenEditor { mode } => return plugin.editor.change(Some(*mode)).map(Some),
+                CloseEditor {} => return plugin.editor.change(None).map(Some),
+                SetParam { param_id, value } => {
+                    plugin.state =
+                        canonical(&plugin.plugin, param_id, *value).ok_or(Fault::Params)?;
+                    plugin.param.as_mut().unwrap().value = normalize(*value);
+                }
+                SetState { state_b64 } => {
+                    plugin.param = restore(&plugin.plugin, state_b64)?;
                     plugin.state.clone_from(state_b64)
                 }
                 GetState {} => {}
@@ -87,7 +206,7 @@ fn dispatch(instance: &mut Option<Instance>, call: &Call) -> Result<(), Fault> {
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub fn serve() -> Result<(), Fault> {
@@ -105,11 +224,14 @@ pub fn serve() -> Result<(), Fault> {
                 id,
                 instance.as_ref().map(|p| p.ring.header.block_frames),
             )?;
-            dispatch(&mut instance, &call).map_err(|f| (Some(id), f))?;
+            let reply = dispatch(&mut instance, &call).map_err(|f| (Some(id), f))?;
             shutdown = matches!(call, Call::Shutdown {});
-            call.reply(id, instance.as_ref().map_or("", |p| p.state.as_str()))
-                .map(Some)
-                .map_err(|f| (Some(id), f))
+            match reply {
+                Some(r) => call.reply_with(id, &r),
+                None => call.reply(id, instance.as_ref().map_or("", |p| p.state.as_str())),
+            }
+            .map(Some)
+            .map_err(|f| (Some(id), f))
         })();
         let (reply, fatal) = match result {
             Ok(None) => return Ok(()),

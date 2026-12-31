@@ -1,10 +1,10 @@
-import type { AudioPluginSlot, AudioSourceConfig } from "./types";
+import type { AudioPluginParamDescriptor, AudioPluginSlot, AudioSourceConfig } from "./types";
 
 function validId(value: unknown, max: number): value is string {
   return typeof value === "string" && value.length <= max && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value);
 }
 
-function validState(value: unknown): value is string {
+export function validState(value: unknown): value is string {
   if (typeof value !== "string" || !value.length || value.length > 262144 || value.length % 4) return false;
   // The last sextet must leave all unused bits zero.
   return /^[a-zA-Z0-9+/]+={0,2}$/.test(value) &&
@@ -44,7 +44,31 @@ export function samePluginChains(sources: AudioSourceConfig[], previous: AudioSo
       source.plugin_chain?.every((slot, j) => {
         const other = old.plugin_chain![j]!;
         return slot.id === other.id && slot.plugin_id === other.plugin_id && slot.format === other.format &&
-          slot.enabled === other.enabled && slot.state_b64 === other.state_b64;
+          slot.enabled === other.enabled && (slot.state_b64 === other.state_b64 || pluginInstance(slot) === pluginInstance(other));
       });
   });
+}
+
+export function validParam(p: AudioPluginParamDescriptor): boolean {
+  const text = (value: string, max: number) => typeof value === "string" &&
+    !/[\p{Cc}\p{Cs}]/u.test(value) && new TextEncoder().encode(value).length <= max;
+  return !!p && Object.keys(p).length === 7 && validId(p.id, 64) && !!p.name && text(p.name, 128) &&
+    text(p.unit, 32) && Number.isFinite(p.min) && Number.isFinite(p.max) && p.min < p.max &&
+    Number.isFinite(p.max - p.min) && [p.default_value, p.value].every((v) =>
+      Number.isFinite(v) && p.min <= v && v <= p.max);
+}
+
+// Sanitization creates fresh slot objects. Carry identity only through edits
+// that retained the existing bytes or an explicit in-place acknowledgement.
+let sequence = 0;
+const instances = new WeakMap<AudioPluginSlot, number>();
+export function pluginInstance(slot: AudioPluginSlot) {
+  let identity = instances.get(slot);
+  if (identity === undefined) instances.set(slot, identity = ++sequence);
+  return identity;
+}
+
+export function retainPluginInstance(previous: AudioPluginSlot, next: AudioPluginSlot) {
+  instances.set(next, pluginInstance(previous));
+  return next;
 }

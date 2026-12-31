@@ -10,7 +10,7 @@ import type {
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
-  AudioPluginCatalog,
+  AudioPluginCatalog, AudioPluginParamDescriptor, AudioPluginParamSnapshot, AudioPluginEditorMode, AudioPluginEditorState,
   AudioPluginHostStatus,
   AudioSourceConfig,
   OAuthClientRequest, OAuthProvider, OAuthStatus, OAuthStreamKey,
@@ -142,6 +142,11 @@ export interface StudioApi {
   renderPreviewRaw?(vertical: boolean, program?: boolean): Promise<ArrayBuffer>;
   getDiscoveredAudioPlugins(): Promise<AudioPluginCatalog>;
   scanAudioPlugins(): Promise<AudioPluginCatalog>;
+  getAudioPluginParams(sourceId: string, slotId: string): Promise<AudioPluginParamDescriptor[]>;
+  setAudioPluginParam(sourceId: string, slotId: string, paramId: string, value: number): Promise<AudioPluginParamSnapshot>;
+  openAudioPluginEditor(sourceId: string, slotId: string, mode: AudioPluginEditorMode): Promise<AudioPluginEditorState>;
+  closeAudioPluginEditor(sourceId: string, slotId: string): Promise<AudioPluginEditorState>;
+  getAudioPluginEditorState(sourceId: string, slotId: string): Promise<AudioPluginEditorState>;
   getAudioPluginStatus(): Promise<AudioPluginHostStatus>;
   restartAudioPluginHost(sourceId: string, slotId: string): Promise<AudioPluginHostStatus>;
   getAudioState(): Promise<AudioSourceConfig[]>;
@@ -337,6 +342,11 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
     getDiscoveredAudioPlugins: () => invoke("get_discovered_audio_plugins"),
     scanAudioPlugins: () => invoke("scan_audio_plugins"),
+    getAudioPluginParams: (sourceId, slotId) => invoke("get_audio_plugin_params", { sourceId, slotId }),
+    setAudioPluginParam: (sourceId, slotId, paramId, value) => invoke("set_audio_plugin_param", { sourceId, slotId, paramId, value }),
+    openAudioPluginEditor: (sourceId, slotId, mode) => invoke("open_audio_plugin_editor", { sourceId, slotId, mode }),
+    closeAudioPluginEditor: (sourceId, slotId) => invoke("close_audio_plugin_editor", { sourceId, slotId }),
+    getAudioPluginEditorState: (sourceId, slotId) => invoke("get_audio_plugin_editor_state", { sourceId, slotId }),
     getAudioPluginStatus: () => invoke("get_audio_plugin_status"),
     restartAudioPluginHost: (sourceId, slotId) => invoke("restart_audio_plugin_host", { sourceId, slotId }),
     getGameCaptureCapability: () => invoke("get_game_capture_capability"),

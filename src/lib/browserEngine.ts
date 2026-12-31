@@ -234,10 +234,19 @@ function streamPreferences(config: Partial<OutputConfig>) {
 }
 
 const outputPreferences = localSettings("flat-stream.output");
+const pluginStates = localSettings("flat-stream.audio-plugin-states");
+
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
   const now = options.now ?? (() => Date.now());
   const started = now();
   let project = starterProject();
+  const persistPluginStates = () => {
+    pluginStates.write(project.audio_sources.flatMap(({ id: source_id, plugin_chain }) =>
+      (plugin_chain ?? []).flatMap(({ id: slot_id, plugin_id, state_b64 }) =>
+        state_b64 === undefined ? [] : [{ source_id, slot_id, plugin_id, state_b64 }],
+      ),
+    ));
+  };
   const preferences = outputPreferences.read();
   if (preferences && typeof preferences === "object") {
     try {
@@ -447,6 +456,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
   const replaceProject = (next: Project) => {
     requireIdle();
     project = next;
+    persistPluginStates();
     selected = project.slides[0];
     snapshotProgram();
     activeTopic = null;
@@ -966,6 +976,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         if (index < 0) throw missing("audio source", source.id);
         const next = sanitizeAudio(clone(source));
         project.audio_sources[index] = next;
+        persistPluginStates();
         return clone(next);
       }),
     addAudioSource: (source) =>
@@ -975,6 +986,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
         }
         const next = sanitizeAudio(defaultAudioSource(clone(source)));
         project.audio_sources.push(next);
+        persistPluginStates();
         return clone(next);
       }),
     removeAudioSource: (sourceId) =>
@@ -983,6 +995,7 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
           throw missing("audio source", sourceId);
         }
         project.audio_sources = project.audio_sources.filter((item) => item.id !== sourceId);
+        persistPluginStates();
       }),
     pollAudioMeters: () =>
       call(() => {
@@ -1327,6 +1340,11 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
     }),
     getDiscoveredAudioPlugins: async () => ({ available: false, scanned: false, truncated: false, plugins: [] }),
     scanAudioPlugins: async () => ({ available: false, scanned: false, truncated: false, plugins: [] }),
+    getAudioPluginParams: async () => [],
+    setAudioPluginParam: async () => { throw new Error("Audio plugin host unavailable"); },
+    openAudioPluginEditor: async () => { throw new Error("Audio plugin host unavailable"); },
+    closeAudioPluginEditor: async () => { throw new Error("Audio plugin host unavailable"); },
+    getAudioPluginEditorState: async () => ({ state: "unavailable" }),
     getAudioPluginStatus: async () => ({ available: false, slots: [] }),
     restartAudioPluginHost: async () => { throw new Error("Audio plugin host unavailable"); },
     getGameCaptureCapability: async (): Promise<GameCaptureCapability> => ({

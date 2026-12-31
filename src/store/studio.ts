@@ -1,5 +1,5 @@
 import { isCurrentStreamOutput, resetStreamTelemetry, sampleStreamOutput, type StreamTelemetryState, type StreamOutputCursor } from "../lib/streamTelemetry";
-import { samePluginChains } from "../lib/audioPlugins";
+import { samePluginChains, pluginInstance, retainPluginInstance, validState, validParam } from "../lib/audioPlugins";
 import { textureName } from "../lib/localSettings";
 import { definition, streamError } from "../lib/streamPlatforms";
 import { oauthError, streamProvider } from "../lib/oauth";
@@ -34,7 +34,7 @@ import type {
   AudioCaptureTarget,
   VideoCaptureTarget, GameCaptureStatus,
   AudioMeters,
-  AudioPluginHostStatus,
+  AudioPluginHostStatus, AudioPluginParamSnapshot,
   AudioSourceConfig,
   AudioSourceKind,
   ChatConnectConfig,
@@ -132,6 +132,7 @@ export interface StudioState {
   pluginStatus: AudioPluginHostStatus | null;
   pluginPending: { sourceId: string; slotId: string } | null;
   pluginError: { sourceId: string; slotId: string } | null;
+  setAudioPluginParam(sourceId: string, slotId: string, paramId: string, value: number): Promise<AudioPluginParamSnapshot | undefined>;
   watchPlugins(): () => void;
   restartPlugin(sourceId: string, slotId: string): Promise<void>;
   tab: SidebarTab;
@@ -383,6 +384,20 @@ const initialData = () => ({
 });
 
 const sameValue = (a: unknown, b: unknown) => Object.is(a, b) || JSON.stringify(a) === JSON.stringify(b);
+
+// Match native controls across decimal JSON hops. Signed magnitudes count
+// representable steps from zero, including when the signs differ.
+function matchesParamValue(requested: number, acknowledged: number) {
+  if (requested === acknowledged) return true;
+  const bits = new DataView(new ArrayBuffer(8));
+  const rank = (value: number) => {
+    bits.setFloat64(0, Math.abs(value));
+    const magnitude = bits.getBigUint64(0);
+    return value < 0 ? -magnitude : magnitude;
+  };
+  const distance = rank(requested) - rank(acknowledged);
+  return distance >= -4n && distance <= 4n;
+}
 
 /**
  * before → after で実際に変わった項目だけを own(別スライドの同一 ID の層)に適用する。
@@ -2022,16 +2037,64 @@ export const useStudio = create<StudioState>()((set, get) => {
       );
     },
 
+    setAudioPluginParam(sourceId, slotId, paramId, value) {
+      const engine = api();
+      const epoch = projectEpoch;
+      const find = () => get().project.audio_sources.find((s) => s.id === sourceId)
+        ?.plugin_chain?.find((slot) => slot.id === slotId);
+      const initial = find();
+      const current = () => {
+        const slot = find();
+        return epoch === projectEpoch && engine === api() && initial && slot &&
+          pluginInstance(initial) === pluginInstance(slot);
+      };
+      // A later fader edit must not coalesce into a write ahead of this set.
+      coalescingSequence++;
+      return enqueue(async () => {
+        if (!current()) return;
+        const failure = new Error("Audio plugin control failed");
+        try {
+          if (!Number.isFinite(value)) throw failure;
+          const snapshot = await engine.setAudioPluginParam(sourceId, slotId, paramId, value);
+          if (!current()) return;
+          const { param, state_b64 } = snapshot;
+          if (Object.keys(snapshot).length !== 2 || !validParam(param) || param.id !== paramId ||
+            value < param.min || value > param.max || !matchesParamValue(value, param.value) ||
+            !validState(state_b64)) throw failure;
+          patchProject((p) => ({
+            audio_sources: p.audio_sources.map((source) => source.id !== sourceId ? source : {
+              ...source, plugin_chain: source.plugin_chain?.map((slot) => slot.id === slotId
+                ? retainPluginInstance(slot, { ...slot, state_b64 }) : slot),
+            }),
+          }));
+          return snapshot;
+        } catch {
+          if (current()) throw failure;
+        }
+      });
+    },
+
     patchAudio(sourceId, patch) {
       const current = get().project.audio_sources.find((s) => s.id === sourceId);
       if (!current) return;
       const next = sanitizeAudio({ ...current, ...patch });
+      for (const slot of next.plugin_chain ?? []) {
+        const old = current.plugin_chain?.find((s) => s.id === slot.id);
+        if (old && old.plugin_id === slot.plugin_id && old.format === slot.format &&
+          old.state_b64 === slot.state_b64) retainPluginInstance(old, slot);
+      }
       patchProject((p) => ({
         audio_sources: p.audio_sources.map((s) => (s.id === sourceId ? next : s)),
       }));
-      coalesced(`audio:${sourceId}`, "音声設定の更新に失敗しました", () =>
-        api().updateAudioSource(next),
-      );
+      coalesced(`audio:${sourceId}`, "音声設定の更新に失敗しました", () => {
+        if (!next.plugin_chain) return api().updateAudioSource(next);
+        const latestChain = get().project.audio_sources.find((s) => s.id === sourceId)?.plugin_chain;
+        const plugin_chain = next.plugin_chain.map((slot) => {
+          const live = latestChain?.find((s) => pluginInstance(slot) === pluginInstance(s));
+          return live?.state_b64 ? { ...slot, state_b64: live.state_b64 } : slot;
+        });
+        return api().updateAudioSource({ ...next, plugin_chain });
+      });
     },
 
     async addAudio(name, kind) {
