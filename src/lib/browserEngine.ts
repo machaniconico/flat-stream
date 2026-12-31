@@ -1325,6 +1325,8 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       renderer.fallbackReason = preference === "software" ? null : demoFallback;
       return { ...renderer };
     }),
+    getDiscoveredAudioPlugins: async () => ({ available: false, scanned: false, truncated: false, plugins: [] }),
+    scanAudioPlugins: async () => ({ available: false, scanned: false, truncated: false, plugins: [] }),
     getAudioPluginStatus: async () => ({ available: false, slots: [] }),
     restartAudioPluginHost: async () => { throw new Error("Audio plugin host unavailable"); },
     getGameCaptureCapability: async (): Promise<GameCaptureCapability> => ({

@@ -158,6 +158,19 @@ export type BusRouting = Record<BusName, boolean>;
 
 export type AudioPluginFormat = "vst3" | "clap" | "vst2";
 
+export interface DiscoveredAudioPlugin {
+  pluginId: string;
+  name: string;
+  format: Extract<AudioPluginFormat, "vst3" | "clap">;
+}
+
+export interface AudioPluginCatalog {
+  available: boolean;
+  scanned: boolean;
+  truncated: boolean;
+  plugins: DiscoveredAudioPlugin[];
+}
+
 export interface AudioPluginSlot {
   id: string;
   plugin_id: string;

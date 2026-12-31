@@ -54,6 +54,10 @@ describe("Tauri IPC 契約", () => {
     const called = invoke.mock.calls.map((call) => call[0] as string);
     expect([...called].sort()).toEqual([...registered].sort());
     expect(registered.length).toBeGreaterThanOrEqual(44);
+    for (const command of ["get_discovered_audio_plugins", "scan_audio_plugins"]) {
+      expect(parameters.get(command)).toStrictEqual([]);
+      expect(invoke.mock.calls.filter(([name]) => name === command)).toStrictEqual([[command]]);
+    }
     expect(called).toContain("list_video_targets");
     expect(called).toContain("list_system_fonts");
     expect(called).toEqual(expect.arrayContaining(["get_studio_mode", "set_studio_mode", "transition_to_program"]));

@@ -1,3 +1,4 @@
+import { PluginChain, PluginPanel, usePluginCatalog, type Discovery } from "./AudioPluginChain";
 import { Plus, RefreshCw, Trash2, Volume2, VolumeX } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { formatDb } from "../lib/format";
@@ -279,7 +280,7 @@ function AdvancedAudio({ source }: { source: AudioSourceConfig }) {
   );
 }
 
-function Channel({ source }: { source: AudioSourceConfig }) {
+function Channel({ source, discovery }: { source: AudioSourceConfig; discovery: Discovery }) {
   const reading = useStudio((s) => s.meters?.sources[source.id]);
   const { patchAudio, removeAudio } = useStudio.getState();
   return (
@@ -351,6 +352,7 @@ function Channel({ source }: { source: AudioSourceConfig }) {
           onChange={(dsp_preset) => patchAudio(source.id, { dsp_preset })}
         />
       </div>
+      <PluginChain source={source} discovery={discovery} />
       <div className="mt-2"><AdvancedAudio source={source} /></div>
     </li>
   );
@@ -378,6 +380,7 @@ function StreamLoudness() {
 }
 
 export function AudioMatrix() {
+  const discovery = usePluginCatalog();
   const sources = useStudio((s) => s.project.audio_sources);
   const meters = useStudio((s) => s.meters);
   const [kind, setKind] = useState<AudioSourceKind>("application");
@@ -406,11 +409,12 @@ export function AudioMatrix() {
         ))}
         <StreamLoudness />
         <Detection />
+        <PluginPanel discovery={discovery} />
       </div>
       {sources.length ? (
         <ul>
           {sources.map((source) => (
-            <Channel key={source.id} source={source} />
+            <Channel key={source.id} source={source} discovery={discovery} />
           ))}
         </ul>
       ) : (

@@ -31,3 +31,10 @@ pub use soundboard::SoundboardPlayer;
 pub mod vst_host;
 pub use vst_host::{AudioPluginHostOptions, AudioPluginHostStatus, AudioPluginSlotStatus,
     AudioPluginSlotState, AudioPluginFailure, AudioPluginRecovery};
+pub mod vst_scan;
+pub use vst_scan::{
+    scan_audio_plugin_roots, standard_audio_plugin_scan_roots, AudioPluginCatalog,
+    AudioPluginScanPlatform, AudioPluginScanRoot, DiscoveredAudioPlugin,
+    MAX_AUDIO_PLUGIN_SCAN_DEPTH, MAX_AUDIO_PLUGIN_SCAN_ENTRIES, MAX_AUDIO_PLUGIN_SCAN_ROOTS,
+    MAX_DISCOVERED_AUDIO_PLUGINS,
+};

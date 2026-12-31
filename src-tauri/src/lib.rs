@@ -55,6 +55,7 @@ pub fn run() {
         .setup(|app| {
             use tauri::Manager;
             let engine = app.state::<Arc<engine::StudioEngine>>().inner().clone();
+            engine.set_audio_plugin_cache_dir(app.path().app_cache_dir().ok());
             if let Ok(dir) = app.path().app_local_data_dir().or_else(|_| app.path().app_data_dir()) {
                 engine.set_whisper_models_dir(dir.join("models"));
             }
@@ -217,6 +218,8 @@ pub fn run() {
             commands::retry_stream_reconnect,
             commands::export_diagnostic_bundle,
             commands::get_system_capabilities,
+            commands::get_discovered_audio_plugins,
+            commands::scan_audio_plugins,
             commands::get_audio_plugin_status,
             commands::restart_audio_plugin_host,
             commands::diagnose_and_optimize_output,

@@ -265,6 +265,27 @@ pub fn set_loudness_target(studio: Studio<'_>, target: Option<f32>) {
 }
 
 #[tauri::command]
+pub async fn get_discovered_audio_plugins(
+    studio: Studio<'_>,
+) -> StudioResult<flat_audio::AudioPluginCatalog> {
+    blocking(studio, StudioEngine::get_discovered_audio_plugins)
+        .await
+        .map_err(|_| "Audio plugin discovery failed".into())
+}
+
+#[tauri::command]
+pub async fn scan_audio_plugins(
+    studio: Studio<'_>,
+) -> StudioResult<flat_audio::AudioPluginCatalog> {
+    blocking(studio, StudioEngine::scan_audio_plugins)
+        .await
+        .map_err(|error| match error.as_str() {
+            "Audio plugin scan already in progress" => error,
+            _ => "Audio plugin discovery failed".into(),
+        })
+}
+
+#[tauri::command]
 pub fn get_audio_plugin_status(studio: Studio<'_>) -> flat_audio::AudioPluginHostStatus {
     studio.get_audio_plugin_status()
 }

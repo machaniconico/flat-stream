@@ -36,6 +36,7 @@ mod stills;
 mod stinger;
 pub use stinger::StingerTestClock;
 mod soundboard;
+mod vst_scan;
 pub use guest::*;
 use capture::{AudioInput, CaptureDevices, MediaInput, VideoInput, VideoKind};
 pub use capture::{CaptureMode, CaptureStatus};
@@ -116,6 +117,7 @@ impl PreviewProfile {
 }
 
 pub struct StudioEngine {
+    discovery: vst_scan::Discovery,
     game_driver: Option<Arc<dyn game_capture::GameCaptureDriver>>,
     pub(crate) whip_bridge: Arc<crate::whip::Bridge>,
     pub(crate) whip_factory: Mutex<Option<Arc<crate::whip::WhipMediaFactory>>>,
@@ -521,6 +523,7 @@ impl StudioEngine {
             .expect("the starter project has valid audio sources");
         let scene = Arc::new(Mutex::new(scene));
         Self {
+            discovery: Default::default(),
             game_driver: None,
             whip_bridge: Arc::default(),
             whip_factory: Mutex::default(),

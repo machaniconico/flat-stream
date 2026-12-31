@@ -10,6 +10,7 @@ import type {
   AudioCaptureTarget,
   VideoCaptureTarget,
   AudioMeters,
+  AudioPluginCatalog,
   AudioPluginHostStatus,
   AudioSourceConfig,
   OAuthClientRequest, OAuthProvider, OAuthStatus, OAuthStreamKey,
@@ -139,6 +140,8 @@ export interface StudioApi {
   getPreviewSurfaceStats?(): Promise<PreviewSurfaceStats>;
   renderPreviewFrame(vertical: boolean, program?: boolean): Promise<PreviewFrame>;
   renderPreviewRaw?(vertical: boolean, program?: boolean): Promise<ArrayBuffer>;
+  getDiscoveredAudioPlugins(): Promise<AudioPluginCatalog>;
+  scanAudioPlugins(): Promise<AudioPluginCatalog>;
   getAudioPluginStatus(): Promise<AudioPluginHostStatus>;
   restartAudioPluginHost(sourceId: string, slotId: string): Promise<AudioPluginHostStatus>;
   getAudioState(): Promise<AudioSourceConfig[]>;
@@ -332,6 +335,8 @@ export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
     retryStreamReconnect: (targetId) => invoke("retry_stream_reconnect", { targetId: targetId ?? null }),
     exportDiagnosticBundle: () => invoke("export_diagnostic_bundle"),
     selectRendererBackend: (preference) => invoke("select_renderer_backend", { preference }),
+    getDiscoveredAudioPlugins: () => invoke("get_discovered_audio_plugins"),
+    scanAudioPlugins: () => invoke("scan_audio_plugins"),
     getAudioPluginStatus: () => invoke("get_audio_plugin_status"),
     restartAudioPluginHost: (sourceId, slotId) => invoke("restart_audio_plugin_host", { sourceId, slotId }),
     getGameCaptureCapability: () => invoke("get_game_capture_capability"),
