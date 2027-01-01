@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "targets": [
+    { "id": "app", "path": "payload/flat-studio.exe" },
+    { "id": "capture-helper", "path": "review/flat_game_capture_helper.exe" },
+    { "id": "capture-hook", "path": "review/VkLayerFlatStreamCapture.dll" },
+    { "id": "msi", "path": "installers/flat-stream-x64.msi" },
+    { "id": "nsis", "path": "installers/flat-stream-x64-setup.exe" }
+  ]
+}

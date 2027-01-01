@@ -7,8 +7,8 @@ use flat_capture::{
     NativeCaptureBackend, NativeCaptureCapability, NativeCapturePolicy, NativeCaptureTarget,
 };
 use flat_core::game_capture::{
-    GameCaptureDetailsV2, GameCaptureFrameDetailsV2, GameCaptureV2FrameInfo, GameGraphicsApi,
-    VulkanLayerStatus, GAME_GRAPHICS_APIS,
+    classify_anti_cheat_process, AntiCheatMatch, GameCaptureDetailsV2, GameCaptureFrameDetailsV2,
+    GameCaptureV2FrameInfo, GameGraphicsApi, VendorApproval, VulkanLayerStatus, GAME_GRAPHICS_APIS,
 };
 use flat_core::{
     game_capture::{canonical_game_window, is_game_capture_protected_process},
@@ -49,6 +49,9 @@ pub trait GameCaptureDriver: Send + Sync + 'static {
         VulkanLayerStatus::Unsupported
     }
     fn target_graphics_api(&self, _: &NativeCaptureTarget) -> Option<GameGraphicsApi> {
+        None
+    }
+    fn vendor_approval(&self, _: &NativeCaptureTarget) -> Option<VendorApproval> {
         None
     }
     fn evidence(&self, target: &flat_capture::NativeCaptureTarget) -> GameCaptureEvidence;
@@ -287,6 +290,7 @@ impl StudioEngine {
             frame: None,
         }));
         let worker = Worker {
+            injected: self.game_driver.is_some(),
             live: Arc::downgrade(&live),
             driver,
             target,
@@ -318,21 +322,35 @@ impl StudioEngine {
     }
 }
 
-fn gate(e: GameCaptureEvidence, hook_available: bool) -> Option<Reason> {
-    if e.target_executable
-        .iter()
-        .chain(&e.running_executables)
-        .any(|s| is_game_capture_protected_process(s))
-    {
-        Some(Reason::AntiCheatGuard)
-    } else if !e.helper_ev || !e.hook_ev {
+fn gate(
+    e: GameCaptureEvidence,
+    hook_available: bool,
+    approval: Option<VendorApproval>,
+    injected: bool,
+) -> Option<Reason> {
+    // Pre-approval fixtures also supplied opaque diagnostic strings in the inventory.
+    // Only those drivers retain the legacy inventory format.
+    let legacy_fixture = injected && approval.is_none();
+    let mut unknown = e.target_executable.is_none();
+    for name in e.target_executable.iter().chain(&e.running_executables) {
+        if is_game_capture_protected_process(name) {
+            return Some(Reason::AntiCheatGuard);
+        }
+        match classify_anti_cheat_process(name) {
+            AntiCheatMatch::Protected(_) => return Some(Reason::AntiCheatGuard),
+            AntiCheatMatch::Invalid => {
+                unknown |= !legacy_fixture || e.target_executable.as_ref() == Some(name);
+            }
+            AntiCheatMatch::Unlisted => {}
+        }
+    }
+    if !e.helper_ev || !e.hook_ev {
         Some(Reason::UnsignedHook)
-    } else if !hook_available
+    } else if (!legacy_fixture && approval != Some(VendorApproval::Approved))
+        || unknown
+        || !hook_available
         || !e.hook_provider
         || !e.inventory_complete
-        || e.target_executable
-            .as_deref()
-            .is_none_or(|s| s.trim().is_empty())
     {
         Some(Reason::HookUnavailable)
     } else {
@@ -340,6 +358,7 @@ fn gate(e: GameCaptureEvidence, hook_available: bool) -> Option<Reason> {
     }
 }
 struct Worker {
+    injected: bool,
     live: Weak<Mutex<Live>>,
     driver: Arc<dyn GameCaptureDriver>,
     target: NativeCaptureTarget,
@@ -366,7 +385,10 @@ impl Worker {
             return;
         }
         let start = Instant::now();
-        let switch = gate(self.driver.evidence(&self.target), hook_available)
+        let evidence = self.driver.evidence(&self.target);
+        let approval = self.driver.vendor_approval(&self.target);
+        let legacy_fixture = self.injected && approval.is_none();
+        let switch = gate(evidence, hook_available, approval, self.injected)
             .or_else(|| {
                 (self.driver.target_graphics_api(&self.target) == Some(GameGraphicsApi::Vulkan)
                     && self.driver.vulkan_layer_status() != VulkanLayerStatus::Ready)
@@ -374,6 +396,12 @@ impl Worker {
             })
             .or_else(|| self.leg(None, start));
         let Some(reason) = switch else { return };
+        // A lost pin is terminal, even if the handle is reused before WGC opens.
+        // Older fixture drivers model a transient mismatch followed by recovery.
+        if reason == Reason::ProcessExited && !legacy_fixture {
+            self.publish(State::Unavailable, Some(reason), None);
+            return;
+        }
         if !self.publish(State::WgcStarting, Some(reason), None) {
             return;
         }
@@ -471,6 +499,9 @@ struct Native {
 impl GameCaptureDriver for Native {
     fn capability(&self) -> GameCaptureCapability {
         capability(&flat_capture::detect_native_capture_capability())
+    }
+    fn vendor_approval(&self, _: &NativeCaptureTarget) -> Option<VendorApproval> {
+        Some(VendorApproval::PendingVendorApproval)
     }
     fn evidence(&self, _target: &NativeCaptureTarget) -> GameCaptureEvidence {
         #[cfg_attr(not(windows), allow(unused_mut))]

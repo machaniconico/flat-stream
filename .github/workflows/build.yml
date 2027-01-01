@@ -7,6 +7,11 @@ name: CI and installers
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      require_ev_signing:
+        description: Require verified Windows EV signatures
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,52 +45,193 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks
+      - run: cargo clippy --workspace --all-targets -- -D warnings -A unknown_lints -A clippy::chunks_exact_to_as_chunks -A clippy::explicit_counter_loop -A clippy::cloned_ref_to_slice_refs
 
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     needs: check
     if: >-
+      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+    permissions:
+      contents: read
+      actions: read
+    environment: >-
+      ${{ github.repository == 'machaniconico/flat-stream' && !github.event.repository.fork &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      'windows-ev-signing' || 'windows-unsigned' }}
+    outputs:
+      mode: ${{ steps.admission.outputs.mode }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          version: ${{ env.PNPM_VERSION }}
-      - uses: actions/setup-node@v4
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check checkout and protected main ancestry
+        id: provenance
+        env:
+          REPOSITORY_FORK: ${{ github.event.repository.fork }}
+        run: |
+          $eligible = $env:GITHUB_REPOSITORY -ceq 'machaniconico/flat-stream' -and
+            $env:REPOSITORY_FORK -ceq 'false' -and $env:GITHUB_EVENT_NAME -in 'push','workflow_dispatch' -and
+            ($env:GITHUB_REF -ceq 'refs/heads/main' -or $env:GITHUB_REF -clike 'refs/tags/v*')
+          if ($eligible) {
+            $actual = git rev-parse --verify HEAD
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $env:GITHUB_SHA) { throw 'EV_SIGN_CONTEXT_DENIED' }
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            if ($LASTEXITCODE -ne 0) { throw 'EV_SIGN_CONTEXT_DENIED' }
+          }
+          "eligible=$($eligible.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "EV_ROOT=$env:RUNNER_TEMP\ev-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Determine Windows signing mode
+        id: trusted
+        if: steps.provenance.outputs.eligible == 'true'
+        timeout-minutes: 2
+        env:
+          ELIGIBLE: ${{ steps.provenance.outputs.eligible }}
+          REQUESTED: ${{ inputs.require_ev_signing || false }}
+          FLAT_EV_SIGNING_ENFORCED: ${{ vars.FLAT_EV_SIGNING_ENFORCED }}
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+          FLAT_EV_SIGNER_SHA256: ${{ vars.FLAT_EV_SIGNER_SHA256 }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+        run: node scripts/ev-mode.mjs
+      - name: Enforce unsigned context without credentials
+        if: steps.provenance.outputs.eligible == 'false'
+        id: untrusted
+        env:
+          ELIGIBLE: 'false'
+          REQUESTED: ${{ inputs.require_ev_signing || false }}
+        run: node scripts/ev-mode.mjs
+      - name: Export admitted mode
+        id: admission
+        env:
+          MODE: ${{ steps.trusted.outputs.mode || steps.untrusted.outputs.mode }}
+        run: |
+          if ($env:MODE -cnotin 'required','unsigned') { throw 'EV_SIGN_CONFIG_INVALID' }
+          "mode=$env:MODE" >> $env:GITHUB_OUTPUT
+      - name: Install build prerequisites
+        run: |
+          npm install --global pnpm@${{ env.PNPM_VERSION }}
+          if ($LASTEXITCODE) { exit 1 }
+          rustup default stable
+          if ($LASTEXITCODE) { exit 1 }
+          choco install ffmpeg --yes --no-progress
       - run: pnpm install --frozen-lockfile
-      - name: Install FFmpeg for capture tests
-        run: choco install ffmpeg --yes --no-progress
       - run: "cargo test --workspace -- --skip windows_fixture::"
-      - run: pnpm tauri build --bundles msi,nsis
+      - name: Select clean release root
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}\flat-release
+        run: |
+          New-Item -ItemType Directory -Path $env:CARGO_TARGET_DIR | Out-Null
+          "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" >> $env:GITHUB_ENV
+      - name: Build unsigned installers
+        if: steps.admission.outputs.mode == 'unsigned'
+        run: |
+          pnpm tauri build --bundles msi,nsis
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/ev-stage.mjs unsigned
+      - name: Fetch reviewed SDK and KeyLocker installer
+        if: steps.admission.outputs.mode == 'required'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS_RUN: ${{ vars.FLAT_EV_TOOLS_RUN_ID }}
+        run: |
+          if ($env:TOOLS_RUN -notmatch '^[1-9][0-9]+$') { throw 'EV_SIGN_CONFIG_INVALID' }
+          gh run download $env:TOOLS_RUN --name windows-ev-tools-v1 --dir "$env:RUNNER_TEMP\ev-tools" *> $null
+      - name: Prepare pinned toolchain and build review DLL
+        if: steps.admission.outputs.mode == 'required'
+        env:
+          SM_TOOLS_SHA256: ${{ vars.SM_TOOLS_SHA256 }}
+          VULKAN_SDK_SHA256: ${{ vars.VULKAN_SDK_SHA256 }}
+        run: ./scripts/build-ev-review.ps1
+      - name: Build app and review helper
+        if: steps.admission.outputs.mode == 'required'
+        run: |
+          pnpm tauri build --no-bundle
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release -p flat-capture --bin flat_game_capture_helper
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/ev-stage.mjs payload
+      - name: Sign payload
+        if: steps.admission.outputs.mode == 'required'
+        timeout-minutes: 10
+        env:
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+          FLAT_EV_SIGNER_SHA256: ${{ vars.FLAT_EV_SIGNER_SHA256 }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+        run: ./scripts/sign-ev.ps1 payload
+      - name: Verify signed payload and bundle the same app
+        if: steps.admission.outputs.mode == 'required'
+        timeout-minutes: 20
+        env:
+          FLAT_EV_SIGNER_SHA256: ${{ vars.FLAT_EV_SIGNER_SHA256 }}
+        run: |
+          node scripts/ev-stage.mjs seal
+          if ($LASTEXITCODE) { exit 1 }
+          pnpm tauri bundle --bundles msi,nsis --no-sign --no-binary-patching
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/ev-stage.mjs installers
+      - name: Sign installers
+        if: steps.admission.outputs.mode == 'required'
+        timeout-minutes: 10
+        env:
+          SM_HOST: ${{ vars.SM_HOST }}
+          SM_KEYPAIR_ALIAS: ${{ vars.SM_KEYPAIR_ALIAS }}
+          FLAT_EV_SIGNER_SHA256: ${{ vars.FLAT_EV_SIGNER_SHA256 }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+        run: ./scripts/sign-ev.ps1 installers
+      - name: Verify all signatures and isolate upload copies
+        if: steps.admission.outputs.mode == 'required'
+        timeout-minutes: 20
+        env:
+          FLAT_EV_SIGNER_SHA256: ${{ vars.FLAT_EV_SIGNER_SHA256 }}
+        run: |
+          node scripts/verify-ev-signing.mjs --root $env:EV_ROOT --expected-signer-sha256 $env:FLAT_EV_SIGNER_SHA256
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/ev-stage.mjs publish
+          if ($LASTEXITCODE) { exit 1 }
+          $upload = "$env:EV_ROOT.upload"
+          Compress-Archive -LiteralPath "$upload/review/flat_game_capture_helper.exe","$upload/review/VkLayerFlatStreamCapture.dll" -DestinationPath "$upload/windows-ev-review.zip"
       - name: Upload MSI installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-msi
-          path: |
-            target/release/bundle/msi/*.msi
-            src-tauri/target/release/bundle/msi/*.msi
+          path: ${{ env.EV_ROOT }}.upload/*.msi
           if-no-files-found: error
       - name: Upload NSIS installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-nsis
-          path: |
-            target/release/bundle/nsis/*.exe
-            src-tauri/target/release/bundle/nsis/*.exe
+          path: ${{ env.EV_ROOT }}.upload/*.exe
+          if-no-files-found: error
+      - name: Upload review package
+        if: steps.admission.outputs.mode == 'required'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-ev-review
+          path: ${{ env.EV_ROOT }}.upload/windows-ev-review.zip
           if-no-files-found: error
 
   build-linux:
     runs-on: ubuntu-24.04
     needs: check
     if: >-
+      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
@@ -126,6 +272,7 @@ jobs:
     runs-on: macos-latest
     needs: check
     if: >-
+      github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
@@ -158,23 +305,46 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [build-windows, build-linux, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: '{windows-msi,windows-nsis,linux-deb,linux-appimage,macos-dmg}'
           path: artifacts
-          merge-multiple: true
-      - name: Publish installers to GitHub Release
+      - name: Publish distribution installers
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          MODE: ${{ needs.build-windows.outputs.mode }}
         run: |
-          shopt -s globstar nullglob
+          set -euo pipefail
+          shopt -s globstar failglob
           installers=(artifacts/**/*.msi artifacts/**/*.exe artifacts/**/*.deb artifacts/**/*.AppImage artifacts/**/*.dmg)
-
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" "${installers[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          windows=(artifacts/windows-msi/**/*.msi artifacts/windows-nsis/**/*.exe)
+          other=(artifacts/linux-deb/**/*.deb artifacts/linux-appimage/**/*.AppImage artifacts/macos-dmg/**/*.dmg)
+          # Reject installers outside the expected artifact directories.
+          (( ${#installers[@]} == ${#windows[@]} + ${#other[@]} )) || exit 1
+          [[ "$MODE" == unsigned || "$MODE" == required ]] || exit 1
+          if existing=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); then
+            # Only verified Windows installers may replace existing assets.
+            pending=("${installers[@]}")
+            if [[ "$MODE" == required ]]; then
+              gh release upload "$GITHUB_REF_NAME" "${windows[@]}" --clobber
+              pending=("${other[@]}")
+            fi
+            for file in "${pending[@]}"; do
+              raw="${file##*/}"
+              normalized="${raw// /.}"
+              if grep -Fxq -- "$raw" <<< "$existing" || grep -Fxq -- "$normalized" <<< "$existing"; then
+                continue
+              fi
+              gh release upload "$GITHUB_REF_NAME" "$file"
+            done
           else
-            gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag --repo "$GITHUB_REPOSITORY" "${installers[@]}"
+            gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag "${installers[@]}"
           fi

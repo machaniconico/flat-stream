@@ -263,7 +263,7 @@ export function Modal({
   title: string;
   onClose: () => void;
   children: ReactNode;
-  fixedControls?: boolean;
+  fixedControls?: boolean | "compact";
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(suspendPreview, []);
@@ -319,11 +319,15 @@ export function Modal({
           <h2 id={titleId} className="text-sm font-semibold">
             {title}
           </h2>
-          <button type="button" className="btn btn-quiet btn-icon" aria-label="閉じる" onClick={onClose}>
+          <button type="button" className="btn btn-quiet btn-icon pointer-coarse:min-h-11 pointer-coarse:min-w-11" aria-label="閉じる" onClick={onClose}>
             <X size={16} />
           </button>
         </header>
-        <div className={fixedControls ? "flex h-[min(90vh,60rem)] min-h-0 flex-col p-4" : "overflow-y-auto p-4"}>{children}</div>
+        <div className={fixedControls
+          ? `flex min-h-0 flex-col p-4 ${fixedControls === "compact" ? "max-sm:p-2" : "h-[min(90vh,60rem)]"}`
+          : "overflow-y-auto p-4"}>
+          {children}
+        </div>
       </div>
     </div>
   );

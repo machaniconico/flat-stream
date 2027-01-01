@@ -1,5 +1,7 @@
 //! Versioned local capture protocol. No native handles are imported here.
 #![forbid(unsafe_code)]
+mod catalog;
+pub use catalog::*;
 mod details;
 pub use details::*;
 mod manifest;
