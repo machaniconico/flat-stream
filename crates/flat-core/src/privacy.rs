@@ -2,6 +2,40 @@ use crate::PrivacyGuardConfig;
 mod profile;
 pub use profile::redact_user_profile_paths;
 
+// Browser text is never a diagnostic input, even before URL validation.
+// Project serialization remains independent of these debug projections.
+impl std::fmt::Debug for crate::LayerKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::LayerKind::*;
+        f.write_str(match self {
+            Browser { .. } => "Browser([REDACTED])",
+            Screen { .. } => "Screen",
+            Window { .. } => "Window",
+            Camera { .. } => "Camera",
+            Guest { .. } => "Guest",
+            Media { .. } => "Media",
+            Image { .. } => "Image",
+            Text { .. } => "Text",
+            ColorCard { .. } => "ColorCard",
+            Widget { .. } => "Widget",
+            CommentPin { .. } => "CommentPin",
+            SubtitleOverlay { .. } => "SubtitleOverlay",
+        })
+    }
+}
+
+impl std::fmt::Debug for crate::Layer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Layer").field("kind", &self.kind).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for crate::Slide {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slide").field("layers", &self.layers).finish_non_exhaustive()
+    }
+}
+
 pub fn should_mask_window_title(title: &str, cfg: &PrivacyGuardConfig) -> bool {
     if !cfg.enabled {
         return false;

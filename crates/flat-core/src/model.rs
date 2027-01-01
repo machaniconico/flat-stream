@@ -410,7 +410,7 @@ pub fn format_widget_clock(
     if seconds >= 3600 { format!("{:02}:{mm_ss}", seconds / 3600) } else { mm_ss }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LayerKind {
     Screen {
@@ -460,6 +460,14 @@ pub enum LayerKind {
         css: String,
         #[serde(default = "default_browser_fps")]
         fps: u32,
+        #[serde(default, deserialize_with = "browser_option", skip_serializing_if = "is_false")]
+        shutdown_when_hidden: bool,
+        #[serde(default, deserialize_with = "browser_option", skip_serializing_if = "is_false")]
+        refresh_on_activate: bool,
+        #[serde(default, deserialize_with = "browser_option", skip_serializing_if = "BrowserAudioRouting::is_disabled")]
+        audio_routing: BrowserAudioRouting,
+        #[serde(default, deserialize_with = "browser_option", skip_serializing_if = "is_false")]
+        local_html: bool,
     },
     Image {
         #[serde(default)]
@@ -943,7 +951,7 @@ impl LayerFilterKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Layer {
     pub id: String,
     pub name: String,
@@ -1248,7 +1256,7 @@ pub fn ease(easing: Easing, t: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Slide {
     pub id: String,
     pub name: String,
@@ -1553,6 +1561,23 @@ fn deserialize_sync_offset_ms<'de, D: serde::Deserializer<'de>>(de: D) -> Result
 
 fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserAudioRouting {
+    #[default]
+    Disabled,
+    Monitor,
+    Stream,
+    Record,
+}
+impl BrowserAudioRouting {
+    fn is_disabled(&self) -> bool { *self == Self::Disabled }
+}
+
+fn browser_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    T::deserialize(d).map_err(|_| serde::de::Error::custom("invalid browser option"))
 }
 
 fn is_false(value: &bool) -> bool {

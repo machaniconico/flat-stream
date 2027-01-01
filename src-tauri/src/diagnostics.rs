@@ -755,6 +755,11 @@ fn valid_numbers(v: &Value) -> bool {
     }
 }
 pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, String> {
+    build_with_browser(Default::default(), i)
+}
+
+pub(crate) fn build_with_browser(browser: crate::engine::browser_source::BrowserDiagnosticCounts,
+    i: DiagnosticBundleInput<'_>) -> Result<String, String> {
     if !matches!(i.mode, "desktop" | "browser")
         || !(0.0..=MAX as f64).contains(&i.exported_at_ms)
         || i.exported_at_ms.fract() != 0.
@@ -828,7 +833,7 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
             actual_bitrate_kbps: rate(t.actual_bitrate_kbps),
         });
     }
-    let bundle = serde_json::to_value(Bundle {
+    let mut bundle = serde_json::to_value(Bundle {
         schema_version: 1,
         exported_at_ms: i.exported_at_ms as u64,
         os,
@@ -896,6 +901,9 @@ pub fn build_diagnostic_bundle(i: DiagnosticBundleInput<'_>) -> Result<String, S
         stream_targets: rows,
     })
     .map_err(|_| FAIL)?;
+    if i.mode == "desktop" && browser != Default::default() {
+        bundle["browser_sources"] = serde_json::to_value(browser).map_err(|_| FAIL)?;
+    }
     let bytes = serde_json::to_string(&bundle).map_err(|_| FAIL)?;
     let decoded: Value = serde_json::from_slice(bytes.as_bytes()).map_err(|_| FAIL)?;
     if !valid_numbers(&bundle) || set.hits(&bytes) || set.collision(&bundle) || set.collision(&decoded) {

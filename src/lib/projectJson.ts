@@ -3,7 +3,7 @@ import { sanitizeTargets, streamUrlBaseForStorage } from "./streamPlatforms";
 import { encoderPresets } from "./encoderPresets";
 // Project::from_json 相当(ブラウザ単体実行用)。壊れた入力は文字列の Error で拒否する。
 import { defaultDirector, defaultDualCanvas, defaultOutput, defaultRecordingEncoder, sparseQuality, withoutStreamingOptions, emptyProject } from "./presets";
-import { normalizeTransition, defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer } from "./scene";
+import { normalizeTransition, defaultWidget, clamp, finiteOr, filterDefaults, normalizeFontFamily, sanitizeAudio, sanitizeLayer, sparseBrowser } from "./scene";
 import { SUBTITLE_STYLES, MAX_RECORD_SPLIT_MINUTES, MAX_RECORD_SPLIT_SIZE_MB, H264_PROFILES, NVENC_MULTIPASS, COLOR_METADATA_MODES, RATE_CONTROL_MODES, type RecordingEncoderConfig, widgetKinds, type Rgba, TRANSITION_KINDS, AUDIO_CODECS, VIDEO_CODECS, RECORD_FORMATS, colorGradePresets } from "./types";
 import type { MacroStep, SoundPad, StudioMacro, DirectorConfig, LayerFilter, LayerFilterKind, LayerKindName, OutputConfig, Project, Slide, VideoEncoderKind } from "./types";
 
@@ -194,6 +194,11 @@ function parseLayer(raw: Json, where: string) {
     } : kind === "browser" ? {
       kind, url: s("url"), width: uint("width", 1280), height: uint("height", 720),
       css: s("css"), fps: uint("fps", 30),
+      shutdown_when_hidden: flag("shutdown_when_hidden", false),
+      refresh_on_activate: flag("refresh_on_activate", false),
+      local_html: flag("local_html", false),
+      audio_routing: oneOf(kindRaw.audio_routing, ["disabled", "monitor", "stream", "record"] as const,
+        "browser.audio_routing", "disabled"),
     } : kind === "screen"
       ? { kind, source_id: s("source_id") }
       : kind === "window"
@@ -473,6 +478,7 @@ export function serializeProject(project: Project): string {
   }
   const defaults = defaultDirector();
   return JSON.stringify(Object.fromEntries(entries), (key, value) => {
+    if (key === "kind" && value?.kind === "browser") return sparseBrowser(value);
     if (key === "font_family") return normalizeFontFamily(value);
     if (key === "kind" && value === "magic_move") return undefined;
     if ((key === "soundboard" || key === "macros") && !value?.length) return undefined;

@@ -78,6 +78,10 @@ fn kind(source: &Value) -> Option<LayerKind> {
             height: number(&s["height"], 720.) as u32,
             css: String::new(),
             fps: 30,
+            shutdown_when_hidden: false,
+            refresh_on_activate: false,
+            audio_routing: Default::default(),
+            local_html: false,
         },
         _ => return None,
     })

@@ -28,6 +28,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod browser_source;
 mod capture;
 #[doc(hidden)]
 pub mod game_capture;
@@ -290,6 +291,7 @@ pub(crate) struct SurfaceSample {
 }
 
 pub(crate) struct StudioState {
+    pub(crate) browser: browser_source::Manager,
     game: game_capture::Session,
     pub(crate) obs: obs::ObsState,
     pub(crate) os_evaluator: OsAutomationEvaluator,
@@ -542,6 +544,7 @@ impl StudioEngine {
 
     fn with_mixer(capture_devices: CaptureDevices, mixer: AudioMixer) -> Self {
         let mut scene = StudioState {
+            browser: Default::default(),
             obs: Default::default(),
             os_evaluator: Default::default(),
             os_simulation_time: (0, Instant::now()),
@@ -586,6 +589,7 @@ impl StudioEngine {
             .replace_project(Project::starter())
             .expect("the starter project has valid audio sources");
         let scene = Arc::new(Mutex::new(scene));
+        lock(&scene).browser.scene = Arc::downgrade(&scene);
         Self {
             discovery: Default::default(),
             game_driver: None,
@@ -809,6 +813,7 @@ impl StudioEngine {
         let slide = slide.clone();
         if scene.selected.as_deref() == Some(slide_id) {
             scene.prepare_stinger(false, &slide.transition, false);
+            scene.sync_browser();
         }
         Ok(slide)
     }
@@ -944,7 +949,7 @@ impl StudioEngine {
         let full_size = if self.game_driver.is_some() && !vertical {
             (scene.project.canvas_width, scene.project.canvas_height)
         } else {
-            scene.canvas(vertical)
+            scene.monitor_canvas(vertical)
         };
         let size = if scaled {
             preview_render_size(full_size)
@@ -1371,22 +1376,24 @@ impl StudioState {
         self.pending_swap = None;
         if self.selected.as_deref() != Some(slide_id) {
             let from = self.outgoing(false);
-            self.transition =
-                (self.selected.is_some() && !target.transition.is_instant()).then(|| Transition {
-                    visual: None,
-                    cue: None,
-                    sampled_ms: 0,
-                    timing: None,
-                    outgoing_media: if target.transition.kind.is_default() {
-                        HashMap::new()
-                    } else if self.studio_mode {
-                        std::mem::take(&mut self.preview_media)
-                    } else {
-                        std::mem::take(&mut self.media_sources)
-                    },
-                    from,
-                    started: self.assets.now(),
-                });
+            let animate = self.selected.is_some()
+                && !target.transition.is_instant()
+                && !browser_source::switch_bindings_only(&from, &target);
+            self.transition = animate.then(|| Transition {
+                visual: None,
+                cue: None,
+                sampled_ms: 0,
+                timing: None,
+                outgoing_media: if target.transition.kind.is_default() {
+                    HashMap::new()
+                } else if self.studio_mode {
+                    std::mem::take(&mut self.preview_media)
+                } else {
+                    std::mem::take(&mut self.media_sources)
+                },
+                from,
+                started: self.assets.now(),
+            });
             self.prepare_stinger(false, &target.transition, true);
             self.select_for_output(Some(slide_id.into()));
             if self.transition.is_none() {
@@ -1655,6 +1662,22 @@ impl StudioState {
         status
     }
 
+    fn monitor_canvas(&self, vertical: bool) -> (u32, u32) {
+        let project = &self.project;
+        let logical = (project.canvas_width, project.canvas_height);
+        // Avoid upscaling a custom canvas to the untouched landscape preset
+        // when the project and its output already agree on a smaller size.
+        if !vertical
+            && project.dual_canvas.landscape == flat_core::CanvasSpec::landscape_16_9()
+            && logical == (project.output.width, project.output.height)
+            && logical.0 <= project.dual_canvas.landscape.width
+            && logical.1 <= project.dual_canvas.landscape.height
+        {
+            return logical;
+        }
+        self.canvas(vertical)
+    }
+
     fn canvas(&self, vertical: bool) -> (u32, u32) {
         let dual = &self.project.dual_canvas;
         let spec = if vertical {
@@ -1886,6 +1909,13 @@ impl StudioState {
         } else {
             &self.transition
         };
+        let mut frames = HashMap::new();
+        let magic = from.as_ref().filter(|t| !outgoing &&
+            t.timing.as_ref().unwrap_or(&slide.transition).kind.is_default());
+        let progress = magic.map_or(1.0, |t| {
+            t.timing.as_ref().unwrap_or(&slide.transition).progress(t.sampled_ms)
+        });
+        self.browser.capture(slide, magic.map(|t| &t.from), progress, &mut frames);
         let managed = self.game.sample(slide, from.as_ref().map(|t| &t.from));
         // The outgoing scene can have different sources with identical layer IDs.
         let media = if outgoing {
@@ -1903,7 +1933,6 @@ impl StudioState {
 
         // During a transition the sampled slide can still contain outgoing media.
         Self::retain_media(media, Some(slide));
-        let mut frames = HashMap::new();
         self.guest_frames.retain(|_, (at, _)| at.elapsed() <= guest::GUEST_FRAME_STALE);
         let mut bindings = Vec::new();
         for layer in slide.layers.iter_mut().filter(|layer| layer.transform.visible) {
@@ -2028,7 +2057,7 @@ impl StudioState {
             subtitle_style,
             slide, frames, comment,
             source: (self.project.canvas_width, self.project.canvas_height),
-            target: preview_render_size(self.canvas(vertical)),
+            target: preview_render_size(self.monitor_canvas(vertical)),
             cover: self.project.dual_canvas.auto_reframe,
             zoom: self.os_smart_zoom_override.filter(|_| self.project.smart_zoom.enabled)
                 .unwrap_or(self.project.smart_zoom),

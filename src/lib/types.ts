@@ -46,7 +46,9 @@ export type LayerKind =
   | { kind: "guest"; room_id: string; guest_name: string; invite_url: string; audio_enabled: boolean; muted: boolean }
   | { kind: "camera"; device_id: string }
   | { kind: "media"; path: string; looping: boolean; playing: boolean; volume: number; muted: boolean }
-  | { kind: "browser"; url: string; width: number; height: number; css: string; fps: number }
+  | { kind: "browser"; url: string; width: number; height: number; css: string; fps: number;
+      shutdown_when_hidden?: boolean; refresh_on_activate?: boolean; local_html?: boolean;
+      audio_routing?: "disabled" | "monitor" | "stream" | "record" }
   | { kind: "image"; path: string }
   | { kind: "text"; text: string; font_family?: string; font_size: number; color: string }
   | { kind: "color_card"; color: string }

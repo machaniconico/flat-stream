@@ -229,12 +229,10 @@ function drawContent(
       const media = kind.kind === "media";
       const bar = r.height * 0.18;
       const pad = Math.min(r.width * 0.05, bar * 0.3);
-      // Hide credentials, query strings and overlay tokens from the program feed.
-      const hostname = media ? "" : kind.url.split("://", 2)[1]?.split(/[/?#]/, 1)[0]?.split("@").pop();
-      const title = media ? kind.path.split(/[\\/]/).pop() || "ファイル未指定" : hostname || "URL 未指定";
+      const title = media ? kind.path.split(/[\\/]/).pop() || "ファイル未指定" : "BROWSER";
       const detail = media
         ? `${kind.playing ? "▶ 再生" : "Ⅱ 一時停止"}${kind.looping ? "  /  ループ" : ""}`
-        : `${kind.width} × ${kind.height}  /  ${kind.fps} FPS`;
+        : `${kind.width}x${kind.height} / ${kind.fps} FPS`;
       const accent = media ? "#67debe" : "#91bdff";
       ctx.fillStyle = "#171d29";
       ctx.fillRect(r.x, r.y, r.width, r.height);
@@ -243,7 +241,8 @@ function drawContent(
       ctx.fillStyle = accent;
       ctx.fillRect(r.x, r.y, pad * 0.2, bar);
       ctx.font = `600 ${bar * 0.38}px ${FONT_STACK}`;
-      fillText(ctx, detail, r.x + pad, r.y + r.height * 0.55, r.width - pad * 2);
+      if (media) fillText(ctx, detail, r.x + pad, r.y + r.height * 0.55, r.width - pad * 2);
+      else ctx.fillText(detail, r.x + pad, r.y + r.height * 0.55, r.width - pad * 2);
       ctx.fillStyle = "#ebf0fa";
       fillText(ctx, title.slice(0, 128), r.x + pad, r.y + bar * 0.3, r.width - pad * 2);
       break;

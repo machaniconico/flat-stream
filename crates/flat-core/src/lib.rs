@@ -1,3 +1,4 @@
+pub mod browser_source;
 mod highlight;
 pub mod magic_move;
 pub mod model;

@@ -26,14 +26,14 @@ fn invalid() -> Error {
 fn local<T>(r: io::Result<T>) -> Result<T, Error> {
     r.map_err(|_| storage())
 }
-fn regular(m: &Metadata) -> bool {
+pub(crate) fn regular(m: &Metadata) -> bool {
     #[cfg(windows)]
     if m.file_attributes() & 0x400 != 0 {
         return false;
     }
     !m.is_symlink() && (m.is_file() || m.is_dir())
 }
-fn directory(p: &Path) -> Result<Metadata, Error> {
+pub(crate) fn directory(p: &Path) -> Result<Metadata, Error> {
     if !p.is_absolute() {
         return Err(storage());
     }
@@ -45,7 +45,7 @@ fn directory(p: &Path) -> Result<Metadata, Error> {
     }
     local(fs::symlink_metadata(p))
 }
-fn session(p: &Path) -> Result<Metadata, Error> {
+pub(crate) fn session(p: &Path) -> Result<Metadata, Error> {
     let m = directory(p)?;
     #[cfg(unix)]
     if m.mode() & 0o7077 != 0 {
@@ -53,7 +53,7 @@ fn session(p: &Path) -> Result<Metadata, Error> {
     }
     Ok(m)
 }
-fn verify_session(p: &Path) -> Result<(), Error> {
+pub(crate) fn verify_session(p: &Path) -> Result<(), Error> {
     session(p)?;
     #[cfg(windows)]
     acl(p, "directory")?;
@@ -65,6 +65,11 @@ pub struct GameCaptureSessionDir {
 }
 impl GameCaptureSessionDir {
     pub fn create(root: &Path) -> Result<Self, Error> {
+        let dir = Self { path: Self::create_path(root, "game")? };
+        verify_session(&dir.path)?;
+        Ok(dir)
+    }
+    pub(crate) fn create_path(root: &Path, kind: &str) -> Result<PathBuf, Error> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         directory(root)?;
         let root = local(root.canonicalize())?;
@@ -73,16 +78,14 @@ impl GameCaptureSessionDir {
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| storage())?
             .as_nanos();
-        let path = root.join(format!("flat-game-{}-{stamp}-{n}", std::process::id()));
+        let path = root.join(format!("flat-{kind}-{}-{stamp}-{n}", std::process::id()));
         #[cfg(unix)]
         local(fs::DirBuilder::new().mode(0o700).create(&path))?;
         #[cfg(windows)]
         acl(&path, "create")?;
         #[cfg(not(any(unix, windows)))]
         return Err(storage());
-        let dir = Self { path };
-        verify_session(&dir.path)?;
-        Ok(dir)
+        Ok(path)
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -124,7 +127,7 @@ pub fn game_capture_helper_command(
     }
     Ok(cmd)
 }
-fn options() -> Result<OpenOptions, Error> {
+pub(crate) fn options() -> Result<OpenOptions, Error> {
     #[cfg_attr(not(any(unix, windows)), allow(unused_mut))]
     let mut o = OpenOptions::new();
     #[cfg(unix)]
@@ -157,7 +160,7 @@ fn check_leaf(m: &Metadata, _dir: &Metadata) -> Result<(), Error> {
     }
     Ok(())
 }
-fn checked_file(p: &Path, file: &File, dir: &Metadata) -> Result<Option<u64>, Error> {
+pub(crate) fn checked_file(p: &Path, file: &File, dir: &Metadata) -> Result<Option<u64>, Error> {
     let opened = local(file.metadata())?;
     let current = local(fs::symlink_metadata(p))?;
     check_leaf(&current, dir)?;
@@ -168,7 +171,7 @@ fn checked_file(p: &Path, file: &File, dir: &Metadata) -> Result<Option<u64>, Er
     check_leaf(&opened, dir)?;
     Ok(Some(opened.len()))
 }
-fn open_slot(path: &Path, writing: bool) -> Result<Option<(File, u64)>, Error> {
+pub(crate) fn open_slot(path: &Path, writing: bool) -> Result<Option<(File, u64)>, Error> {
     let dir = session(path.parent().ok_or_else(storage)?)?;
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -664,7 +667,7 @@ pub fn run_game_capture_helper() -> u8 {
 }
 
 #[cfg(windows)]
-fn acl(path: &Path, action: &str) -> Result<(), Error> {
+pub(crate) fn acl(path: &Path, action: &str) -> Result<(), Error> {
     crate::game_windows::acl(path, action)
         .then_some(())
         .ok_or_else(storage)

@@ -1071,7 +1071,7 @@ pub async fn start_whip_streaming(
 // Private WebView protocol. These commands are independent of the public StudioApi.
 pub(crate) mod media_bridge {
     use super::{Studio, StudioResult};
-    fn require_main_webview(webview: &tauri::WebviewWindow) -> StudioResult<()> {
+    pub(super) fn require_main_webview(webview: &tauri::WebviewWindow) -> StudioResult<()> {
         if webview.label() != "main" {
             return Err("Invalid WHIP media bridge request".into());
         }
@@ -1153,4 +1153,65 @@ pub async fn start_game_capture(
 #[tauri::command]
 pub async fn stop_game_capture(studio: Studio<'_>) -> StudioResult<GameCaptureStatus> {
     blocking(studio, StudioEngine::stop_game_capture).await.map_err(game_error)
+}
+
+fn execute_browser_command(
+    studio: Studio<'_>,
+    command: &str,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    let tauri::ipc::InvokeBody::Json(args) = request.body() else {
+        return Err("invalid_request".into());
+    };
+    crate::engine::browser_source::parse_browser_command(command, args)?.execute(&studio)
+}
+
+#[tauri::command]
+pub fn get_browser_source_status(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "get_browser_source_status", request)
+}
+
+#[tauri::command]
+pub fn refresh_browser_source(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "refresh_browser_source", request)
+}
+
+#[tauri::command]
+pub fn begin_browser_source_registration(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "begin_browser_source_registration", request)
+}
+
+#[tauri::command]
+pub fn approve_browser_localhost(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "approve_browser_localhost", request)
+}
+
+#[tauri::command]
+pub fn register_browser_local_html(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "register_browser_local_html", request)
 }

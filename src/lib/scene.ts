@@ -207,6 +207,17 @@ export function normalizeFontFamily(value?: string | null): string | undefined {
   return clean.replace(/\p{White_Space}+$/u, "") || undefined;
 }
 
+export function sparseBrowser(kind: Extract<LayerKind, { kind: "browser" }>) {
+  const { url, width, height, css, fps, audio_routing } = kind;
+  return {
+    kind: "browser" as const, url, width, height, css, fps,
+    ...(kind.shutdown_when_hidden === true && { shutdown_when_hidden: true }),
+    ...(kind.refresh_on_activate === true && { refresh_on_activate: true }),
+    ...(audio_routing && ["monitor", "stream", "record"].includes(audio_routing) && { audio_routing }),
+    ...(kind.local_html === true && { local_html: true }),
+  };
+}
+
 export function sanitizeLayer(layer: Layer): Layer {
   let { kind } = layer;
   if (kind.kind === "widget") {
@@ -229,7 +240,7 @@ export function sanitizeLayer(layer: Layer): Layer {
   } else if (kind.kind === "browser") {
     const url = kind.url.replace(/\p{Cc}/gu, "");
     kind = {
-      ...kind,
+      ...sparseBrowser(kind),
       url: validBrowserUrl(url) ? url : "",
       width: clamp(Math.round(finiteOr(kind.width, 1280)), 64, 3840),
       height: clamp(Math.round(finiteOr(kind.height, 720)), 64, 3840),

@@ -134,10 +134,15 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path $env:CARGO_TARGET_DIR | Out-Null
           "CARGO_TARGET_DIR=$env:CARGO_TARGET_DIR" >> $env:GITHUB_ENV
+      - name: Stage browser host for installers
+        run: |
+          cargo build --locked --release -p flat-capture --bin flat_browser_host
+          if ($LASTEXITCODE) { exit 1 }
+          node scripts/stage-browser-host.mjs
       - name: Build unsigned installers
         if: steps.admission.outputs.mode == 'unsigned'
         run: |
-          pnpm tauri build --bundles msi,nsis
+          pnpm tauri build --bundles msi,nsis --config target/browser-bundle/bundle.json
           if ($LASTEXITCODE) { exit 1 }
           node scripts/ev-stage.mjs unsigned
       - name: Fetch reviewed SDK and KeyLocker installer
@@ -181,7 +186,7 @@ jobs:
         run: |
           node scripts/ev-stage.mjs seal
           if ($LASTEXITCODE) { exit 1 }
-          pnpm tauri bundle --bundles msi,nsis --no-sign --no-binary-patching
+          pnpm tauri bundle --bundles msi,nsis --no-sign --no-binary-patching --config target/browser-bundle/bundle.json
           if ($LASTEXITCODE) { exit 1 }
           node scripts/ev-stage.mjs installers
       - name: Sign installers
@@ -252,7 +257,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: pnpm install --frozen-lockfile
-      - run: pnpm tauri build --bundles deb,appimage
+      - run: cargo build --locked --release -p flat-capture --bin flat_browser_host
+      - run: node scripts/stage-browser-host.mjs
+      - run: pnpm tauri build --bundles deb,appimage --config target/browser-bundle/bundle.json
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
       - name: Upload Debian package
@@ -291,7 +298,9 @@ jobs:
       - name: Install FFmpeg for capture tests
         run: brew install ffmpeg
       - run: cargo test --workspace
-      - run: pnpm tauri build --bundles dmg
+      - run: cargo build --locked --release -p flat-capture --bin flat_browser_host
+      - run: node scripts/stage-browser-host.mjs
+      - run: pnpm tauri build --bundles dmg --config target/browser-bundle/bundle.json
       - name: Upload DMG installer
         uses: actions/upload-artifact@v4
         with:

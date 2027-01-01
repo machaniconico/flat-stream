@@ -424,7 +424,7 @@ macro_rules! canvas_renderer {
                 cover: bool,
                 frames: &HashMap<String, Frame>,
             ) -> Result<Frame, RenderError> {
-                <$renderer>::render_canvas(self, slide, source, target, cover, frames)
+                <$renderer>::render_with_widgets(self, slide, source, target, cover, frames, WidgetSnapshot::new(None))
             }
             fn render_with_widgets(
                 &self, slide: &Slide, source: Size, target: Size, cover: bool,

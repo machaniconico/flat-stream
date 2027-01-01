@@ -32,6 +32,13 @@ describe("Tauri IPC 契約", () => {
   const commandsSource = read("src-tauri/src/commands.rs");
   const registered = [...read("src-tauri/src/lib.rs").matchAll(/commands::(\w+)/g)].map((m) => m[1]!);
   const parameters = new Map<string, string[]>();
+  const browserKeys = new Map<string, string[]>([
+    ["get_browser_source_status", ["slideId", "layerId"]],
+    ["refresh_browser_source", ["slideId", "layerId"]],
+    ["begin_browser_source_registration", ["slideId", "layerId", "kind"]],
+    ["approve_browser_localhost", ["slideId", "layerId", "ticket"]],
+    ["register_browser_local_html", ["slideId", "layerId", "ticket", "html"]],
+  ]);
   for (const match of commandsSource.matchAll(
     /#\[tauri::command(?:\([^)]*\))?\]\s*pub (?:async )?fn (\w+)\(([\s\S]*?)\)\s*(?:->|\{)/g,
   )) {
@@ -40,9 +47,11 @@ describe("Tauri IPC 契約", () => {
       .map((part) => part.trim())
       .filter(Boolean)
       .map((part) => part.split(":")[0]!.trim())
-      .filter((name) => name !== "studio")
+      .filter((name) => name !== "studio" && name !== "webview")
       .map(camel);
-    parameters.set(match[1]!, names);
+    const keys = browserKeys.get(match[1]!);
+    if (keys) expect(names, match[1]).toStrictEqual(["request"]);
+    parameters.set(match[1]!, keys ?? names);
   }
 
   it("全コマンドを正しい名前と引数名で invoke する", async () => {

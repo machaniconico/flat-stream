@@ -74,7 +74,19 @@ export interface PreviewSurfaceStats {
   lastPresentAgeMs: number | null;
 }
 
+export interface BrowserSourceStatus {
+  state: "unconfigured" | "blocked" | "unavailable" | "stopped" | "starting" | "ready" | "restarting" | "failed";
+  reason: null | "empty_url" | "local_html_required" | "url_denied" | "localhost_approval_required"
+    | "host_unavailable" | "native_unavailable" | "browser_only" | "inactive" | "hidden" | "crashed"
+    | "timeout" | "protocol_error" | "ring_error" | "host_failed" | "retry_exhausted";
+}
+
 export interface StudioApi {
+  getBrowserSourceStatus(slideId: string, layerId: string): Promise<BrowserSourceStatus>;
+  refreshBrowserSource(slideId: string, layerId: string): Promise<null>;
+  beginBrowserSourceRegistration(slideId: string, layerId: string, kind: "localhost" | "local_html"): Promise<{ ticket: number }>;
+  approveBrowserLocalhost(slideId: string, layerId: string, ticket: number): Promise<null>;
+  registerBrowserLocalHtml(slideId: string, layerId: string, ticket: number, html: string): Promise<null>;
   readonly backend: "tauri" | "browser";
   startOsMonitor(): Promise<OsMonitorStatus>;
   stopOsMonitor(): Promise<OsMonitorStatus>;
@@ -233,6 +245,14 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
+    getBrowserSourceStatus: (slideId, layerId) => invoke("get_browser_source_status", { slideId, layerId }),
+    refreshBrowserSource: (slideId, layerId) => invoke("refresh_browser_source", { slideId, layerId }),
+    beginBrowserSourceRegistration: (slideId, layerId, kind) =>
+      invoke("begin_browser_source_registration", { slideId, layerId, kind }),
+    approveBrowserLocalhost: (slideId, layerId, ticket) =>
+      invoke("approve_browser_localhost", { slideId, layerId, ticket }),
+    registerBrowserLocalHtml: (slideId, layerId, ticket, html) =>
+      invoke("register_browser_local_html", { slideId, layerId, ticket, html }),
     startOsMonitor: () => invoke("start_os_monitor"),
     stopOsMonitor: () => invoke("stop_os_monitor"),
     getOsMonitorStatus: () => invoke("get_os_monitor_status"),

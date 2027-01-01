@@ -9,6 +9,7 @@ import { platformGuides } from "./platformGuides";
 import { localSettings, validTextureName } from "./localSettings";
 import { validStreamTargetId, presetFor, sanitizeTargets, streamUrlBaseForStorage, validateBitrate, validateIds, validateOrientation } from "./streamPlatforms";
 import { validTranslationEndpoint } from "./translation";
+import { composeProgram } from "./compositor";
 import { formatSubtitles } from "./subtitleExport";
 import { CLIP_FPS, downloadBlob, sliceClipSubtitles } from "./clipBuffer";
 import { parseObsSceneCollection } from "./obsImport";
@@ -774,6 +775,15 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   const api: StudioApi = {
     backend: "browser",
+    async getBrowserSourceStatus(slideId, layerId) {
+      const layer = project.slides.find(s => s.id === slideId)?.layers.find(l => l.id === layerId);
+      if (layer?.kind.kind !== "browser") throw new Error("not_found");
+      return { state: "unavailable", reason: "browser_only" };
+    },
+    refreshBrowserSource: () => Promise.reject(new Error("unavailable")),
+    beginBrowserSourceRegistration: () => Promise.reject(new Error("unavailable")),
+    approveBrowserLocalhost: () => Promise.reject(new Error("unavailable")),
+    registerBrowserLocalHtml: () => Promise.reject(new Error("unavailable")),
     startOsMonitor: () => call(() => {
       monitor.running = true;
       return monitorStatus();
@@ -962,9 +972,20 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
       }),
     renderPreviewFrame: (vertical) =>
       call(() => {
-        // ブラウザでは画面側の Canvas コンポジタが直接描画するため画像は返さない
         const spec = project.dual_canvas[vertical ? "portrait" : "landscape"];
-        return { dataUrl: "", width: spec.width, height: spec.height, interpolating: false };
+        const frame = { dataUrl: "", width: spec.width, height: spec.height, interpolating: false };
+        if (selected && typeof document !== "undefined") {
+          const canvas = document.createElement("canvas");
+          canvas.width = spec.width;
+          canvas.height = spec.height;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            composeProgram(ctx, { project, slide: selected, subtitle: liveSubtitle, subtitleEnabled,
+              vertical, preview: true, time: now() });
+            frame.dataUrl = canvas.toDataURL("image/png");
+          }
+        }
+        return frame;
       }),
     getAudioState: () => call(() => clone(project.audio_sources)),
     setLoudnessTarget: (target) => call(() => {

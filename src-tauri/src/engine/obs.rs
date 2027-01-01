@@ -108,6 +108,7 @@ impl ObsState {
 
 impl StudioState {
     pub(crate) fn publish_selection(&mut self) {
+        self.sync_browser();
         let selected = self
             .selected
             .as_deref()
@@ -140,10 +141,12 @@ impl StudioState {
         );
     }
     pub(super) fn publish_items(&mut self) {
+        self.sync_browser();
         self.obs.items(&self.project.slides)
     }
 
     pub(super) fn publish_visibility(&mut self, slide: &str, layer: &str, visible: bool) {
+        self.sync_browser();
         let Some((id, previous)) = self.obs.items.get_mut(slide).and_then(|m| m.get_mut(layer))
         else {
             // An exhausted allocator leaves this layer editable but unaddressable.

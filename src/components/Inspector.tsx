@@ -1,3 +1,4 @@
+import { BrowserControls } from "./BrowserControls";
 import { SubtitleStyleSelect } from "./SubtitleStyleSelect";
 import type { StudioApi } from "../lib/studioApi";
 import { GuestEditor } from "./Guest";
@@ -278,10 +279,16 @@ function KindEditor({ layer }: { layer: Layer }) {
           </div>
           <label className="block">
             <span className="label">カスタム CSS</span>
-            <textarea className="field font-mono" rows={3} spellCheck={false} value={kind.css}
+            <textarea className="field font-mono" rows={3} spellCheck={false}
+              ref={node => { if (node && node.value !== kind.css) node.value = kind.css; }}
               onChange={(e) => setKind({ ...kind, css: e.target.value })} />
           </label>
-          <p className="text-muted">出力にはページの代わりにホスト名とサイズを表示します。</p>
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={!!kind.local_html}
+              onChange={e => setKind({ ...kind, local_html: e.currentTarget.checked })} />
+            ローカル HTML を使用
+          </label>
+          <BrowserControls layerId={layer.id} source={kind} />
         </div>
       );
     case "image":

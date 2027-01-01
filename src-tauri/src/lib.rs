@@ -189,6 +189,11 @@ pub fn run() {
             commands::add_highlight_marker,
             commands::export_highlight_clip,
             commands::export_highlight_digest,
+            commands::get_browser_source_status,
+            commands::refresh_browser_source,
+            commands::begin_browser_source_registration,
+            commands::approve_browser_localhost,
+            commands::register_browser_local_html,
             commands::push_subtitle,
             commands::clear_subtitle,
             commands::toggle_subtitle_overlay,
@@ -253,6 +258,7 @@ pub fn run() {
                         eprintln!("Failed to finalize studio output: {error}");
                     }
                 }
+                studio.shutdown_browser();
                 studio.shutdown_plugins();
             }
         });

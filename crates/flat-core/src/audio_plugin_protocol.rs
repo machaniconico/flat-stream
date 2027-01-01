@@ -253,7 +253,7 @@ pub fn read_frame(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, Fault> {
 
 // Inspect keys in the original frame, including escaped spellings. Syntax and
 // numeric range are checked independently so parse errors always take priority.
-fn unique_members(bytes: &[u8]) -> bool {
+pub(crate) fn unique_members(bytes: &[u8]) -> bool {
     let mut stack = Vec::new();
     let mut i = 0;
     while i < bytes.len() {

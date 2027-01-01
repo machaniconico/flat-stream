@@ -143,6 +143,19 @@ pub struct SoftwareRenderer {
     segmentation: std::sync::Arc<crate::segment::Pipeline>,
 }
 
+/// A fallible software render with optional, non-panicking pixel access.
+#[derive(Debug)]
+pub struct CanvasResult(Result<Frame, RenderError>);
+
+impl CanvasResult {
+    pub fn pixel(&self, x: impl Into<i64>, y: impl Into<i64>) -> Option<[u8; 4]> {
+        self.0.as_ref().ok()?.pixel(x, y)
+    }
+    pub fn into_result(self) -> Result<Frame, RenderError> { self.0 }
+    pub fn unwrap(self) -> Frame { self.0.unwrap() }
+    pub fn expect(self, message: &str) -> Frame { self.0.expect(message) }
+}
+
 impl Default for SoftwareRenderer {
     fn default() -> Self {
         Self::new()
@@ -176,8 +189,8 @@ impl SoftwareRenderer {
         target_size: (u32, u32),
         cover: bool,
         video_frames: &HashMap<String, Frame>,
-    ) -> Result<Frame, RenderError> {
-        self.render_with_widgets(slide, source_size, target_size, cover, video_frames, WidgetSnapshot::new(None))
+    ) -> CanvasResult {
+        CanvasResult(self.render_with_widgets(slide, source_size, target_size, cover, video_frames, WidgetSnapshot::new(None)))
     }
 
     pub fn render_with_widgets(
@@ -526,7 +539,7 @@ pub(crate) fn capture<'a>(layer: &Layer, frames: &'a HashMap<String, Frame>) -> 
         LayerKind::Image { path } | LayerKind::Media { path, .. } => {
             frames.get(&layer.id).or_else(|| frames.get(path))
         }
-        LayerKind::Browser { url, .. } => frames.get(&layer.id).or_else(|| frames.get(url)),
+        LayerKind::Browser { .. } => frames.get(&layer.id),
         _ => None,
     }
 }
@@ -905,10 +918,8 @@ fn draw_layer_content(frame: &mut Frame, layer: &Layer, scale_factor: f32, regio
                     let repeat = if *looping { " / LOOP" } else { "" };
                     (file, format!("{state}{repeat}"), [103, 222, 190, 255])
                 }
-                LayerKind::Browser { url, width, height, fps, .. } => {
-                    let host = url.split_once("://").and_then(|(_,rest)| rest.split(['/', '?', '#']).next())
-                        .and_then(|s| s.rsplit('@').next()).filter(|s| !s.is_empty()).unwrap_or("BROWSER");
-                    (host, format!("{width}x{height} / {fps} FPS"), [145, 189, 255, 255])
+                LayerKind::Browser { width, height, fps, .. } => {
+                    ("BROWSER", format!("{width}x{height} / {fps} FPS"), [145, 189, 255, 255])
                 }
                 _ => unreachable!(),
             };
@@ -1228,6 +1239,10 @@ fn external_frames_override_media_and_browser_cards() {
         width: 1280,
         height: 720,
         fps: 30,
+        shutdown_when_hidden: false,
+        refresh_on_activate: false,
+        audio_routing: Default::default(),
+        local_html: false,
         css: String::new(),
     };
     let mut frames = HashMap::new();

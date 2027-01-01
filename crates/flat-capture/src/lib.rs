@@ -1,3 +1,4 @@
+pub mod browser_host;
 #[cfg(windows)]
 mod game_windows;
 pub mod texture_share;

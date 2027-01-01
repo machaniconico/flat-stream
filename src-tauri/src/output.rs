@@ -1528,7 +1528,7 @@ impl StudioEngine {
         Self::output_snapshot(&mut lock(&self.scene))
     }
     pub fn export_diagnostic_bundle(&self) -> StudioResult<String> {
-        let (settings, status, renderer, single, urls, secrets, at) = {
+        let (settings, status, renderer, single, urls, secrets, at, browser) = {
             let mut scene = lock(&self.scene);
             let status = Self::output_snapshot(&mut scene);
             let output = &scene.output;
@@ -1542,6 +1542,7 @@ impl StudioEngine {
                 urls,
                 output.secrets(),
                 epoch_ms(),
+                scene.browser.counts(),
             )
         };
         let mut caps = self.get_system_capabilities();
@@ -1553,7 +1554,7 @@ impl StudioEngine {
             // WHIP bypasses FFmpeg startup, so probe which listed encoders can actually run.
             caps.available_encoders = flat_output::ffmpeg::usable_encoders("ffmpeg");
         }
-        diagnostics::build_diagnostic_bundle(diagnostics::DiagnosticBundleInput {
+        diagnostics::build_with_browser(browser, diagnostics::DiagnosticBundleInput {
             mode: "desktop",
             os: std::env::consts::OS,
             app_version: Some(env!("CARGO_PKG_VERSION")),
@@ -1901,6 +1902,7 @@ impl StudioEngine {
 
 impl Drop for StudioEngine {
     fn drop(&mut self) {
+        self.shutdown_browser();
         self.stop_whisper_subtitles();
         let _ = self.stop_texture_share();
         let _ = self.stop_virtual_camera();
