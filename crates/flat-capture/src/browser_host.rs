@@ -72,6 +72,13 @@ mod platform {
             false,
         )
     }
+    pub fn same(p: &Path, file: &File) -> Result<bool> {
+        match checked(storage::options())?.read(true).open(p) {
+            Ok(other) => Ok(identity(file, false)? == identity(&other, true)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound || sharing(&e) => Ok(false),
+            Err(_) => Err(BrowserHostError),
+        }
+    }
     pub fn leaf(p: &Path, f: &File) -> Result<()> {
         checked(storage::acl(p, "slot"))?;
         let other = checked(checked(storage::options())?.read(true).open(p))?;
@@ -109,12 +116,14 @@ impl Drop for BrowserSessionDir {
         if self.verify().is_err() {
             return;
         }
-        for i in 0..3 {
-            for ext in ["fsbr", "tmp"] {
-                let path = self.path.join(format!("slot-{i}.{ext}"));
-                if let Ok(Some((f, _))) = storage::open_slot(&path, true) {
-                    if platform::leaf(&path, &f).is_ok() && self.verify().is_ok() {
-                        let _ = fs::remove_file(path);
+        for (prefix, count, suffix) in [("slot", 3, "fsbr"), ("audio", 8, "fsba")] {
+            for i in 0..count {
+                for ext in [suffix, "tmp"] {
+                    let path = self.path.join(format!("{prefix}-{i}.{ext}"));
+                    if let Ok(Some((f, _))) = storage::open_slot(&path, true) {
+                        if platform::leaf(&path, &f).is_ok() && self.verify().is_ok() {
+                            let _ = fs::remove_file(path);
+                        }
                     }
                 }
             }
@@ -123,6 +132,178 @@ impl Drop for BrowserSessionDir {
             let _ = fs::remove_dir(&self.path);
         }
     }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BrowserVideoFormat {
+    Opaque = 1,
+    Premultiplied = 2,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserRingReadPoint {
+    BeforeOpen,
+    AfterOpen,
+    BeforePayload,
+}
+type Hook = Box<dyn FnMut(BrowserRingReadPoint, &Path)>;
+thread_local! {static HOOK:std::cell::RefCell<Option<Hook>>=const{std::cell::RefCell::new(None)};}
+#[doc(hidden)]
+pub fn with_browser_ring_read_hook_for_test<R>(
+    hook: impl FnMut(BrowserRingReadPoint, &Path) + 'static,
+    read: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<Hook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOOK.replace(self.0.take());
+        }
+    }
+    let _guard = Restore(HOOK.replace(Some(Box::new(hook))));
+    read()
+}
+fn point(at: BrowserRingReadPoint, p: &Path) {
+    HOOK.with_borrow_mut(|h| {
+        if let Some(f) = h {
+            f(at, p)
+        }
+    })
+}
+
+fn candidate(p: &Path, id: (u64, u64)) -> Result<Option<(File, u64)>> {
+    let dir = p.parent().ok_or(BrowserHostError)?;
+    let parent = checked(storage::session(dir))?;
+    let valid_path = || -> Result<bool> {
+        let m = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || sharing(&e) => return Ok(false),
+            Err(_) => return Err(BrowserHostError),
+        };
+        checked(storage::check_leaf(&m, &parent))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if m.mode() & 0o7777 != 0o600 {
+                return Err(BrowserHostError);
+            }
+        }
+        Ok(true)
+    };
+    if !valid_path()? {
+        return Ok(None);
+    }
+    point(BrowserRingReadPoint::BeforeOpen, p);
+    verify(dir, id)?;
+    let Ok(file) = checked(storage::options())?.read(true).open(p) else {
+        valid_path()?;
+        return Ok(None);
+    };
+    point(BrowserRingReadPoint::AfterOpen, p);
+    verify(dir, id)?;
+    if !valid_path()? {
+        return Ok(None);
+    }
+    let len = match storage::checked_file(p, &file, &parent) {
+        Ok(Some(n)) => n,
+        Ok(None) => return Ok(None),
+        Err(_) if !valid_path()? => return Ok(None),
+        Err(_) => return Err(BrowserHostError),
+    };
+    #[cfg(windows)]
+    if !platform::same(p, &file)? {
+        return Ok(None);
+    }
+    let result = platform::leaf(p, &file);
+    #[cfg(windows)]
+    if !platform::same(p, &file)? {
+        return Ok(None);
+    }
+    result?;
+    Ok(Some((file, len)))
+}
+fn sharing(e: &io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserPcmBlock {
+    pub generation: u64,
+    pub epoch: u64,
+    pub seq: u64,
+    pub samples: Vec<f32>,
+}
+fn pcm_header(g: u64, e: u64, s: u64, n: u32) -> [u8; 48] {
+    let mut b = [0; 48];
+    b[..8].copy_from_slice(b"FSBA\x01\x00\x30\x00");
+    b[8..16].copy_from_slice(&g.to_le_bytes());
+    b[16..24].copy_from_slice(&e.to_le_bytes());
+    b[24..32].copy_from_slice(&s.to_le_bytes());
+    b[32..36].copy_from_slice(&48000u32.to_le_bytes());
+    b[36] = 2;
+    b[38] = 1;
+    b[40..44].copy_from_slice(&n.to_le_bytes());
+    b[44..].copy_from_slice(&(n * 8).to_le_bytes());
+    b
+}
+pub fn read_browser_pcm(
+    dir: &Path,
+    generation: u64,
+    epoch: u64,
+    last_seq: u64,
+) -> Result<Vec<BrowserPcmBlock>> {
+    let id = platform::directory(dir)?;
+    let mut blocks = Vec::new();
+    for i in 0..8 {
+        let p = dir.join(format!("audio-{i}.fsba"));
+        let Some((mut file, len)) = candidate(&p, id)? else {
+            continue;
+        };
+        let mut b = [0; 48];
+        if !(56..=3888).contains(&len) || file.read_exact(&mut b).is_err() {
+            continue;
+        }
+        let seq = u64::from_le_bytes(b[24..32].try_into().unwrap());
+        let n = u32::from_le_bytes(b[40..44].try_into().unwrap());
+        if ![generation, epoch, seq]
+            .into_iter()
+            .all(|v| (1..=MAX).contains(&v))
+            || seq <= last_seq
+            || (seq - 1) % 8 != i
+            || !(1..=480).contains(&n)
+            || len != 48 + u64::from(n) * 8
+            || b != pcm_header(generation, epoch, seq, n)
+        {
+            continue;
+        }
+        point(BrowserRingReadPoint::BeforePayload, &p);
+        verify(dir, id)?;
+        let mut data = vec![0; n as usize * 8];
+        if file.read_exact(&mut data).is_err() || !file.metadata().is_ok_and(|m| m.len() == len) {
+            continue;
+        }
+        let samples = data
+            .chunks_exact(4)
+            .map(|v| {
+                let x = f32::from_le_bytes(v.try_into().unwrap());
+                if x.is_normal() {
+                    x.clamp(-1., 1.)
+                } else {
+                    0.
+                }
+            })
+            .collect();
+        blocks.push(BrowserPcmBlock {
+            generation,
+            epoch,
+            seq,
+            samples,
+        });
+    }
+    verify(dir, id)?;
+    blocks.sort_by_key(|b| b.seq);
+    if let Some(i) = blocks.windows(2).rposition(|p| p[0].seq + 1 != p[1].seq) {
+        blocks.drain(..=i);
+    }
+    Ok(blocks)
 }
 pub struct BrowserFrame {
     pub generation: u64,
@@ -133,7 +314,7 @@ pub struct BrowserFrame {
 }
 // Dimensions are validated before construction. Comparing the entire expected
 // header avoids deriving any allocation size from untrusted fields.
-fn header(g: u64, s: u64, w: u32, h: u32) -> [u8; 48] {
+fn header(g: u64, s: u64, w: u32, h: u32, format: u32) -> [u8; 48] {
     let mut b = [0; 48];
     b[..8].copy_from_slice(b"FSBR\x01\x00\x30\x00");
     b[8..16].copy_from_slice(&g.to_le_bytes());
@@ -141,7 +322,7 @@ fn header(g: u64, s: u64, w: u32, h: u32) -> [u8; 48] {
     b[24..28].copy_from_slice(&w.to_le_bytes());
     b[28..32].copy_from_slice(&h.to_le_bytes());
     b[32..36].copy_from_slice(&(w * 4).to_le_bytes());
-    b[36] = 1;
+    b[36] = format as u8;
     b[40..].copy_from_slice(&(u64::from(w) * 4 * u64::from(h)).to_le_bytes());
     b
 }
@@ -151,6 +332,23 @@ pub fn read_browser_frame(
     width: u32,
     height: u32,
     last_seq: u64,
+) -> Result<Option<BrowserFrame>> {
+    read_browser_frame_with_format(
+        dir,
+        generation,
+        width,
+        height,
+        last_seq,
+        BrowserVideoFormat::Opaque,
+    )
+}
+pub fn read_browser_frame_with_format(
+    dir: &Path,
+    generation: u64,
+    width: u32,
+    height: u32,
+    last_seq: u64,
+    format: BrowserVideoFormat,
 ) -> Result<Option<BrowserFrame>> {
     let id = platform::directory(dir)?;
     if !(1..=MAX).contains(&generation)
@@ -164,10 +362,10 @@ pub fn read_browser_frame(
     let mut candidates = Vec::new();
     for i in 0..3 {
         let p = dir.join(format!("slot-{i}.fsbr"));
-        let Some((mut file, len)) = checked(storage::open_slot(&p, false))? else {
+        let Some((mut file, len)) = candidate(&p, id)? else {
             continue;
         };
-        platform::leaf(&p, &file)?;
+
         let mut b = [0; 48];
         if len != size + 48 || file.read_exact(&mut b).is_err() {
             continue;
@@ -176,18 +374,23 @@ pub fn read_browser_frame(
         if seq > last_seq
             && seq <= MAX
             && (seq - 1) % 3 == i
-            && b == header(generation, seq, width, height)
+            && b == header(generation, seq, width, height, format as u32)
         {
-            candidates.push((seq, file))
+            candidates.push((seq, file, p))
         }
     }
     verify(dir, id)?;
-    candidates.sort_by_key(|(seq, _)| *seq);
-    while let Some((seq, mut file)) = candidates.pop() {
+    candidates.sort_by_key(|(seq, _, _)| *seq);
+    while let Some((seq, mut file, p)) = candidates.pop() {
+        point(BrowserRingReadPoint::BeforePayload, &p);
+        verify(dir, id)?;
         let mut rgba = vec![0; checked(usize::try_from(size))?];
         if file.read_exact(&mut rgba).is_ok()
-            && checked(file.metadata())?.len() == size + 48
-            && rgba[3..].iter().step_by(4).all(|a| *a == 255)
+            && file.metadata().is_ok_and(|m| m.len() == size + 48)
+            && rgba.chunks_exact(4).all(|p| match format {
+                BrowserVideoFormat::Opaque => p[3] == 255,
+                BrowserVideoFormat::Premultiplied => p[..3].iter().all(|&c| c <= p[3]),
+            })
         {
             verify(dir, id)?;
             return Ok(Some(BrowserFrame {
@@ -199,14 +402,96 @@ pub fn read_browser_frame(
             }));
         }
     }
+    verify(dir, id)?;
     Ok(None)
 }
 
 fn publish(dir: &Path, id: (u64, u64), o: &Open, seq: u64) -> Result<bool> {
-    verify(dir, id)?;
     let i = (seq - 1) % 3;
-    let tmp = dir.join(format!("slot-{i}.tmp"));
-    let dest = dir.join(format!("slot-{i}.fsbr"));
+    let delta = if o.css.is_empty() {
+        [0; 4]
+    } else {
+        o.css
+            .bytes()
+            .fold(2166136261u32, |h, b| {
+                (h ^ u32::from(b)).wrapping_mul(16777619)
+            })
+            .to_le_bytes()
+    };
+    commit(
+        dir,
+        id,
+        format!("slot-{i}"),
+        "fsbr",
+        48 + u64::from(o.width) * 4 * u64::from(o.height),
+        |file| {
+            checked(file.write_all(&header(
+                o.generation,
+                seq,
+                o.width,
+                o.height,
+                o.video_format,
+            )))?;
+            let mut row = vec![0; o.width as usize * 4];
+            for y in 0..o.height {
+                for (x, p) in row.chunks_exact_mut(4).enumerate() {
+                    p.copy_from_slice(&[
+                        (x as u8).wrapping_add(seq as u8),
+                        (y as u8).wrapping_add(o.generation as u8),
+                        (x + y as usize + 17) as u8,
+                        255,
+                    ]);
+                    if o.video_format == 2 {
+                        let v = x % 4;
+                        let a = [0u8, 64, 128, 255][v].wrapping_add(if matches!(v, 1 | 2) {
+                            delta[3]
+                        } else {
+                            0
+                        });
+                        p[3] = a;
+                        for j in 0..3 {
+                            p[j] = ((u16::from(p[j].wrapping_add(delta[j])) * u16::from(a) + 127)
+                                / 255) as u8;
+                        }
+                    }
+                }
+                checked(file.write_all(&row))?;
+            }
+            Ok(())
+        },
+    )
+}
+fn publish_audio(dir: &Path, id: (u64, u64), g: u64, e: u64, s: u64) -> Result<bool> {
+    commit(
+        dir,
+        id,
+        format!("audio-{}", (s - 1) % 8),
+        "fsba",
+        3888,
+        |file| {
+            let left = if s % 2 == 1 { 0.25f32 } else { -0.25 };
+            checked(file.write_all(&pcm_header(g, e, s, 480)))?;
+            checked(
+                file.write_all(
+                    &[left.to_le_bytes(), (-left / 2.).to_le_bytes()]
+                        .concat()
+                        .repeat(480),
+                ),
+            )
+        },
+    )
+}
+fn commit(
+    dir: &Path,
+    id: (u64, u64),
+    stem: String,
+    ext: &str,
+    len: u64,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<bool> {
+    verify(dir, id)?;
+    let tmp = dir.join(format!("{stem}.tmp"));
+    let dest = dir.join(format!("{stem}.{ext}"));
     let parent = checked(storage::session(dir))?;
     let mut file = checked(
         checked(storage::options())?
@@ -217,23 +502,9 @@ fn publish(dir: &Path, id: (u64, u64), o: &Open, seq: u64) -> Result<bool> {
     let result = (|| {
         checked(storage::checked_file(&tmp, &file, &parent))?.ok_or(BrowserHostError)?;
         platform::leaf(&tmp, &file)?;
-        checked(file.write_all(&header(o.generation, seq, o.width, o.height)))?;
-        let mut row = vec![0; o.width as usize * 4];
-        for y in 0..o.height {
-            for (x, p) in row.chunks_exact_mut(4).enumerate() {
-                p.copy_from_slice(&[
-                    (x as u8).wrapping_add(seq as u8),
-                    (y as u8).wrapping_add(o.generation as u8),
-                    (x + y as usize + 17) as u8,
-                    255,
-                ]);
-            }
-            checked(file.write_all(&row))?;
-        }
+        write(&mut file)?;
         checked(file.flush())?;
-        if checked(storage::checked_file(&tmp, &file, &parent))?
-            != Some(48 + u64::from(o.width) * 4 * u64::from(o.height))
-        {
+        if checked(storage::checked_file(&tmp, &file, &parent))? != Some(len) {
             return Err(BrowserHostError);
         }
         drop(file);
@@ -272,6 +543,9 @@ pub fn serve() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let (mut next, mut hello, mut open, mut stop) = (1, false, None, false);
     let (mut seq, mut now, mut last) = (0, 0, None);
+    let mut active = true;
+    let (mut epoch, mut enabled, mut audio_seq, mut audio_now, mut audio_last) =
+        (0, false, 0, 0, None);
     while let Some(bytes) = wire::line(&mut input)? {
         let reply = wire::respond(&bytes, &mut next, synthetic, |action| match action {
             Action::Hello if !hello => {
@@ -292,13 +566,52 @@ pub fn serve() -> io::Result<()> {
                 open = Some(o);
                 Ok(Answer::Opened(generation))
             }
+            Action::Visibility(value) if open.as_ref().is_some_and(|o| o.video_format == 2) => {
+                active = value;
+                Ok(Answer::Empty)
+            }
+            Action::Gate(e, on) if open.as_ref().is_some_and(|o| o.audio_ring) => {
+                if e <= epoch {
+                    return Err(Fault::Params);
+                }
+                (epoch, enabled, audio_seq, audio_now, audio_last) = (e, on, 0, 0, None);
+                Ok(Answer::Epoch(e))
+            }
+            Action::AudioStep(t) if open.as_ref().is_some_and(|o| o.audio_ring) => {
+                if t < audio_now {
+                    return Err(Fault::Params);
+                }
+                audio_now = t;
+                if enabled && audio_last.is_none_or(|prev| t - prev >= 10_000_000) {
+                    if audio_seq >= MAX {
+                        return Err(Fault::Host);
+                    }
+                    if publish_audio(
+                        dir,
+                        id,
+                        open.as_ref().ok_or(Fault::State)?.generation,
+                        epoch,
+                        audio_seq + 1,
+                    )
+                    .map_err(|_| Fault::Ring)?
+                    {
+                        audio_seq += 1;
+                        audio_last = Some(t);
+                    }
+                }
+                Ok(Answer::Seq(audio_seq))
+            }
             Action::Step(t) if open.is_some() => {
                 let o = open.as_ref().ok_or(Fault::State)?;
                 if t < now {
                     return Err(Fault::Params);
                 }
                 now = t;
-                if last.is_none_or(|prev| t - prev >= 1_000_000_000u64.div_ceil(o.fps.into()))
+                if seq >= MAX {
+                    return Err(Fault::Host);
+                }
+                if active
+                    && last.is_none_or(|prev| t - prev >= 1_000_000_000u64.div_ceil(o.fps.into()))
                     && publish(dir, id, o, seq + 1).map_err(|_| Fault::Ring)?
                 {
                     seq += 1;

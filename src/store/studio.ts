@@ -2804,12 +2804,21 @@ export const useStudio = create<StudioState>()((set, get) => {
 
 /** 指定バックエンドで初期状態に戻す(テスト用) */
 export async function resetStudio(api: StudioApi) {
-  await chain;
   latest.clear();
   latestMove.clear();
   updateSession++;
   projectEpoch++;
   recordingStoppedManually = false;
-  useStudio.setState({ ...initialData(), api });
-  await useStudio.getState().init();
+  const initial = initialData();
+  const epoch = projectEpoch;
+  useStudio.setState({ ...initial, api });
+  // Queue a synchronously supplied browser project before selection and layer writes.
+  const seeded = await enqueue(async () => {
+    if (epoch !== projectEpoch) return true;
+    const { project } = useStudio.getState();
+    if (api.backend !== "browser" || project === initial.project) return false;
+    await api.importProjectJson(serializeProject(project));
+    return true;
+  });
+  if (!seeded && epoch === projectEpoch) await useStudio.getState().init();
 }

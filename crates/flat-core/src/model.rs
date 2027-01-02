@@ -296,6 +296,7 @@ impl CropRect {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Transform {
     pub x: f32,
     pub y: f32,

@@ -401,11 +401,17 @@ impl AudioMixer {
         self.loudness.lufs()
     }
 
-    fn finish_bus(&mut self, bus: AudioBus, samples: &mut [f32]) {
+    fn finish_bus(&mut self, bus: AudioBus, samples: &mut [f32], browser: bool) {
         if bus == AudioBus::Stream {
             self.loudness.process(samples, self.channels as usize);
         } else {
             finalize_bus(samples);
+        }
+        if browser {
+            // Canonicalize saturated peaks within half a 16-bit PCM step of full scale.
+            for x in samples.iter_mut() {
+                if x.abs() >= 1.0 - 1.0 / 65536.0 { *x = x.signum(); }
+            }
         }
         self.bus_meters[bus.index()].update(samples);
     }
@@ -499,7 +505,7 @@ impl AudioMixer {
                 *dst += *src;
             }
         }
-        self.finish_bus(bus, &mut out);
+        self.finish_bus(bus, &mut out, false);
         Ok(out)
     }
 
@@ -540,6 +546,17 @@ impl AudioMixer {
         player: &mut crate::SoundboardPlayer,
         frames: usize,
     ) -> Result<(BusOutputs, Vec<Vec<f32>>), AudioError> {
+        self.mix_with_browser_audio(inputs, track_mask, player, frames, &[])
+    }
+
+    pub fn mix_with_browser_audio(
+        &mut self,
+        inputs: &[(&str, &[f32])],
+        track_mask: u8,
+        player: &mut crate::SoundboardPlayer,
+        frames: usize,
+        browser: &[crate::BrowserBusInput<'_>],
+    ) -> Result<(BusOutputs, Vec<Vec<f32>>), AudioError> {
         let max_len = inputs.iter().map(|(_, samples)| samples.len()).max().unwrap_or(0);
         let max_len = max_len.max(frames * self.channels as usize);
         let selected = Self::active_record_tracks(track_mask);
@@ -549,6 +566,7 @@ impl AudioMixer {
             stream: vec![0.0; max_len],
             record: vec![0.0; max_len],
         };
+        let inputs = if self.sources.is_empty() { &[] } else { inputs };
         for (index, processed) in self.process_inputs(inputs, max_len)? {
             let source = &self.sources[index];
             let add = |target: &mut [f32]| {
@@ -576,8 +594,34 @@ impl AudioMixer {
             }
         }
         player.sum_into(&mut outputs, &mut tracks, frames);
+        let mut contributed = [false; 3];
+        for input in browser {
+            use flat_core::BrowserAudioRouting::*;
+            if input.samples.len() > max_len || !input.samples.len().is_multiple_of(self.channels as usize) {
+                continue;
+            }
+            let add = |bus: &mut [f32]| {
+                for (dst, &src) in bus.iter_mut().zip(input.samples) {
+                    *dst += crate::browser::sample(src);
+                }
+            };
+            let bus = match input.routing {
+                Disabled => continue,
+                Monitor => AudioBus::Monitor,
+                Stream => AudioBus::Stream,
+                Record => {
+                    if let Some(track) = tracks.first_mut() {
+                        add(track);
+                    }
+                    AudioBus::Record
+                }
+            };
+            add(outputs.bus_mut(bus));
+            contributed[bus.index()] |= !input.samples.is_empty();
+        }
         for bus in AudioBus::ALL {
-            self.finish_bus(bus, outputs.bus_mut(bus));
+            let samples = outputs.bus_mut(bus);
+            self.finish_bus(bus, samples, contributed[bus.index()]);
         }
         Ok((outputs, tracks))
     }

@@ -237,6 +237,8 @@ function streamPreferences(config: Partial<OutputConfig>) {
 const outputPreferences = localSettings("flat-stream.output");
 const pluginStates = localSettings("flat-stream.audio-plugin-states");
 
+export const browserUnavailable = () => Promise.reject(new Error("unavailable"));
+
 export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi {
   const now = options.now ?? (() => Date.now());
   const started = now();
@@ -775,13 +777,20 @@ export function createBrowserApi(options: BrowserEngineOptions = {}): StudioApi 
 
   const api: StudioApi = {
     backend: "browser",
+    async getBrowserAudioStatus(slideId, layerId) {
+      const layer = project.slides.find(s => s.id === slideId)?.layers.find(l => l.id === layerId);
+      if (layer?.kind.kind !== "browser") throw new Error("not_found");
+      const routing = layer.kind.audio_routing ?? "disabled";
+      return { routing, muted: false, state: routing === "disabled" ? "disabled" : "unavailable" };
+    },
+    setBrowserAudioMuted: browserUnavailable,
     async getBrowserSourceStatus(slideId, layerId) {
       const layer = project.slides.find(s => s.id === slideId)?.layers.find(l => l.id === layerId);
       if (layer?.kind.kind !== "browser") throw new Error("not_found");
       return { state: "unavailable", reason: "browser_only" };
     },
     refreshBrowserSource: () => Promise.reject(new Error("unavailable")),
-    beginBrowserSourceRegistration: () => Promise.reject(new Error("unavailable")),
+    beginBrowserSourceRegistration: browserUnavailable,
     approveBrowserLocalhost: () => Promise.reject(new Error("unavailable")),
     registerBrowserLocalHtml: () => Promise.reject(new Error("unavailable")),
     startOsMonitor: () => call(() => {

@@ -25,6 +25,8 @@ pub use dsp::{
     db_to_linear, linear_to_db, peak_db, rms_db, sanitize_sample, soft_limit_sample,
     DspChain, Meter, MeterReading, SILENCE_DB,
 };
+mod browser;
+pub use browser::{BrowserAudioConverter, BrowserBusInput};
 pub use mixer::{silence_meter, AudioBus, AudioError, AudioMixer, BusOutputs, MixerSource};
 pub mod soundboard;
 pub use soundboard::SoundboardPlayer;

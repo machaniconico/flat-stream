@@ -150,7 +150,7 @@ pub(crate) fn options() -> Result<OpenOptions, Error> {
     o.custom_flags(0x00200000).share_mode(7);
     Ok(o)
 }
-fn check_leaf(m: &Metadata, _dir: &Metadata) -> Result<(), Error> {
+pub(crate) fn check_leaf(m: &Metadata, _dir: &Metadata) -> Result<(), Error> {
     if !regular(m) || !m.is_file() {
         return Err(storage());
     }

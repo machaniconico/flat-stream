@@ -179,3 +179,22 @@ pub fn check_request(
     }
 }
 pub mod wire;
+
+pub const MAX_BROWSER_CSS_BYTES: usize = 65_536;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserCssDenied;
+
+impl std::fmt::Display for BrowserCssDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("css_invalid")
+    }
+}
+
+pub fn validate_browser_css(bytes: &[u8]) -> Result<(), BrowserCssDenied> {
+    if bytes.len() <= MAX_BROWSER_CSS_BYTES && !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+        Ok(())
+    } else {
+        Err(BrowserCssDenied)
+    }
+}

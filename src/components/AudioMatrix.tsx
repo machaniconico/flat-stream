@@ -12,7 +12,8 @@ import type {
   DspPreset,
   MeterReading,
 } from "../lib/types";
-import { useStudio } from "../store/studio";
+import { BrowserAudio } from "./BrowserAudio";
+import { getProjectEpoch, useStudio } from "../store/studio";
 import { Disclosure, NumberField, RecordingTracks, Segmented, Slider } from "./ui";
 
 const BUSES: { bus: BusName; label: string; en: string; tone: string }[] = [
@@ -381,6 +382,15 @@ function StreamLoudness() {
 
 export function AudioMatrix() {
   const discovery = usePluginCatalog();
+  const epoch = useStudio(getProjectEpoch);
+  const slides = useStudio(s => s.project.slides);
+  const browsers = slides.flatMap(slide => slide.layers.filter(l => l.kind.kind === "browser")
+    .map(layer => <tr key={JSON.stringify([epoch, slide.id, layer.id])} className="border-t border-line">
+      <th scope="row" className="w-1/3 break-words pr-2 text-left font-medium">
+        {layer.name}<span className="block text-xs text-muted">{slide.name}</span>
+      </th>
+      <td className="py-2"><BrowserAudio slide={slide.id} layer={layer.id} /></td>
+    </tr>));
   const sources = useStudio((s) => s.project.audio_sources);
   const meters = useStudio((s) => s.meters);
   const [kind, setKind] = useState<AudioSourceKind>("application");
@@ -403,7 +413,7 @@ export function AudioMatrix() {
               {label} <span className="text-faint">{en}</span>
             </span>
             <div className="flex-1">
-              <Meter label={`${label}バスのレベル`} reading={meters?.[bus]} />
+              <Meter label={bus === "monitor" ? "自分バスのレベル（モニター）" : `${label}バスのレベル`} reading={meters?.[bus]} />
             </div>
           </div>
         ))}
@@ -411,6 +421,12 @@ export function AudioMatrix() {
         <Detection />
         <PluginPanel discovery={discovery} />
       </div>
+      {browsers.length > 0 && <div className="section">
+        <table className="w-full table-fixed">
+          <caption className="heading pb-2 text-left">ブラウザ音声</caption>
+          <tbody>{browsers}</tbody>
+        </table>
+      </div>}
       {sources.length ? (
         <ul>
           {sources.map((source) => (

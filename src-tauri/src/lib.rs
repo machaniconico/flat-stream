@@ -190,6 +190,8 @@ pub fn run() {
             commands::export_highlight_clip,
             commands::export_highlight_digest,
             commands::get_browser_source_status,
+            commands::get_browser_audio_status,
+            commands::set_browser_audio_muted,
             commands::refresh_browser_source,
             commands::begin_browser_source_registration,
             commands::approve_browser_localhost,

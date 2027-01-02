@@ -1167,6 +1167,26 @@ fn execute_browser_command(
 }
 
 #[tauri::command]
+pub fn get_browser_audio_status(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "get_browser_audio_status", request)
+}
+
+#[tauri::command]
+pub fn set_browser_audio_muted(
+    studio: Studio<'_>,
+    webview: tauri::WebviewWindow,
+    request: tauri::ipc::Request<'_>,
+) -> StudioResult<serde_json::Value> {
+    media_bridge::require_main_webview(&webview).map_err(|_| "unavailable")?;
+    execute_browser_command(studio, "set_browser_audio_muted", request)
+}
+
+#[tauri::command]
 pub fn get_browser_source_status(
     studio: Studio<'_>,
     webview: tauri::WebviewWindow,

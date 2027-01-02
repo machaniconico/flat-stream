@@ -1,3 +1,5 @@
+mod browser;
+pub use browser::{blend_browser_transition, browser_premultiplied_to_frame};
 pub mod compositor;
 pub mod segment;
 pub mod shader;

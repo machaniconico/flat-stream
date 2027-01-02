@@ -1310,6 +1310,7 @@ impl StudioEngine {
         let sources = scene.project.audio_sources.clone();
         scene.configure_audio(&config, &sources, true)?;
         scene.project.output = config.clone();
+        scene.sync_browser();
         Ok(config)
     }
 }
@@ -2186,9 +2187,13 @@ impl StudioState {
             .map(|(id, pcm)| (id.as_str(), pcm.as_slice()))
             .collect();
         self.enqueue_stinger();
+        let pcm = self.browser_inputs(frames);
+        let browser: Vec<_> = pcm.iter().map(|(routing, samples)| flat_audio::BrowserBusInput {
+            routing: *routing, samples,
+        }).collect();
         let (mut buses, mut tracks) = self
             .mixer
-            .mix_with_soundboard(&entries, mask, &mut self.soundboard, frames)
+            .mix_with_browser_audio(&entries, mask, &mut self.soundboard, frames, &browser)
             .map_err(err)?;
         let samples = frames * self.mixer.channels() as usize;
         for bus in AudioBus::ALL {

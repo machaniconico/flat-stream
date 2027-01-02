@@ -1,6 +1,9 @@
 //! Process ownership stays on the supervisor, separate from blocking pipe I/O.
 use super::{Config, Reason, Reason::*};
-use flat_capture::browser_host::{read_browser_frame, BrowserFrame, BrowserSessionDir};
+use flat_capture::browser_host::{
+    read_browser_frame_with_format, read_browser_pcm, BrowserFrame, BrowserPcmBlock,
+    BrowserSessionDir, BrowserVideoFormat,
+};
 use flat_core::browser_source::wire::{self, Fault};
 use serde_json::{json, Value};
 use std::{
@@ -13,10 +16,15 @@ use std::{
 type Result<T> = std::result::Result<T, Reason>;
 pub(super) struct Peer {
     child: Child,
+    dir: std::sync::Arc<BrowserSessionDir>,
+    pipes: Vec<thread::JoinHandle<()>>,
+    counts: super::Counts,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub active: bool,
     ring: Option<SyncSender<(u32, u32, u64)>>,
     frames: Receiver<Result<Option<BrowserFrame>>>,
     scanning: bool,
-    scanner: Option<thread::JoinHandle<BrowserSessionDir>>,
+    scanner: Option<thread::JoinHandle<()>>,
     input: Option<SyncSender<Vec<u8>>>,
     output: Receiver<Result<Value>>,
     id: u64,
@@ -24,7 +32,11 @@ pub(super) struct Peer {
     synthetic: bool,
 }
 impl Peer {
-    pub fn spawn(cfg: &Config, generation: u64) -> Result<Self> {
+    pub fn spawn(
+        cfg: &Config,
+        generation: u64,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self> {
         if !cfg.available() {
             return Err(HostUnavailable);
         }
@@ -47,7 +59,18 @@ impl Peer {
         let mut reader = BufReader::new(child.stdout.take().unwrap());
         let (ring, requests) = sync_channel(1);
         let (samples, frames) = sync_channel(1);
+        let dir = std::sync::Arc::new(dir);
+        let format = if cfg.extended {
+            BrowserVideoFormat::Premultiplied
+        } else {
+            BrowserVideoFormat::Opaque
+        };
         let mut peer = Self {
+            dir: dir.clone(),
+            pipes: vec![],
+            counts: cfg.counts.clone(),
+            cancelled,
+            active: true,
             child,
             ring: Some(ring),
             frames,
@@ -67,7 +90,14 @@ impl Peer {
                     for (w, h, last) in requests {
                         let result = (|| {
                             dir.verify()?;
-                            let frame = read_browser_frame(dir.path(), generation, w, h, last)?;
+                            let frame = read_browser_frame_with_format(
+                                dir.path(),
+                                generation,
+                                w,
+                                h,
+                                last,
+                                format,
+                            )?;
                             dir.verify()?;
                             Ok::<_, flat_capture::browser_host::BrowserHostError>(frame)
                         })()
@@ -76,38 +106,44 @@ impl Peer {
                             break;
                         }
                     }
-                    dir
                 })
                 .map_err(|_| HostFailed)?,
         );
+        peer.counts.start();
         let errors = tx.clone();
-        thread::Builder::new()
-            .spawn(move || {
-                for bytes in rx {
-                    if writer
-                        .write_all(&bytes)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
-                        let _ = errors.send(Err(Crashed));
+        peer.pipes.push(
+            thread::Builder::new()
+                .spawn(move || {
+                    for bytes in rx {
+                        if writer
+                            .write_all(&bytes)
+                            .and_then(|_| writer.flush())
+                            .is_err()
+                        {
+                            let _ = errors.try_send(Err(Crashed));
+                            break;
+                        }
+                    }
+                })
+                .map_err(|_| HostFailed)?,
+        );
+        peer.counts.start();
+        peer.pipes.push(
+            thread::Builder::new()
+                .spawn(move || loop {
+                    let reply = match wire::line(&mut reader) {
+                        Ok(Some(line)) => wire::decode(&line).map_err(|_| ProtocolError),
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(ProtocolError),
+                        _ => Err(Crashed),
+                    };
+                    let end = reply.is_err();
+                    if tx.try_send(reply).is_err() || end {
                         break;
                     }
-                }
-            })
-            .map_err(|_| HostFailed)?;
-        thread::Builder::new()
-            .spawn(move || loop {
-                let reply = match wire::line(&mut reader) {
-                    Ok(Some(line)) => wire::decode(&line).map_err(|_| ProtocolError),
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(ProtocolError),
-                    _ => Err(Crashed),
-                };
-                let end = reply.is_err();
-                if tx.send(reply).is_err() || end {
-                    break;
-                }
-            })
-            .map_err(|_| HostFailed)?;
+                })
+                .map_err(|_| HostFailed)?,
+        );
+        peer.counts.start();
         Ok(peer)
     }
     pub fn rpc(&mut self, method: &str, params: Value, ms: u64) -> Result<u64> {
@@ -128,16 +164,22 @@ impl Peer {
             .ok_or(Crashed)?
             .try_send(bytes)
             .map_err(|_| Crashed)?;
-        let v = self
-            .output
-            .recv_timeout(end.saturating_duration_since(Instant::now()))
-            .map_err(|e| {
-                if e == RecvTimeoutError::Timeout {
-                    Timeout
-                } else {
-                    Crashed
-                }
-            })??;
+        let v = loop {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero()
+                || method != "shutdown" && self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(Timeout);
+            }
+            match self
+                .output
+                .recv_timeout(remaining.min(Duration::from_millis(10)))
+            {
+                Ok(v) => break v?,
+                Err(RecvTimeoutError::Disconnected) => return Err(Crashed),
+                Err(RecvTimeoutError::Timeout) => continue,
+            }
+        };
         let result = self.validate(method, &v);
         if Instant::now() >= end {
             return Err(Timeout);
@@ -182,32 +224,48 @@ impl Peer {
                 Err(HostUnavailable)
             }
             "open" if *r == json!({"generation":self.generation}) => Ok(0),
-            "ping" | "shutdown" if *r == json!({}) => Ok(0),
-            "step" if r.as_object().is_some_and(|o| o.len() == 1) => r["seq"]
+            "audio_gate" if r.as_object().is_some_and(|o| o.len() == 1) => {
+                r["epoch"].as_u64().ok_or(ProtocolError)
+            }
+            "set_visibility" | "ping" | "shutdown" if *r == json!({}) => Ok(0),
+            "audio_step" | "step" if r.as_object().is_some_and(|o| o.len() == 1) => r["seq"]
                 .as_u64()
                 .filter(|n| *n <= wire::MAX)
                 .ok_or(ProtocolError),
             _ => Err(ProtocolError),
         }
     }
+    pub fn pcm(&self, epoch: u64, last: u64) -> Result<Vec<BrowserPcmBlock>> {
+        self.dir.verify().map_err(|_| RingError)?;
+        let blocks = read_browser_pcm(self.dir.path(), self.generation, epoch, last)
+            .map_err(|_| RingError)?;
+        self.dir.verify().map_err(|_| RingError)?;
+        Ok(blocks)
+    }
     pub fn frame(&mut self, w: u32, h: u32, last: u64) -> Result<Option<BrowserFrame>> {
         if !self.scanning {
             self.ring
                 .as_ref()
-                .ok_or(RingError)?
+                .ok_or(HostFailed)?
                 .try_send((w, h, last))
-                .map_err(|_| RingError)?;
+                .map_err(|_| HostFailed)?;
             self.scanning = true;
         }
         let result = if self.synthetic {
             self.frames
                 .recv_timeout(Duration::from_secs(5))
-                .map_err(|_| Timeout)?
+                .map_err(|e| {
+                    if e == RecvTimeoutError::Timeout {
+                        Timeout
+                    } else {
+                        HostFailed
+                    }
+                })?
         } else {
             match self.frames.try_recv() {
                 Ok(result) => result,
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
-                Err(_) => return Err(RingError),
+                Err(_) => return Err(HostFailed),
             }
         };
         self.scanning = false;
@@ -238,9 +296,12 @@ impl Drop for Peer {
         self.input.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for handle in self.pipes.drain(..) {
+            self.counts.join(handle);
+        }
         self.ring.take();
         if let Some(scanner) = self.scanner.take() {
-            let _ = scanner.join();
+            self.counts.join(scanner);
         }
     }
 }

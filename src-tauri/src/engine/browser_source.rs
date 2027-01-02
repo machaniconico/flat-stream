@@ -1,8 +1,11 @@
 //! A binding is owned by the current project. Only immutable samples and
 //! allowlisted status values cross from the supervisor into the scene.
+mod audio;
 mod peer;
 use super::{lock, StingerTestClock, StudioEngine, StudioResult, StudioState};
+pub use audio::{BrowserAudioState, BrowserAudioStatus};
 use flat_capture::browser_host::BrowserFrame;
+use flat_core::BrowserAudioRouting as Routing;
 use flat_core::{
     browser_source::{check_url, validate_local_html, wire::MAX, BrowserUrlDenial, BrowserUrlMode},
     Layer, LayerKind, Slide,
@@ -11,6 +14,7 @@ use flat_render::Frame;
 use peer::Peer;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::sync::atomic::AtomicBool;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -43,6 +47,8 @@ pub enum BrowserSourceState {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserSourceReason {
+    CssInvalid,
+    BrowserOpenTooLarge,
     EmptyUrl,
     LocalHtmlRequired,
     UrlDenied,
@@ -63,6 +69,11 @@ pub enum BrowserSourceReason {
 pub struct BrowserSourceStatus {
     pub state: State,
     pub reason: Option<Reason>,
+}
+impl BrowserSourceStatus {
+    fn oversized_open(self) -> bool {
+        self.state == State::Blocked && self.reason == Some(Reason::BrowserOpenTooLarge)
+    }
 }
 fn status(state: State, reason: impl Into<Option<Reason>>) -> BrowserSourceStatus {
     BrowserSourceStatus {
@@ -123,7 +134,57 @@ fn serial(counter: &AtomicU64) -> StudioResult<u64> {
         .map(|n| n + 1)
         .map_err(|_| "host_failed".into())
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BrowserWorkerCounts {
+    pub live: usize,
+    pub retiring: usize,
+    pub started: u64,
+    pub joined: u64,
+}
+#[derive(Clone, Default)]
+struct Counts(Arc<(Mutex<BrowserWorkerCounts>, std::sync::Condvar)>);
+impl Counts {
+    fn start(&self) {
+        let mut c = lock(&self.0 .0);
+        c.started += 1;
+        c.live += 1;
+    }
+    fn join(&self, h: thread::JoinHandle<()>) {
+        let _ = h.join();
+        let mut c = lock(&self.0 .0);
+        c.joined += 1;
+        c.live -= 1;
+    }
+    fn wait(&self) {
+        let _guard = self
+            .0
+             .1
+            .wait_while(lock(&self.0 .0), |c| c.retiring != 0)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+struct Retirement {
+    handle: thread::JoinHandle<()>,
+    counts: Counts,
+    done: mpsc::Sender<()>,
+}
+fn reaper() -> std::io::Result<mpsc::Sender<Retirement>> {
+    let (tx, rx) = mpsc::channel::<Retirement>();
+    thread::Builder::new()
+        .name("browser-reaper".into())
+        .spawn(move || {
+            for job in rx {
+                job.counts.join(job.handle);
+                let _ = job.done.send(());
+                lock(&job.counts.0 .0).retiring -= 1;
+                job.counts.0 .1.notify_all();
+            }
+        })?;
+    Ok(tx)
+}
 struct Config {
+    counts: Counts,
+    extended: bool,
     exe: PathBuf,
     root: PathBuf,
     manual: bool,
@@ -134,6 +195,8 @@ struct Config {
 impl Config {
     fn new(exe: PathBuf, root: PathBuf, manual: bool) -> Self {
         Self {
+            counts: Counts::default(),
+            extended: !manual,
             exe,
             root,
             manual,
@@ -170,14 +233,16 @@ impl Config {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct Source {
+    css: Option<String>,
     url: Option<String>,
     w: u32,
     h: u32,
     fps: u32,
 }
 impl Source {
-    fn of(l: &Layer) -> Option<Self> {
+    fn of(l: &Layer, extended: bool) -> Option<Self> {
         let LayerKind::Browser {
+            css,
             url,
             width,
             height,
@@ -189,6 +254,7 @@ impl Source {
             return None;
         };
         Some(Self {
+            css: extended.then(|| css.clone()),
             url: (!local_html).then(|| url.clone()),
             w: *width,
             h: *height,
@@ -244,7 +310,22 @@ impl Binding {
     }
     fn reconcile(&mut self, cfg: &Config, reset: bool) {
         let mut live = lock(&self.live);
-        let run = self.active || self.started && !self.shutdown;
+        live.active = self.active;
+        // An oversized open has no desired launch, but retrying it consumes a generation.
+        if !reset && live.state.oversized_open() {
+            return;
+        }
+        let run = self.active || self.started && !self.shutdown && !(cfg.extended && reset);
+        if self
+            .src
+            .css
+            .as_ref()
+            .is_some_and(|v| flat_core::browser_source::validate_browser_css(v.as_bytes()).is_err())
+        {
+            live.stop(status(State::Blocked, Reason::CssInvalid));
+            self.started = false;
+            return;
+        }
         if !reset && run && live.desired.is_some() {
             return;
         }
@@ -276,7 +357,21 @@ struct Launch {
     src: Source,
     doc: Value,
 }
+impl Launch {
+    fn request(&self, g: u64) -> Value {
+        let mut v = json!({"generation":g,"width":self.src.w,"height":self.src.h,"fps":self.src.fps,"source":self.doc});
+        if let Some(css) = &self.src.css {
+            v["css"] = json!(css);
+            v["video_format"] = json!(2);
+            v["audio_ring"] = json!(true);
+        }
+        v
+    }
+}
 struct Live {
+    active: bool,
+    skip_scan: bool,
+    audio: audio::Audio,
     desired: Option<Arc<Launch>>,
     generation: Option<u64>,
     state: BrowserSourceStatus,
@@ -292,6 +387,9 @@ struct Live {
 impl Default for Live {
     fn default() -> Self {
         Self {
+            active: false,
+            skip_scan: false,
+            audio: audio::Audio::default(),
             desired: None,
             generation: None,
             state: status(State::Stopped, Reason::Inactive),
@@ -308,6 +406,7 @@ impl Default for Live {
 }
 impl Live {
     fn stop(&mut self, state: BrowserSourceStatus) {
+        self.audio.restart();
         self.state = state;
         self.frame = None;
         self.generation = None;
@@ -326,14 +425,13 @@ impl Live {
         {
             return;
         }
-        self.frame = Some((
-            f.seq,
-            Arc::new(Frame {
-                width: f.width,
-                height: f.height,
-                data: f.rgba,
-            }),
-        ));
+        let frame = if self.desired.as_ref().is_some_and(|d| d.src.css.is_some()) {
+            flat_render::browser_premultiplied_to_frame(f.width, f.height, f.rgba)
+        } else {
+            Frame::from_rgba(f.width, f.height, f.rgba).ok()
+        };
+        let Some(frame) = frame else { return };
+        self.frame = Some((f.seq, Arc::new(frame)));
         self.state = status(State::Ready, None);
         self.ready_at.get_or_insert(now);
     }
@@ -373,22 +471,32 @@ enum Job {
     Wake,
     Drain,
     Step(u64),
+    Audio(u64),
     Crash,
 }
 type Message = (Job, Option<SyncSender<StudioResult<u64>>>);
 struct Worker {
+    handle: thread::JoinHandle<()>,
+    cancel: Arc<AtomicBool>,
     current: Arc<Mutex<Option<Shared>>>,
     tx: SyncSender<Message>,
 }
 impl Worker {
-    fn new(cfg: Arc<Config>, k: Key) -> std::io::Result<Self> {
+    fn new(cfg: Arc<Config>, k: Key, previous: Option<Receiver<()>>) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(2);
         let current = Arc::new(Mutex::new(None));
         let slot = current.clone();
-        thread::Builder::new()
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        let counts = cfg.counts.clone();
+        let handle = thread::Builder::new()
             .name("browser-supervisor".into())
             .spawn(move || {
+                if let Some(done) = previous {
+                    let _ = done.recv();
+                }
                 Supervisor {
+                    cancelled,
                     cfg,
                     k,
                     peer: None,
@@ -397,7 +505,13 @@ impl Worker {
                 }
                 .run(slot, rx)
             })?;
-        Ok(Self { current, tx })
+        counts.start();
+        Ok(Self {
+            current,
+            tx,
+            handle,
+            cancel,
+        })
     }
     fn set(&self, live: Option<Shared>) {
         *lock(&self.current) = live;
@@ -405,6 +519,7 @@ impl Worker {
     }
 }
 struct Supervisor {
+    cancelled: Arc<AtomicBool>,
     cfg: Arc<Config>,
     k: Key,
     peer: Option<Peer>,
@@ -423,6 +538,7 @@ impl Supervisor {
         }
     }
     fn run(&mut self, slot: Arc<Mutex<Option<Shared>>>, rx: Receiver<Message>) {
+        static GENERATION: AtomicU64 = AtomicU64::new(0);
         loop {
             let (job, reply) = match rx.recv_timeout(Duration::from_millis(
                 if self.cfg.manual || self.peer.is_none() {
@@ -436,9 +552,12 @@ impl Supervisor {
                 Err(_) if self.cfg.manual => continue,
                 Err(_) => (Job::Wake, None),
             };
+            if self.cancelled.load(Ordering::Acquire) {
+                break;
+            }
             let current = lock(&slot).clone();
             let result = if let Some(live) = current {
-                self.tick(&live, job)
+                self.tick(&live, job, &GENERATION)
             } else {
                 self.reap(true);
                 Ok(0)
@@ -449,8 +568,7 @@ impl Supervisor {
         }
         self.reap(true);
     }
-    fn tick(&mut self, live: &Shared, job: Job) -> StudioResult<u64> {
-        static GENERATION: AtomicU64 = AtomicU64::new(0);
+    fn tick(&mut self, live: &Shared, job: Job, generations: &AtomicU64) -> StudioResult<u64> {
         let now = self.cfg.now();
         if self
             .peer
@@ -472,7 +590,7 @@ impl Supervisor {
                 return Ok(0);
             }
             if l.generation.is_none() {
-                let Ok(g) = serial(&GENERATION) else {
+                let Ok(g) = serial(generations) else {
                     l.stop(status(State::Failed, Reason::HostFailed));
                     return Err("host_failed".into());
                 };
@@ -503,7 +621,22 @@ impl Supervisor {
     fn process(&mut self, live: &Shared, spec: &Launch, g: u64, job: Job) -> Result<u64, Reason> {
         let src = &spec.src;
         if self.peer.is_none() {
-            self.peer = Some(Peer::spawn(&self.cfg, g)?);
+            let request = spec.request(g);
+            if json!({"jsonrpc":"2.0","id":2,"method":"open","params":request})
+                .to_string()
+                .len() as u64
+                >= flat_core::browser_source::wire::LIMIT
+            {
+                let mut l = lock(live);
+                if l.generation == Some(g) {
+                    l.stop(status(State::Blocked, Reason::BrowserOpenTooLarge))
+                }
+                return Ok(0);
+            }
+            if lock(live).generation != Some(g) {
+                return Ok(0);
+            }
+            self.peer = Some(Peer::spawn(&self.cfg, g, self.cancelled.clone())?);
             self.cfg.event(Event::Spawned {
                 slide_id: self.k.0.clone(),
                 layer_id: self.k.1.clone(),
@@ -514,10 +647,6 @@ impl Supervisor {
             if lock(live).generation != Some(g) {
                 return Ok(0);
             }
-            let request = json!({
-                "generation":g, "width":src.w, "height":src.h,
-                "fps":src.fps, "source":spec.doc
-            });
             peer.rpc("open", request, 5000)?;
             self.last_frame = self.cfg.now();
             self.ping = self.last_frame.saturating_add(1000);
@@ -546,6 +675,26 @@ impl Supervisor {
                 return Ok(0);
             }
         }
+        if self.cfg.extended {
+            let active = lock(live).active;
+            if active != p.active {
+                p.rpc("set_visibility", json!({"active":active}), 500)?;
+                p.active = active;
+                self.last_frame = now;
+            }
+            audio::gate(p, live, &self.cfg)?;
+            if let Job::Audio(t) = job {
+                let seq = p.rpc("audio_step", json!({"now_ns":t}), 5000)?;
+                audio::scan(p, live, &self.cfg, seq)?;
+                return Ok(seq);
+            }
+            if !self.cfg.manual {
+                audio::scan(p, live, &self.cfg, MAX)?;
+                if !active {
+                    return Ok(0);
+                }
+            }
+        }
         let seq = match job {
             Job::Crash => {
                 p.rpc("crash", json!({}), 5000)?;
@@ -558,9 +707,19 @@ impl Supervisor {
         if !self.cfg.manual && self.cfg.now().saturating_sub(self.last_frame) >= 5000 {
             return Err(Reason::Timeout);
         }
+        if self.cfg.extended {
+            let mut l = lock(live);
+            if std::mem::take(&mut l.hold_reply) {
+                l.held_reply = Some((g, now.saturating_add(500)));
+                return Ok(seq);
+            }
+            if std::mem::take(&mut l.skip_scan) {
+                return Ok(seq);
+            }
+        }
         let last = lock(live).frame.as_ref().map_or(0, |f| f.0);
         if let Some(f) = p.frame(src.w, src.h, last)? {
-            if self.cfg.manual && seq != f.seq {
+            if self.cfg.manual && seq < f.seq {
                 return Err(Reason::ProtocolError);
             }
             let mut l = lock(live);
@@ -579,6 +738,8 @@ pub(crate) struct Manager {
     cfg: Arc<Config>,
     bindings: HashMap<Key, Binding>,
     workers: HashMap<Key, Worker>,
+    reaper: Option<mpsc::Sender<Retirement>>,
+    retired: HashMap<Key, Receiver<()>>,
     epoch: u64,
     closed: bool,
     pub(super) scene: Weak<Mutex<StudioState>>,
@@ -599,6 +760,8 @@ impl Default for Manager {
             )),
             bindings: HashMap::new(),
             workers: HashMap::new(),
+            reaper: None,
+            retired: HashMap::new(),
             epoch: 0,
             closed: false,
             scene: Weak::new(),
@@ -610,10 +773,10 @@ impl Default for Manager {
 impl Manager {
     // A single coalescing timer per scene, independent of monitor sampling.
     fn schedule(&mut self, next: Option<Instant>) {
+        *lock(&self.deadline) = next;
         if self.cfg.manual || self.scene.strong_count() == 0 {
             return;
         }
-        *lock(&self.deadline) = next;
         if self.timer.is_none() && next.is_some() {
             let (tx, rx) = mpsc::sync_channel(1);
             let scene = self.scene.clone();
@@ -650,12 +813,36 @@ impl Manager {
             let _ = tx.try_send(());
         }
     }
+    fn retire(&mut self, k: &Key) {
+        if let Some(w) = self.workers.remove(k) {
+            w.cancel.store(true, Ordering::Release);
+            w.set(None);
+            let (done, wait) = mpsc::channel();
+            self.retired
+                .retain(|_, rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            self.retired.insert(k.clone(), wait);
+            lock(&self.cfg.counts.0 .0).retiring += 1;
+            let job = Retirement {
+                handle: w.handle,
+                counts: self.cfg.counts.clone(),
+                done,
+            };
+            let _ = self.reaper.as_ref().expect("worker reaper").send(job);
+        }
+    }
     fn notify(&mut self, k: &Key) {
         let Some(b) = self.bindings.get(k) else {
             return;
         };
         if !self.workers.contains_key(k) && lock(&b.live).desired.is_some() {
-            match Worker::new(self.cfg.clone(), k.clone()) {
+            if self.reaper.is_none() {
+                self.reaper = reaper().ok();
+                if self.reaper.is_none() {
+                    lock(&b.live).stop(status(State::Failed, Reason::HostFailed));
+                    return;
+                }
+            }
+            match Worker::new(self.cfg.clone(), k.clone(), self.retired.remove(k)) {
                 Ok(worker) => {
                     self.workers.insert(k.clone(), worker);
                 }
@@ -677,7 +864,10 @@ impl Manager {
     }
     fn sample(&self, s: &str, l: &Layer) -> Option<Arc<Frame>> {
         let b = self.bindings.get(&key(s, &l.id))?;
-        if !b.visible || !l.transform.visible || Source::of(l).as_ref() != Some(&b.src) {
+        if !b.visible
+            || !l.transform.visible
+            || Source::of(l, self.cfg.extended).as_ref() != Some(&b.src)
+        {
             return None;
         }
         let live = lock(&b.live);
@@ -701,6 +891,18 @@ impl Manager {
             });
             let frame = match (outgoing, incoming) {
                 (Some(a), Some(b)) if a.width == b.width && a.height == b.height => {
+                    if a.data[3..]
+                        .iter()
+                        .step_by(4)
+                        .chain(b.data[3..].iter().step_by(4))
+                        .any(|&v| v != 255)
+                    {
+                        if let Some(frame) = flat_render::blend_browser_transition(&a, &b, progress)
+                        {
+                            frames.insert(layer.id.clone(), frame);
+                        }
+                        continue;
+                    }
                     let mut out = (*b).clone();
                     // Ordered rounding preserves sub-byte differences during a crossfade.
                     for (i, (dst, src)) in out.data.iter_mut().zip(&a.data).enumerate() {
@@ -734,26 +936,32 @@ pub(super) fn switch_bindings_only(from: &Slide, to: &Slide) -> bool {
             matches!(layer.kind, LayerKind::Browser { .. }) && !layer.is_privacy_group()
         })
         && from.layers.iter().all(|old| {
-            to.layers.iter().find(|new| new.id == old.id).is_none_or(|new| {
-                old.transform == new.transform && old.filters == new.filters
-            })
+            to.layers
+                .iter()
+                .find(|new| new.id == old.id)
+                .is_none_or(|new| old.transform == new.transform && old.filters == new.filters)
         })
 }
 
 fn matching(slide: Option<&Slide>, k: &Key, src: &Source) -> bool {
     slide.is_some_and(|s| {
         s.id == k.0
-            && s.layers
-                .iter()
-                .any(|l| l.id == k.1 && l.transform.visible && Source::of(l).as_ref() == Some(src))
+            && s.layers.iter().any(|l| {
+                l.id == k.1
+                    && l.transform.visible
+                    && Source::of(l, src.css.is_some()).as_ref() == Some(src)
+            })
     })
 }
 impl StudioState {
     pub(super) fn sync_browser(&mut self) {
+        self.sync_browser_at(self.assets.now());
+    }
+
+    fn sync_browser_at(&mut self, now: Instant) {
         if self.browser.closed {
             return;
         }
-        let now = self.assets.now();
         let preview = self
             .selected
             .as_deref()
@@ -796,14 +1004,18 @@ impl StudioState {
         let m = &mut self.browser;
         let mut old = std::mem::take(&mut m.bindings);
         if m.epoch != self.project_epoch {
-            for b in old.values() {
+            for (k, b) in old.drain() {
+                m.retire(&k);
                 lock(&b.live).stop(status(State::Stopped, Reason::Inactive));
             }
         }
         for s in &self.project.slides {
             for l in &s.layers {
-                let Some(src) = Source::of(l) else { continue };
+                let Some(src) = Source::of(l, m.cfg.extended) else {
+                    continue;
+                };
                 let LayerKind::Browser {
+                    audio_routing,
                     shutdown_when_hidden,
                     refresh_on_activate,
                     ..
@@ -831,6 +1043,19 @@ impl StudioState {
                 b.active = active;
                 b.visible = l.transform.visible;
                 b.shutdown = *shutdown_when_hidden;
+                let on_air = if self.studio_mode {
+                    [program, program_from]
+                } else {
+                    [preview, from]
+                };
+                let eligible = active
+                    && (*audio_routing == Routing::Monitor
+                        || on_air.into_iter().any(|ss| matching(ss, &k, &b.src)));
+                lock(&b.live).audio.configure(
+                    *audio_routing,
+                    eligible,
+                    (self.mixer.sample_rate(), self.mixer.channels()),
+                );
                 b.reconcile(&m.cfg, reset);
                 m.bindings.insert(k.clone(), b);
                 m.notify(&k);
@@ -840,9 +1065,7 @@ impl StudioState {
         m.schedule(next.filter(|_| !m.bindings.is_empty()));
         for (k, b) in old {
             lock(&b.live).stop(status(State::Stopped, Reason::Inactive));
-            if let Some(w) = m.workers.get(&k) {
-                w.set(None)
-            }
+            m.retire(&k);
         }
     }
 }
@@ -852,10 +1075,13 @@ impl StudioEngine {
         let m = &mut scene.browser;
         m.closed = true;
         m.timer.take();
-        m.bindings.clear();
-        for w in m.workers.values() {
-            w.set(None)
+        for (k, b) in std::mem::take(&mut m.bindings) {
+            lock(&b.live).stop(status(State::Stopped, Reason::Inactive));
+            m.retire(&k)
         }
+        let counts = m.cfg.counts.clone();
+        drop(scene);
+        counts.wait();
     }
     pub fn get_browser_source_status(&self, s: &str, l: &str) -> StudioResult<BrowserSourceStatus> {
         let mut scene = lock(&self.scene);
@@ -868,9 +1094,10 @@ impl StudioEngine {
         let k = key(s, l);
         let cfg = m.cfg.clone();
         let b = m.get(&k)?;
-        match lock(&b.live).state.state {
+        let current = lock(&b.live).state;
+        match current.state {
             State::Unconfigured => return Err("unconfigured".into()),
-            State::Blocked => return Err("blocked".into()),
+            State::Blocked if !current.oversized_open() => return Err("blocked".into()),
             State::Unavailable => return Err("unavailable".into()),
             State::Stopped => return Err("inactive".into()),
             _ => (),
@@ -949,13 +1176,32 @@ impl StudioEngine {
         executable: PathBuf,
         temp_root: PathBuf,
     ) -> StudioResult<(Self, BrowserSourceTestControl)> {
+        Self::test_host(executable, temp_root, false)
+    }
+    #[doc(hidden)]
+    pub fn with_browser_host_p6a2_for_test(
+        executable: PathBuf,
+        temp_root: PathBuf,
+    ) -> StudioResult<(Self, BrowserSourceTestControl)> {
+        Self::test_host(executable, temp_root, true)
+    }
+    fn test_host(
+        executable: PathBuf,
+        temp_root: PathBuf,
+        extended: bool,
+    ) -> StudioResult<(Self, BrowserSourceTestControl)> {
         let (engine, clock) = Self::new_with_stinger_test_clock();
-        let cfg = Arc::new(Config::new(executable, temp_root, true));
+        let cfg = Arc::new(Config {
+            extended,
+            start: lock(&engine.scene).assets.now(),
+            ..Config::new(executable, temp_root, true)
+        });
         lock(&engine.scene).browser.cfg = cfg.clone();
         let ctl = BrowserSourceTestControl {
             scene: Arc::downgrade(&engine.scene),
             cfg,
             clock,
+            pcm: Mutex::default(),
             reply: Mutex::default(),
             frame: Mutex::default(),
             workers: Mutex::default(),
@@ -968,6 +1214,7 @@ pub struct BrowserSourceTestControl {
     scene: Weak<Mutex<StudioState>>,
     cfg: Arc<Config>,
     clock: StingerTestClock,
+    pcm: Mutex<Option<Shared>>,
     reply: Mutex<Option<Shared>>,
     frame: Mutex<Option<Shared>>,
     workers: Mutex<HashMap<Key, SyncSender<Message>>>,
@@ -979,8 +1226,12 @@ fn send(tx: &SyncSender<Message>, job: Job) -> StudioResult<u64> {
         .map_err(|_| "host_failed")?
 }
 impl BrowserSourceTestControl {
+    pub fn worker_counts(&self) -> BrowserWorkerCounts {
+        *lock(&self.cfg.counts.0 .0)
+    }
     pub fn drain(&self) {
         let mut workers = lock(&self.workers);
+        workers.clear();
         if let Some(scene) = self.scene.upgrade() {
             for (k, w) in &lock(&scene).browser.workers {
                 workers.insert(k.clone(), w.tx.clone());
@@ -989,6 +1240,7 @@ impl BrowserSourceTestControl {
         for tx in workers.values() {
             let _ = send(tx, Job::Drain);
         }
+        self.cfg.counts.wait();
     }
     pub fn advance_ms(&self, delta: u64) {
         self.drain();
@@ -1054,6 +1306,8 @@ pub struct BrowserCommand {
     op: Operation,
 }
 enum Operation {
+    AudioStatus,
+    Mute(bool),
     Status,
     Refresh,
     Begin(Kind),
@@ -1062,6 +1316,17 @@ enum Operation {
 }
 pub fn parse_browser_command(command: &str, args: &Value) -> StudioResult<BrowserCommand> {
     let invalid = "invalid_request";
+    let args = if matches!(
+        command,
+        "get_browser_audio_status" | "set_browser_audio_muted"
+    ) {
+        if args.as_object().ok_or(invalid)?.len() != 1 {
+            return Err(invalid.into());
+        }
+        &args["request"]
+    } else {
+        args
+    };
     let len = args.as_object().ok_or(invalid)?.len();
     let string = |k: &str| args[k].as_str().map(str::to_owned).ok_or(invalid);
     let ticket = || {
@@ -1071,6 +1336,8 @@ pub fn parse_browser_command(command: &str, args: &Value) -> StudioResult<Browse
             .ok_or(invalid)
     };
     let op = match (command, len) {
+        ("get_browser_audio_status", 2) => Operation::AudioStatus,
+        ("set_browser_audio_muted", 3) => Operation::Mute(args["muted"].as_bool().ok_or(invalid)?),
         ("get_browser_source_status", 2) => Operation::Status,
         ("refresh_browser_source", 2) => Operation::Refresh,
         ("begin_browser_source_registration", 3) => Operation::Begin(match args["kind"].as_str() {
@@ -1092,6 +1359,8 @@ impl BrowserCommand {
     pub(crate) fn execute(self, engine: &StudioEngine) -> StudioResult<Value> {
         let (s, l) = (&self.slide, &self.layer);
         match self.op {
+            Operation::AudioStatus => return Ok(json!(engine.get_browser_audio_status(s, l)?)),
+            Operation::Mute(v) => engine.set_browser_audio_muted(s, l, v)?,
             Operation::Status => return Ok(json!(engine.get_browser_source_status(s, l)?)),
             Operation::Begin(k) => {
                 return Ok(json!({"ticket":engine.begin_browser_source_registration(s,l,k)?}))
@@ -1101,5 +1370,155 @@ impl BrowserCommand {
             Operation::Register(n, h) => engine.register_browser_local_html(s, l, n, &h)?,
         }
         Ok(Value::Null)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_open_stays_blocked_until_reset() {
+    let cfg = Arc::new(Config {
+        extended: true,
+        ..Config::new(std::env::current_exe().unwrap(), PathBuf::new(), true)
+    });
+    let mut binding = Binding::new(Source {
+        css: Some(" ".repeat(8192)),
+        url: None,
+        w: 64,
+        h: 64,
+        fps: 30,
+    });
+    binding.active = true;
+    binding.html = Some("\x01".repeat(1 << 20).into());
+    let mut supervisor = Supervisor {
+        cfg: cfg.clone(),
+        cancelled: Arc::default(),
+        k: key("slide", "browser"),
+        peer: None,
+        ping: 0,
+        last_frame: 0,
+    };
+    binding.reconcile(&cfg, true);
+    let generations = AtomicU64::new(0);
+    supervisor
+        .tick(&binding.live, Job::Wake, &generations)
+        .unwrap();
+    assert_eq!(generations.load(Ordering::Relaxed), 1);
+    assert!(lock(&binding.live).state.reason == Some(Reason::BrowserOpenTooLarge));
+
+    binding.reconcile(&cfg, false);
+    {
+        let live = lock(&binding.live);
+        assert!(live.state.state == State::Blocked);
+        assert!(live.state.reason == Some(Reason::BrowserOpenTooLarge));
+        assert!(live.desired.is_none());
+        assert_eq!(live.generation, None);
+    }
+    supervisor
+        .tick(&binding.live, Job::Wake, &generations)
+        .unwrap();
+    assert_eq!(generations.load(Ordering::Relaxed), 1);
+
+    binding.html = Some("short".into());
+    binding.reconcile(&cfg, true);
+    assert!(lock(&binding.live).state.state == State::Starting);
+}
+
+#[cfg(test)]
+#[test]
+fn css_edit_preserves_localhost_approval_and_local_html() {
+    const URL: &str = "http://localhost:8080/overlay";
+    const HTML: &str = "<p>Registered overlay</p>";
+    const CSS: &str = "body { color: red; }";
+    let host = std::env::var_os("FLAT_STREAM_S7_BROWSER_HOST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let test = std::env::current_exe().unwrap();
+            test.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join(format!("flat_browser_host{}", std::env::consts::EXE_SUFFIX))
+        });
+
+    for kind in [Kind::Localhost, Kind::LocalHtml] {
+        let root = tempfile::tempdir().unwrap();
+        let (engine, control) =
+            StudioEngine::with_browser_host_p6a2_for_test(host.clone(), root.path().to_owned())
+                .unwrap();
+        let mut layer = Layer::new(
+            "browser",
+            "Browser",
+            LayerKind::Browser {
+                url: if kind == Kind::Localhost {
+                    URL.into()
+                } else {
+                    String::new()
+                },
+                local_html: kind == Kind::LocalHtml,
+                width: 64,
+                height: 64,
+                fps: 30,
+                css: String::new(),
+                shutdown_when_hidden: false,
+                refresh_on_activate: false,
+                audio_routing: Routing::Disabled,
+            },
+        );
+        let mut slide = Slide::new("slide", "Slide");
+        slide.layers.push(layer.clone());
+        let project = flat_core::Project {
+            slides: vec![slide],
+            ..Default::default()
+        };
+        engine
+            .import_project_json(&serde_json::to_string(&project).unwrap())
+            .unwrap();
+        let ticket = engine
+            .begin_browser_source_registration("slide", "browser", kind)
+            .unwrap();
+        let source = match kind {
+            Kind::Localhost => {
+                // Policy accepts the hostname and pins its connection to IPv4 loopback.
+                let target = check_url(URL, true).unwrap();
+                assert_eq!((target.host.as_str(), target.port), ("127.0.0.1", 8080));
+                engine
+                    .approve_browser_localhost("slide", "browser", ticket)
+                    .unwrap();
+                json!({"kind":"localhost", "approved":true, "url":URL})
+            }
+            Kind::LocalHtml => {
+                engine
+                    .register_browser_local_html("slide", "browser", ticket, HTML)
+                    .unwrap();
+                json!({"kind":"local_html", "html":HTML})
+            }
+        };
+
+        let first_frame = |css: &str| {
+            assert_eq!(control.step("slide", "browser", 0).unwrap(), 1);
+            let shared = control.live("slide", "browser").unwrap();
+            let live = lock(&shared);
+            assert!(live.state.state == State::Ready);
+            let generation = live.generation.unwrap();
+            let request = live.desired.as_ref().unwrap().request(generation);
+            assert_eq!(request["source"], source);
+            assert_eq!(request["css"], css);
+            let (seq, frame) = live.frame.as_ref().unwrap();
+            assert_eq!(*seq, 1);
+            (generation, frame.clone())
+        };
+        let (before, old_frame) = first_frame("");
+        let LayerKind::Browser { css, .. } = &mut layer.kind else {
+            unreachable!()
+        };
+        *css = CSS.into();
+        engine.update_layer("slide", layer).unwrap();
+        assert!(lock(&control.live("slide", "browser").unwrap())
+            .frame
+            .is_none());
+        let (after, new_frame) = first_frame(CSS);
+        assert!(after > before);
+        // The opaque fourth pixel's red channel depends on CSS and seq, never generation.
+        assert_ne!(old_frame.data[12], new_frame.data[12]);
     }
 }

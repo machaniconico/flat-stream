@@ -1,6 +1,6 @@
 //! Fixed local utilities for game capture. Never evaluate a selector or file
 //! name as script, and keep utility output out of user-visible errors.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 use crate::{devices::game_window_pid, NativeCaptureTarget};
 use std::{
     ffi::OsStr,
@@ -76,6 +76,11 @@ pub(crate) fn acl(path: &Path, action: &str) -> bool {
     if path.as_bytes().get(1) != Some(&b':') || path.contains(['\r', '\n']) {
         return false;
     }
+    match action {
+        "directory" | "slot" => return verification::verify(path, action == "slot"),
+        "create" => (),
+        _ => return false,
+    }
     let input = format!("{action}\n{path}");
     utility(
         include_str!("game_acl.ps1"),
@@ -83,6 +88,264 @@ pub(crate) fn acl(path: &Path, action: &str) -> bool {
         Duration::from_secs(3),
     )
     .is_some_and(|s| s.trim() == "OK")
+}
+
+// Keep the unsafe boundary local to verification. Creation still installs the
+// protected DACL atomically with DirectoryInfo.Create in game_acl.ps1.
+#[allow(unsafe_code)]
+mod verification {
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        ptr::{addr_of, null_mut},
+    };
+
+    type Ptr = *mut c_void;
+
+    const DRIVE_FIXED: u32 = 3;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const SE_FILE_OBJECT: i32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 4;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const TOKEN_QUERY: u32 = 8;
+    const TOKEN_USER: i32 = 1;
+    const WIN_LOCAL_SYSTEM_SID: i32 = 22;
+    const ACL_SIZE_INFORMATION: i32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const OBJECT_INHERIT_ACE: u8 = 1;
+    const NO_PROPAGATE_INHERIT_ACE: u8 = 4;
+    const INHERIT_ONLY_ACE: u8 = 8;
+    const INHERITED_ACE: u8 = 0x10;
+    const FILE_ALL_ACCESS: u32 = 0x001f_01ff;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs: *mut u16,
+            fs_len: u32,
+        ) -> i32;
+        fn GetFileAttributesW(path: *const u16) -> u32;
+        fn GetCurrentProcess() -> Ptr;
+        fn LocalFree(memory: Ptr) -> Ptr;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetNamedSecurityInfoW(
+            path: *const u16,
+            object: i32,
+            info: u32,
+            owner: *mut Ptr,
+            group: *mut Ptr,
+            dacl: *mut Ptr,
+            sacl: *mut Ptr,
+            descriptor: *mut Ptr,
+        ) -> u32;
+        fn OpenProcessToken(process: Ptr, access: u32, token: *mut Ptr) -> i32;
+        fn GetTokenInformation(token: Ptr, class: i32, data: Ptr, len: u32, used: *mut u32) -> i32;
+        fn CreateWellKnownSid(kind: i32, domain: Ptr, sid: Ptr, len: *mut u32) -> i32;
+        fn EqualSid(left: *const c_void, right: *const c_void) -> i32;
+        fn IsValidSid(sid: *const c_void) -> i32;
+        fn GetSecurityDescriptorControl(sd: Ptr, control: *mut u16, revision: *mut u32) -> i32;
+        fn GetAclInformation(acl: Ptr, data: *mut AclSize, len: u32, class: i32) -> i32;
+        fn GetAce(acl: Ptr, index: u32, ace: *mut *const AllowedAce) -> i32;
+    }
+
+    struct Descriptor(Ptr);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: GetNamedSecurityInfoW transfers one LocalFree allocation.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    // SECURITY_MAX_SID_SIZE = 8-byte header and up to 15 DWORD subauthorities.
+    type SidBuffer = [u32; 17];
+    #[repr(C)]
+    struct TokenUser {
+        sid: Ptr,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct UserBuffer {
+        user: TokenUser,
+        storage: SidBuffer,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct AclSize {
+        count: u32,
+        used: u32,
+        free: u32,
+    }
+    #[repr(C)]
+    struct AllowedAce {
+        kind: u8,
+        flags: u8,
+        size: u16,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    pub(super) fn verify(path: &str, slot: bool) -> bool {
+        let [drive, b':', b'\\', ..] = path.as_bytes() else {
+            return false;
+        };
+        if !drive.is_ascii_alphabetic() || path.contains(['\r', '\n', '\0']) {
+            return false;
+        }
+        let root = [u16::from(*drive), u16::from(b':'), u16::from(b'\\'), 0];
+        let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let mut fs = [0u16; 261];
+        // SAFETY: both names are terminated, and fs_len counts writable WCHARs.
+        unsafe {
+            if GetDriveTypeW(root.as_ptr()) != DRIVE_FIXED
+                || GetVolumeInformationW(
+                    root.as_ptr(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    fs.as_mut_ptr(),
+                    fs.len() as u32,
+                ) == 0
+            {
+                return false;
+            }
+            let name = String::from_utf16_lossy(fs.split(|&c| c == 0).next().unwrap());
+            if !name.eq_ignore_ascii_case("NTFS") && !name.eq_ignore_ascii_case("ReFS") {
+                return false;
+            }
+            let attrs = GetFileAttributesW(path.as_ptr());
+            if attrs == u32::MAX
+                || attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || (attrs & FILE_ATTRIBUTE_DIRECTORY != 0) == slot
+            {
+                return false;
+            }
+        }
+
+        let (mut owner, mut acl, mut sd) = (null_mut(), null_mut(), null_mut());
+        // SAFETY: the owner and DACL point into the returned descriptor. Keep
+        // its guard alive through all reads, including early rejection paths.
+        unsafe {
+            if GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut acl,
+                null_mut(),
+                &mut sd,
+            ) != 0
+                || sd.is_null()
+            {
+                return false;
+            }
+            let descriptor = Descriptor(sd);
+            let mut control = 0;
+            if owner.is_null()
+                || acl.is_null()
+                || GetSecurityDescriptorControl(descriptor.0, &mut control, &mut 0) == 0
+                || (control & SE_DACL_PROTECTED != 0) == slot
+            {
+                return false;
+            }
+            check_access(owner, acl, slot)
+        }
+    }
+
+    // SAFETY: owner and acl must be live outputs of GetNamedSecurityInfoW.
+    unsafe fn check_access(owner: Ptr, acl: Ptr, slot: bool) -> bool {
+        let mut token = null_mut();
+        let mut user = std::mem::MaybeUninit::<UserBuffer>::uninit();
+        let mut system: SidBuffer = [0; 17];
+        let mut system_len = size_of::<SidBuffer>() as u32;
+        let system_sid = system.as_mut_ptr().cast();
+        let mut size = AclSize::default();
+        // SAFETY: OwnedHandle closes the TOKEN_QUERY handle. TokenUser and
+        // LocalSystem each have aligned, maximum-sized backing storage here.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return false;
+            }
+            let _token = OwnedHandle::from_raw_handle(token);
+            if GetTokenInformation(
+                token,
+                TOKEN_USER,
+                user.as_mut_ptr().cast(),
+                size_of::<UserBuffer>() as u32,
+                &mut 0,
+            ) == 0
+                || CreateWellKnownSid(
+                    WIN_LOCAL_SYSTEM_SID,
+                    null_mut(),
+                    system_sid,
+                    &mut system_len,
+                ) == 0
+                || GetAclInformation(
+                    acl,
+                    &mut size,
+                    size_of::<AclSize>() as u32,
+                    ACL_SIZE_INFORMATION,
+                ) == 0
+            {
+                return false;
+            }
+            // Only the returned TOKEN_USER prefix and actual SID were written.
+            let user_sid = (*user.as_ptr()).user.sid;
+            if user_sid.is_null() || EqualSid(owner, user_sid) == 0 {
+                return false;
+            }
+            let (mut seen_user, mut seen_system) = (false, false);
+            for i in 0..size.count {
+                let mut ace = std::ptr::null();
+                // GetAce returns a DWORD-aligned ACE_HEADER. Check its type
+                // and length before accessing the mask and variable-length SID.
+                if GetAce(acl, i, &mut ace) == 0
+                    || ace.is_null()
+                    || (*ace).kind != ACCESS_ALLOWED_ACE_TYPE
+                    || (*ace).size < 16
+                {
+                    return false;
+                }
+                let flags = (*ace).flags;
+                if (flags & INHERITED_ACE != 0) != slot
+                    || flags & (NO_PROPAGATE_INHERIT_ACE | INHERIT_ONLY_ACE) != 0
+                    || !slot && flags & OBJECT_INHERIT_ACE == 0
+                    || (*ace).mask != FILE_ALL_ACCESS
+                {
+                    return false;
+                }
+                // Eight bytes precede the SID, whose fixed header is another eight.
+                let sid = addr_of!((*ace).sid_start).cast::<u8>();
+                let count = *sid.add(1);
+                if 16 + 4 * u16::from(count) > (*ace).size || IsValidSid(sid.cast()) == 0 {
+                    return false;
+                }
+                let is_user = EqualSid(sid.cast(), user_sid) != 0;
+                let is_system = EqualSid(sid.cast(), system_sid) != 0;
+                if !is_user && !is_system {
+                    return false;
+                }
+                seen_user |= is_user;
+                seen_system |= is_system;
+            }
+            seen_user && seen_system
+        }
+    }
 }
 
 #[derive(Clone)]

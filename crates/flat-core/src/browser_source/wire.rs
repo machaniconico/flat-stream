@@ -60,6 +60,12 @@ pub struct Open {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    #[serde(default)]
+    pub css: String,
+    #[serde(default = "opaque")]
+    pub video_format: u32,
+    #[serde(default)]
+    pub audio_ring: bool,
     source: Source,
 }
 #[derive(Deserialize)]
@@ -77,9 +83,15 @@ enum Source {
         html: String,
     },
 }
+fn opaque() -> u32 {
+    1
+}
 impl Open {
     fn validate(&self) -> Result<(), Fault> {
-        if !(1..=MAX).contains(&self.generation)
+        if !matches!(self.video_format, 1 | 2)
+            || !self.css.is_empty() && self.video_format != 2
+            || validate_browser_css(self.css.as_bytes()).is_err()
+            || !(1..=MAX).contains(&self.generation)
             || ![self.width, self.height]
                 .into_iter()
                 .all(|n| (64..=3840).contains(&n))
@@ -106,6 +118,9 @@ pub enum Action {
     Ping,
     Shutdown,
     Step(u64),
+    Visibility(bool),
+    Gate(u64, bool),
+    AudioStep(u64),
     Crash,
 }
 pub enum Answer {
@@ -113,6 +128,7 @@ pub enum Answer {
     Opened(u64),
     Empty,
     Seq(u64),
+    Epoch(u64),
 }
 fn action(method: &str, p: &Value, synthetic: bool) -> Result<Action, Fault> {
     match method {
@@ -124,8 +140,22 @@ fn action(method: &str, p: &Value, synthetic: bool) -> Result<Action, Fault> {
         }
         "ping" if p == &json!({}) => Ok(Action::Ping),
         "shutdown" if p == &json!({}) => Ok(Action::Shutdown),
-        "step" | "crash" if !synthetic => Err(Method),
+        "audio_step" | "step" | "crash" if !synthetic => Err(Method),
         "crash" if p == &json!({}) => Ok(Action::Crash),
+        "set_visibility" if p.as_object().is_some_and(|o| o.len() == 1) => {
+            Ok(Action::Visibility(p["active"].as_bool().ok_or(Params)?))
+        }
+        "audio_gate" if p.as_object().is_some_and(|o| o.len() == 2) => Ok(Action::Gate(
+            p["epoch"]
+                .as_u64()
+                .filter(|e| (1..=MAX).contains(e))
+                .ok_or(Params)?,
+            p["enabled"].as_bool().ok_or(Params)?,
+        )),
+        "audio_step" if p.as_object().is_some_and(|o| o.len() == 1) => Ok(Action::AudioStep(
+            p["now_ns"].as_u64().filter(|&t| t <= MAX).ok_or(Params)?,
+        )),
+        "set_visibility" | "audio_gate" | "audio_step" => Err(Params),
         "step" if p.as_object().is_some_and(|o| o.len() == 1) => Ok(Action::Step(
             p["now_ns"].as_u64().filter(|&t| t <= MAX).ok_or(Params)?,
         )),
@@ -168,6 +198,7 @@ pub fn respond(
                 }
                 Answer::Opened(generation) => json!({"generation":generation}),
                 Answer::Empty => json!({}),
+                Answer::Epoch(epoch) => json!({"epoch":epoch}),
                 Answer::Seq(seq) => json!({"seq":seq}),
             }
         }

@@ -74,18 +74,26 @@ export interface PreviewSurfaceStats {
   lastPresentAgeMs: number | null;
 }
 
+export interface BrowserAudioStatus {
+  routing: "disabled" | "monitor" | "stream" | "record";
+  muted: boolean;
+  state: "disabled" | "muted" | "silent" | "unavailable" | "starved" | "waiting" | "active";
+}
+
 export interface BrowserSourceStatus {
   state: "unconfigured" | "blocked" | "unavailable" | "stopped" | "starting" | "ready" | "restarting" | "failed";
-  reason: null | "empty_url" | "local_html_required" | "url_denied" | "localhost_approval_required"
+  reason: null | "css_invalid" | "browser_open_too_large" | "empty_url" | "local_html_required" | "url_denied" | "localhost_approval_required"
     | "host_unavailable" | "native_unavailable" | "browser_only" | "inactive" | "hidden" | "crashed"
     | "timeout" | "protocol_error" | "ring_error" | "host_failed" | "retry_exhausted";
 }
 
 export interface StudioApi {
+  getBrowserAudioStatus(slideId: string, layerId: string): Promise<BrowserAudioStatus>;
+  setBrowserAudioMuted(slideId: string, layerId: string, muted: boolean): Promise<void>;
   getBrowserSourceStatus(slideId: string, layerId: string): Promise<BrowserSourceStatus>;
   refreshBrowserSource(slideId: string, layerId: string): Promise<null>;
-  beginBrowserSourceRegistration(slideId: string, layerId: string, kind: "localhost" | "local_html"): Promise<{ ticket: number }>;
-  approveBrowserLocalhost(slideId: string, layerId: string, ticket: number): Promise<null>;
+  beginBrowserSourceRegistration(slideId: string, layerId: string, kind: "localhost" | "local_html"): Promise<{ ticket: number } | number>;
+  approveBrowserLocalhost(slideId: string, layerId: string, ticket: number): Promise<null | void>;
   registerBrowserLocalHtml(slideId: string, layerId: string, ticket: number, html: string): Promise<null>;
   readonly backend: "tauri" | "browser";
   startOsMonitor(): Promise<OsMonitorStatus>;
@@ -245,6 +253,8 @@ type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>
 export function createTauriApi(invoke: Invoke = tauriInvoke): TauriStudioApi {
   return {
     backend: "tauri",
+    getBrowserAudioStatus: (slideId, layerId) => invoke("get_browser_audio_status", { request: { slideId, layerId } }),
+    setBrowserAudioMuted: (slideId, layerId, muted) => invoke("set_browser_audio_muted", { request: { slideId, layerId, muted } }),
     getBrowserSourceStatus: (slideId, layerId) => invoke("get_browser_source_status", { slideId, layerId }),
     refreshBrowserSource: (slideId, layerId) => invoke("refresh_browser_source", { slideId, layerId }),
     beginBrowserSourceRegistration: (slideId, layerId, kind) =>

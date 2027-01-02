@@ -575,6 +575,8 @@ export function parseProject(json: string): Project {
     slides: list(raw.slides, "slides").map(parseSlide),
     audio_sources: list(raw.audio_sources, "audio_sources").map((s, i) => {
       const where = `audio_sources[${i}]`;
+      const device = isObject(s.kind) && s.kind.kind === "device" && typeof s.kind.device_id === "string"
+        ? s.kind.device_id : undefined;
       const buses = s.buses === undefined ? {} : object(s.buses, `${where}.buses`);
       return sanitizeAudio({
         plugin_chain: s.plugin_chain,
@@ -582,9 +584,9 @@ export function parseProject(json: string): Project {
         id: str(s.id, `${where}.id`),
         name: str(s.name, `${where}.name`),
         app_name: optional(s.app_name, `${where}.app_name`),
-        device_spec: optional(s.device_spec, `${where}.device_spec`),
+        device_spec: optional(s.device_spec ?? device, `${where}.device_spec`),
         kind: oneOf(
-          s.kind,
+          device === undefined ? s.kind : "system_audio",
           ["microphone", "system_audio", "application", "virtual"] as const,
           `${where}.kind`,
           "virtual",

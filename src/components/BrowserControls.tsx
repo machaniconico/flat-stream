@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { BrowserAudio } from "./BrowserAudio";
+import { browserUnavailable } from "../lib/browserEngine";
+import { useId, useLayoutEffect, useEffect, useRef, useState } from "react";
 import type { BrowserSourceStatus } from "../lib/studioApi";
 import type { LayerKind } from "../lib/types";
 import { currentSlide, getProjectEpoch, useStudio } from "../store/studio";
@@ -9,6 +11,7 @@ const labels: Record<BrowserSourceStatus["state"], string> = {
   blocked: "読み込みをブロックしました", unconfigured: "未設定", unavailable: "利用できません", stopped: "停止中",
 };
 const reasons: Record<NonNullable<BrowserSourceStatus["reason"]>, string> = {
+  css_invalid: "カスタム CSS を確認してください", browser_open_too_large: "HTML と CSS の合計サイズを減らしてください",
   empty_url: "URL を入力してください", local_html_required: "HTML ファイルを選択してください",
   url_denied: "この URL は許可されていません", localhost_approval_required: "localhost の許可が必要です",
   host_unavailable: "ブラウザホストが見つかりません", native_unavailable: "この環境ではページを表示できません",
@@ -22,17 +25,71 @@ export function BrowserControls({ layerId, source }: { layerId: string; source: 
   const epoch = useStudio(getProjectEpoch);
   const local = !!source.local_html;
   const target = JSON.stringify([epoch, slideId, layerId, local ? null : source.url, source.width, source.height, source.fps]);
-  return <Session key={target} slide={slideId} layer={layerId} local={local} />;
+  const binding = JSON.stringify([epoch, slideId, layerId]);
+  return <>
+    <CssEditor key={binding} value={source.css} slide={slideId} layer={layerId} />
+    <BrowserAudio key={binding + "audio"} slide={slideId} layer={layerId} />
+    <Session key={target} slide={slideId} layer={layerId} local={local}
+      localhost={/^https?:\/\/localhost(?::|\/|$)/i.test(source.url)} />
+  </>;
 }
 
-function Session({ slide, layer, local }: { slide: string; layer: string; local: boolean }) {
+function CssEditor({ value, slide, layer }: { value: string; slide: string; layer: string }) {
+  const [draft, setDraft] = useState<string>();
+  const [invalid, setInvalid] = useState(false);
+  const id = useId();
+  const commit = (css: string) => {
+    if (/[\0\uD800-\uDFFF]/u.test(css) || new TextEncoder().encode(css).length > 65536) {
+      setDraft(css);
+      setInvalid(true);
+      return;
+    }
+    useStudio.getState().patchLayer(layer, item => item.kind.kind === "browser"
+      ? { ...item, kind: { ...item.kind, css } } : item, slide);
+    setInvalid(false);
+    setDraft(undefined);
+  };
+  return <div>
+    <label className="block">
+      <span className="label">カスタム CSS</span>
+      <textarea className="field font-mono" rows={3} spellCheck={false}
+        ref={node => { if (node && draft === undefined && node.value !== value) node.value = value; }}
+        aria-invalid={invalid} aria-describedby={invalid ? id : undefined}
+        onChange={e => {
+          if (e.nativeEvent.type === "change") commit(e.currentTarget.value);
+          else setDraft(e.currentTarget.value);
+        }}
+        onBlur={() => { if (draft !== undefined) commit(draft); }} />
+    </label>
+    {invalid && <p className="text-xs text-warn" id={id} role="alert">
+      CSS は NUL を含まない UTF-8 で 65,536 バイト以内にしてください。
+    </p>}
+  </div>;
+}
+
+function Session({ slide, layer, local, localhost }: { slide: string; layer: string; local: boolean; localhost: boolean }) {
   const api = useStudio(s => s.api);
   const [status, setStatus] = useState<BrowserSourceStatus>();
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [localhostTicket, setLocalhostTicket] = useState<number | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const region = useRef<HTMLDivElement>(null);
+  const description = useId();
+  const returning = useRef(false);
+  const close = () => { returning.current = true; setLocalhostTicket(null); };
+  useLayoutEffect(() => {
+    if (pending) return;
+    if (localhostTicket !== null) cancelButton.current?.focus();
+    else if (returning.current) {
+      returning.current = false;
+      const button = trigger.current;
+      (button?.isConnected && !button.disabled ? button : region.current)?.focus();
+    }
+  }, [localhostTicket, pending]);
   const input = useRef<HTMLInputElement>(null);
-  const selection = useRef<Promise<{ ticket: number } | null> | null>(null);
+  const selection = useRef<Promise<{ ticket: number } | number | null> | null>(null);
   const active = useRef(false);
   const busy = useRef(false);
   const poll = useRef(() => {});
@@ -86,12 +143,14 @@ function Session({ slide, layer, local }: { slide: string; layer: string; local:
     }
   };
   const requestApproval = () => run(async () => {
-    const { ticket } = await api.beginBrowserSourceRegistration(slide, layer, "localhost");
+    const reply = await api.beginBrowserSourceRegistration(slide, layer, "localhost");
+    const ticket = typeof reply === "number" ? reply : reply.ticket;
+    if (!Number.isSafeInteger(ticket) || ticket < 1) throw Error();
     if (active.current) setLocalhostTicket(ticket);
   });
   const approve = () => {
     if (localhostTicket === null) return;
-    setLocalhostTicket(null);
+    close();
     void run(() => api.approveBrowserLocalhost(slide, layer, localhostTicket));
   };
   const choose = () => {
@@ -116,13 +175,13 @@ function Session({ slide, layer, local }: { slide: string; layer: string; local:
       }
       const registration = await issued;
       if (!registration) throw Error();
-      if (active.current) await api.registerBrowserLocalHtml(slide, layer, registration.ticket, html);
+      if (active.current) await api.registerBrowserLocalHtml(slide, layer, typeof registration === "number" ? registration : registration.ticket, html);
     });
   };
   const disabled = pending || api.backend !== "tauri";
   const refresh = status && ["starting", "ready", "restarting", "failed"].includes(status.state);
   return (
-    <div className="space-y-2">
+    <div ref={region} tabIndex={-1} role="group" aria-label="ブラウザの操作" className="space-y-2">
       <p role="status" aria-atomic="true" className="text-xs leading-relaxed">
         {error || (pending ? "処理中…" : status
           ? [labels[status.state], status.reason && reasons[status.reason]].filter(Boolean).join("　")
@@ -131,14 +190,19 @@ function Session({ slide, layer, local }: { slide: string; layer: string; local:
       <div className="flex flex-wrap gap-2">
         <button type="button" className="btn" disabled={disabled || !refresh}
           onClick={() => void run(() => api.refreshBrowserSource(slide, layer))}>再読み込み</button>
-        {!local && localhostTicket === null && status?.reason === "localhost_approval_required" &&
-          <button type="button" className="btn" disabled={disabled} onClick={requestApproval}>localhost を許可</button>}
+        {!local && (status?.reason === "localhost_approval_required" || (localhost && (!status || status.reason === "browser_only"))) &&
+          <button type="button" className="btn" ref={trigger}
+            disabled={pending || api.beginBrowserSourceRegistration === browserUnavailable}
+            onClick={requestApproval}>{status?.reason === "localhost_approval_required" ? "localhost を許可" : "localhost の接続確認"}</button>}
         {localhostTicket !== null &&
-          <div role="dialog" aria-modal="false" aria-label="localhost への接続確認" className="space-y-2 text-xs">
-            <p>このページから localhost への接続を許可しますか？</p>
+          <div role="dialog" aria-modal="false" aria-label="localhost への接続確認" aria-describedby={description}
+            onKeyDown={e => {
+              if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+            }} className="space-y-2 text-xs">
+            <p id={description}>このページから localhost への接続を許可しますか？</p>
             <div className="flex gap-2">
-              <button type="button" className="btn" disabled={disabled} onClick={approve}>許可</button>
-              <button type="button" className="btn" onClick={() => setLocalhostTicket(null)}>キャンセル</button>
+              <button type="button" className="btn" disabled={pending} onClick={approve}>許可</button>
+              <button type="button" className="btn" ref={cancelButton} onClick={close}>キャンセル</button>
             </div>
           </div>}
         {local && <button type="button" className="btn" disabled={disabled} onClick={choose}>HTML ファイルを選択</button>}

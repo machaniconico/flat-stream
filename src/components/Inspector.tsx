@@ -277,12 +277,6 @@ function KindEditor({ layer }: { layer: Layer }) {
             <NumberField label="FPS" min={1} max={60} value={kind.fps}
               onCommit={(fps) => setKind({ ...kind, fps })} />
           </div>
-          <label className="block">
-            <span className="label">カスタム CSS</span>
-            <textarea className="field font-mono" rows={3} spellCheck={false}
-              ref={node => { if (node && node.value !== kind.css) node.value = kind.css; }}
-              onChange={(e) => setKind({ ...kind, css: e.target.value })} />
-          </label>
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={!!kind.local_html}
               onChange={e => setKind({ ...kind, local_html: e.currentTarget.checked })} />
